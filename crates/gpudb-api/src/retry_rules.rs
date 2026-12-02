@@ -67,7 +67,8 @@ pub(crate) const DB_OFFLINE_ERROR_MESSAGE: &str = "Kinetica is offline";
 pub(crate) const DB_EXITING_ERROR_MESSAGE: &str = "Kinetica is exiting";
 pub(crate) const DB_SHUTTING_DOWN_ERROR_MESSAGE: &str = "System shutting down";
 pub(crate) const DB_STARTING_UP_ERROR_MESSAGE: &str = "Kinetica is starting up";
-pub(crate) const DB_RANK_DOWN_ERROR_MESSAGE: &str = "Kinetica is currently unable to process this message";
+pub(crate) const DB_RANK_DOWN_ERROR_MESSAGE: &str =
+    "Kinetica is currently unable to process this message";
 pub(crate) const DB_ADMIN_ONLY_ERROR_MESSAGE: &str = "Kinetica is restricted to admin users only";
 pub(crate) const DB_SYSTEM_LIMITED_ERROR_MESSAGE: &str = "system-limited-fatal";
 pub(crate) const DB_DRAINING_HAQ_ERROR_MESSAGE: &str = "Unavailable: Draining HA queue";
@@ -107,8 +108,10 @@ const HEAD_HOST_MANAGER_ONLY_MESSAGE: &str = "only accessible from head host man
 
 /// Messages reporting that a rank failed while handling the request, besides
 /// `Rank <n> non-responsive`; see [`is_rank_failure_message`].
-const RANK_FAILURE_MESSAGES: [&str; 2] =
-    ["Failed to send insert request to other rank", "failed to process MH insert redirect"];
+const RANK_FAILURE_MESSAGES: [&str; 2] = [
+    "Failed to send insert request to other rank",
+    "failed to process MH insert redirect",
+];
 
 /// The reason phrase, in lower case, of a `503` for a failure sending between
 /// ranks.
@@ -119,7 +122,10 @@ const RANK_FAILURE_REASON: &str = "network error";
 /// nothing was stored; the state clears within seconds. `Draining HA queue`
 /// shares their prefix but is a backlog the cluster must replay first, so it
 /// fails over instead.
-const RANK_NOT_READY_MESSAGES: [&str; 2] = ["Unavailable: Producer not available", "Unavailable: Consumer not created"];
+const RANK_NOT_READY_MESSAGES: [&str; 2] = [
+    "Unavailable: Producer not available",
+    "Unavailable: Consumer not created",
+];
 
 /// What a rank reports, as a per-record error or a warning for the batch,
 /// when it skips a record whose primary key matches one already stored.
@@ -177,7 +183,9 @@ pub(crate) fn reply_failure(
             KineticaError::Unauthorized(format!("Server response status: {status} : {reason}"))
         }
         Reply::Report => KineticaError::Api(description),
-        Reply::Resend | Reply::RankNotReady | Reply::FailOver | Reply::RankFailure => KineticaError::Exit(description),
+        Reply::Resend | Reply::RankNotReady | Reply::FailOver | Reply::RankFailure => {
+            KineticaError::Exit(description)
+        }
     }
 }
 
@@ -269,7 +277,11 @@ impl RequestRetries {
     /// A request with its own budget of `max_retries` re-sends, `repeatable`
     /// where a second copy is harmless even if the server applied the first.
     pub(crate) fn new(max_retries: usize, repeatable: bool) -> Self {
-        Self { max_retries: Some(max_retries), repeatable, ..Self::default() }
+        Self {
+            max_retries: Some(max_retries),
+            repeatable,
+            ..Self::default()
+        }
     }
 
     /// A request with the connection's budget, not repeatable unless its
@@ -292,7 +304,8 @@ impl RequestRetries {
 
     /// Counts a re-send.
     pub(crate) fn note_resent(&self) {
-        self.resends.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.resends
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// How many times the request was re-sent.
@@ -325,7 +338,11 @@ impl RequestRetries {
 ///   `status` is `ERROR`; its message is its `message`. A body that is empty,
 ///   or does not start with a wrapper, failed where the status is not a
 ///   success, with no message.
-pub(crate) fn failed_reply_message(status: u16, content_type: Option<&str>, body: &[u8]) -> Option<Option<String>> {
+pub(crate) fn failed_reply_message(
+    status: u16,
+    content_type: Option<&str>,
+    body: &[u8],
+) -> Option<Option<String>> {
     let success = (200..300).contains(&status);
     let content_type = content_type.unwrap_or("");
     if content_type.starts_with("text") {
@@ -379,7 +396,10 @@ pub(crate) fn text_reply_message(body: &[u8]) -> String {
 fn avro_wrapper_head(body: &[u8]) -> Option<(&str, std::borrow::Cow<'_, str>)> {
     let (status, rest) = avro_string(body)?;
     let (message, _) = avro_string(rest)?;
-    Some((std::str::from_utf8(status).ok()?, String::from_utf8_lossy(message)))
+    Some((
+        std::str::from_utf8(status).ok()?,
+        String::from_utf8_lossy(message),
+    ))
 }
 
 /// An Avro string at the start of `bytes`, and what follows it.
@@ -405,24 +425,44 @@ mod tests {
     #[test]
     fn the_message_decides_before_the_status() {
         // A 503 meaning offline fails over; one meaning busy is re-sent
-        assert_eq!(of_reply(503, "Service Unavailable", Some("Kinetica is offline")), Reply::FailOver);
-        assert_eq!(of_reply(503, "Service Unavailable", Some("busy")), Reply::Resend);
+        assert_eq!(
+            of_reply(503, "Service Unavailable", Some("Kinetica is offline")),
+            Reply::FailOver
+        );
+        assert_eq!(
+            of_reply(503, "Service Unavailable", Some("busy")),
+            Reply::Resend
+        );
         assert_eq!(of_reply(503, "Service Unavailable", None), Reply::Resend);
         // Not ready, whatever the status
         for status in [200, 400, 500, 503] {
-            assert_eq!(of_reply(status, "", Some("[HA] Unavailable: Producer not available")), Reply::RankNotReady);
+            assert_eq!(
+                of_reply(status, "", Some("[HA] Unavailable: Producer not available")),
+                Reply::RankNotReady
+            );
         }
         // Draining shares the prefix, but fails over
-        assert_eq!(of_reply(400, "Bad Request", Some("Unavailable: Draining HA queue")), Reply::FailOver);
+        assert_eq!(
+            of_reply(400, "Bad Request", Some("Unavailable: Draining HA queue")),
+            Reply::FailOver
+        );
     }
 
     #[test]
     fn every_server_state_fails_over() {
         for message in SERVER_STATE_MESSAGES {
-            assert_eq!(of_reply(400, "Bad Request", Some(&format!("Error: {message}."))), Reply::FailOver, "{message}");
+            assert_eq!(
+                of_reply(400, "Bad Request", Some(&format!("Error: {message}."))),
+                Reply::FailOver,
+                "{message}"
+            );
         }
         for reason in SERVER_STATE_REASONS {
-            assert_eq!(of_reply(503, &reason.to_uppercase(), None), Reply::FailOver, "{reason}");
+            assert_eq!(
+                of_reply(503, &reason.to_uppercase(), None),
+                Reply::FailOver,
+                "{reason}"
+            );
             // Only on a 503
             assert_eq!(of_reply(400, reason, None), Reply::Report, "{reason}");
         }
@@ -430,12 +470,28 @@ mod tests {
 
     #[test]
     fn a_rank_failure_is_re_sent_only_if_repeatable() {
-        for message in ["Rank 3 non-responsive", "x: Rank 12 non-responsive; y", "Failed to send insert request to other rank"] {
-            assert_eq!(of_reply(400, "Bad Request", Some(message)), Reply::RankFailure, "{message}");
+        for message in [
+            "Rank 3 non-responsive",
+            "x: Rank 12 non-responsive; y",
+            "Failed to send insert request to other rank",
+        ] {
+            assert_eq!(
+                of_reply(400, "Bad Request", Some(message)),
+                Reply::RankFailure,
+                "{message}"
+            );
         }
         assert_eq!(of_reply(503, " Network Error ", None), Reply::RankFailure);
-        for message in ["Rank non-responsive", "Rank x non-responsive", "Rank 3 is fine"] {
-            assert_eq!(of_reply(400, "Bad Request", Some(message)), Reply::Report, "{message}");
+        for message in [
+            "Rank non-responsive",
+            "Rank x non-responsive",
+            "Rank 3 is fine",
+        ] {
+            assert_eq!(
+                of_reply(400, "Bad Request", Some(message)),
+                Reply::Report,
+                "{message}"
+            );
         }
         assert_eq!(Reply::RankFailure.resend(), Some(Resend::IfRepeatable));
     }
@@ -444,11 +500,17 @@ mod tests {
     fn statuses_decide_what_no_message_does() {
         assert_eq!(of_reply(502, "Bad Gateway", Some("x")), Reply::Resend);
         assert_eq!(of_reply(504, "Gateway Timeout", Some("x")), Reply::Resend);
-        assert_eq!(of_reply(500, "Internal Server Error", Some("x")), Reply::FailOver);
+        assert_eq!(
+            of_reply(500, "Internal Server Error", Some("x")),
+            Reply::FailOver
+        );
         assert_eq!(of_reply(400, "Bad Request", Some("x")), Reply::Report);
         assert_eq!(of_reply(401, "Unauthorized", None), Reply::Report);
         // Reported, though a 503
-        assert_eq!(of_reply(503, "", Some("only accessible from head host manager")), Reply::Report);
+        assert_eq!(
+            of_reply(503, "", Some("only accessible from head host manager")),
+            Reply::Report
+        );
     }
 
     #[test]
@@ -468,7 +530,10 @@ mod tests {
         assert_eq!(retries.uncertain_failure(), None);
         retries.note_resent_after_uncertain_failure("lost".into());
         retries.note_resent();
-        assert_eq!((retries.uncertain_failure().as_deref(), retries.resends()), (Some("lost"), 1));
+        assert_eq!(
+            (retries.uncertain_failure().as_deref(), retries.resends()),
+            (Some("lost"), 1)
+        );
     }
 
     /// An Avro response wrapper's start: its status and message.
@@ -486,9 +551,15 @@ mod tests {
     fn a_replys_message_is_read_by_its_content_type() {
         let avro = Some("application/octet-stream");
         assert_eq!(failed_reply_message(200, avro, &wrapper("OK", "")), None);
-        assert_eq!(failed_reply_message(400, avro, &wrapper("ERROR", "bad")), Some(Some("bad".into())));
+        assert_eq!(
+            failed_reply_message(400, avro, &wrapper("ERROR", "bad")),
+            Some(Some("bad".into()))
+        );
         // An ERROR is a failure whatever the status; an OK is not
-        assert_eq!(failed_reply_message(200, avro, &wrapper("ERROR", "x")), Some(Some("x".into())));
+        assert_eq!(
+            failed_reply_message(200, avro, &wrapper("ERROR", "x")),
+            Some(Some("x".into()))
+        );
         assert_eq!(failed_reply_message(503, avro, &wrapper("OK", "")), None);
         // No wrapper
         assert_eq!(failed_reply_message(503, avro, b""), Some(None));
@@ -496,16 +567,34 @@ mod tests {
         assert_eq!(failed_reply_message(502, None, &[0xff]), Some(None));
 
         let json = Some("application/json");
-        assert_eq!(failed_reply_message(200, json, br#"{"status":"ERROR","message":"m"}"#), None);
+        assert_eq!(
+            failed_reply_message(200, json, br#"{"status":"ERROR","message":"m"}"#),
+            None
+        );
         let not_ready = br#"{"status":"ERROR","message":"Unavailable: Consumer not created"}"#;
-        assert_eq!(failed_reply_message(200, json, not_ready), Some(Some("Unavailable: Consumer not created".into())));
-        assert_eq!(failed_reply_message(400, json, br#"{"status":"ERROR","message":"m"}"#), Some(Some("m".into())));
+        assert_eq!(
+            failed_reply_message(200, json, not_ready),
+            Some(Some("Unavailable: Consumer not created".into()))
+        );
+        assert_eq!(
+            failed_reply_message(400, json, br#"{"status":"ERROR","message":"m"}"#),
+            Some(Some("m".into()))
+        );
         assert_eq!(failed_reply_message(503, json, b"not json"), Some(None));
 
         let text = Some("text/html");
-        assert_eq!(failed_reply_message(200, text, b"<html/>"), Some(Some("<html/>".into())));
+        assert_eq!(
+            failed_reply_message(200, text, b"<html/>"),
+            Some(Some("<html/>".into()))
+        );
         let long = vec![b'x'; TEXT_REPLY_MESSAGE_LIMIT + 10];
-        assert_eq!(failed_reply_message(502, text, &long).unwrap().unwrap().len(), TEXT_REPLY_MESSAGE_LIMIT);
+        assert_eq!(
+            failed_reply_message(502, text, &long)
+                .unwrap()
+                .unwrap()
+                .len(),
+            TEXT_REPLY_MESSAGE_LIMIT
+        );
     }
 
     #[test]

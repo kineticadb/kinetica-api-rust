@@ -24,13 +24,13 @@ use std::sync::Arc;
 /// Test record with shard key columns
 #[derive(Serialize, Clone, Default, Debug)]
 struct TestRecord {
-    i8_val: i32,  // int8 type (stored as i32)
-    i16_sk: i32,  // int16, shard_key
-    s1: String,   // string, shard_key
-    i16_2: i32,   // int16
-    i1_sk: i32,   // int, shard_key
-    d_sk: f64,    // double, shard_key
-    f_sk: f32,    // float, shard_key
+    i8_val: i32, // int8 type (stored as i32)
+    i16_sk: i32, // int16, shard_key
+    s1: String,  // string, shard_key
+    i16_2: i32,  // int16
+    i1_sk: i32,  // int, shard_key
+    d_sk: f64,   // double, shard_key
+    f_sk: f32,   // float, shard_key
 }
 
 impl ShardKeyExtractor for TestRecord {
@@ -47,16 +47,14 @@ impl ShardKeyExtractor for TestRecord {
 
 impl KineticaRecord for TestRecord {
     fn avro_schema(&self) -> &'static str {
-        avro_schema!(
-            AvroSchemaBuilder::new("test_record")
-                .int_field("i8_val")
-                .int_field("i16_sk")
-                .string_field("s1")
-                .int_field("i16_2")
-                .int_field("i1_sk")
-                .double_field("d_sk")
-                .float_field("f_sk")
-        )
+        avro_schema!(AvroSchemaBuilder::new("test_record")
+            .int_field("i8_val")
+            .int_field("i16_sk")
+            .string_field("s1")
+            .int_field("i16_2")
+            .int_field("i1_sk")
+            .double_field("d_sk")
+            .float_field("f_sk"))
     }
 
     fn type_properties() -> HashMap<String, Vec<String>> {
@@ -81,7 +79,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     // Configuration from environment
-    let kinetica_url = gpudb_examples::common::kinetica_url().unwrap_or_else(|| "http://localhost:9191".to_string());
+    let kinetica_url = gpudb_examples::common::kinetica_url()
+        .unwrap_or_else(|| "http://localhost:9191".to_string());
     let username = gpudb_examples::common::kinetica_user();
     let password = gpudb_examples::common::kinetica_password();
     let table_name = "test_shard_key_rust";
@@ -150,16 +149,96 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Generate test data
     let test_data: Vec<TestRecord> = vec![
-        TestRecord { i8_val: 1, i16_sk: 100, s1: "A".to_string(), i16_2: 200, i1_sk: 1000, d_sk: 123.45, f_sk: 67.89 },
-        TestRecord { i8_val: 2, i16_sk: 101, s1: "Hello World".to_string(), i16_2: 201, i1_sk: 2000, d_sk: 234.56, f_sk: 78.90 },
-        TestRecord { i8_val: 3, i16_sk: 102, s1: "The quick brown fox".to_string(), i16_2: 202, i1_sk: 3000, d_sk: 345.67, f_sk: 89.01 },
-        TestRecord { i8_val: 4, i16_sk: 103, s1: "Systems programming".to_string(), i16_2: 203, i1_sk: 4000, d_sk: 456.78, f_sk: 90.12 },
-        TestRecord { i8_val: 5, i16_sk: 104, s1: "Rust programming".to_string(), i16_2: 204, i1_sk: 5000, d_sk: 567.89, f_sk: 1.23 },
-        TestRecord { i8_val: 6, i16_sk: 105, s1: "Data structures".to_string(), i16_2: 205, i1_sk: 6000, d_sk: 678.90, f_sk: 12.34 },
-        TestRecord { i8_val: 7, i16_sk: 106, s1: "Object-oriented design".to_string(), i16_2: 206, i1_sk: 7000, d_sk: 789.01, f_sk: 23.45 },
-        TestRecord { i8_val: 8, i16_sk: 107, s1: "Big Data".to_string(), i16_2: 207, i1_sk: 8000, d_sk: 890.12, f_sk: 34.56 },
-        TestRecord { i8_val: 9, i16_sk: 108, s1: "Machine Learning".to_string(), i16_2: 208, i1_sk: 9000, d_sk: 901.23, f_sk: 45.67 },
-        TestRecord { i8_val: 10, i16_sk: 109, s1: "Cloud computing".to_string(), i16_2: 209, i1_sk: 10000, d_sk: 112.34, f_sk: 56.78 },
+        TestRecord {
+            i8_val: 1,
+            i16_sk: 100,
+            s1: "A".to_string(),
+            i16_2: 200,
+            i1_sk: 1000,
+            d_sk: 123.45,
+            f_sk: 67.89,
+        },
+        TestRecord {
+            i8_val: 2,
+            i16_sk: 101,
+            s1: "Hello World".to_string(),
+            i16_2: 201,
+            i1_sk: 2000,
+            d_sk: 234.56,
+            f_sk: 78.90,
+        },
+        TestRecord {
+            i8_val: 3,
+            i16_sk: 102,
+            s1: "The quick brown fox".to_string(),
+            i16_2: 202,
+            i1_sk: 3000,
+            d_sk: 345.67,
+            f_sk: 89.01,
+        },
+        TestRecord {
+            i8_val: 4,
+            i16_sk: 103,
+            s1: "Systems programming".to_string(),
+            i16_2: 203,
+            i1_sk: 4000,
+            d_sk: 456.78,
+            f_sk: 90.12,
+        },
+        TestRecord {
+            i8_val: 5,
+            i16_sk: 104,
+            s1: "Rust programming".to_string(),
+            i16_2: 204,
+            i1_sk: 5000,
+            d_sk: 567.89,
+            f_sk: 1.23,
+        },
+        TestRecord {
+            i8_val: 6,
+            i16_sk: 105,
+            s1: "Data structures".to_string(),
+            i16_2: 205,
+            i1_sk: 6000,
+            d_sk: 678.90,
+            f_sk: 12.34,
+        },
+        TestRecord {
+            i8_val: 7,
+            i16_sk: 106,
+            s1: "Object-oriented design".to_string(),
+            i16_2: 206,
+            i1_sk: 7000,
+            d_sk: 789.01,
+            f_sk: 23.45,
+        },
+        TestRecord {
+            i8_val: 8,
+            i16_sk: 107,
+            s1: "Big Data".to_string(),
+            i16_2: 207,
+            i1_sk: 8000,
+            d_sk: 890.12,
+            f_sk: 34.56,
+        },
+        TestRecord {
+            i8_val: 9,
+            i16_sk: 108,
+            s1: "Machine Learning".to_string(),
+            i16_2: 208,
+            i1_sk: 9000,
+            d_sk: 901.23,
+            f_sk: 45.67,
+        },
+        TestRecord {
+            i8_val: 10,
+            i16_sk: 109,
+            s1: "Cloud computing".to_string(),
+            i16_2: 209,
+            i1_sk: 10000,
+            d_sk: 112.34,
+            f_sk: 56.78,
+        },
     ];
 
     // Insert data using BulkInserter

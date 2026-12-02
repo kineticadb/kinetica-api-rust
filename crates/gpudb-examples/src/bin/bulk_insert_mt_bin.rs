@@ -15,9 +15,9 @@ use gpudb_examples::common;
 // System allocator is better for this workload
 
 use gpudb_api::{
-    avro_schema, AvroSchemaBuilder, KineticaColumnProperties,
-    Kinetica, BulkInserter, KineticaRecord, KineticaError, TypePropertiesBuilder, ShardKeyExtractor, ShardKeyValue, ShardKeyValues,
-    CreateTableRequest, CreateTypeRequest, ExecuteSqlRequest, CreateSchemaRequest,
+    avro_schema, AvroSchemaBuilder, BulkInserter, CreateSchemaRequest, CreateTableRequest,
+    CreateTypeRequest, ExecuteSqlRequest, Kinetica, KineticaColumnProperties, KineticaError,
+    KineticaRecord, ShardKeyExtractor, ShardKeyValue, ShardKeyValues, TypePropertiesBuilder,
 };
 use smallvec::smallvec;
 use std::sync::Arc;
@@ -27,19 +27,21 @@ const RECS_PER_THREAD: usize = 1_000_000;
 
 #[derive(serde::Serialize, Clone, Default)] // Add Default
 struct BenchmarkRecord {
-    pub id: i32, pub thread_id: i32, pub timestamp: i64, pub name: String, pub score: f64,
+    pub id: i32,
+    pub thread_id: i32,
+    pub timestamp: i64,
+    pub name: String,
+    pub score: f64,
 }
 
 impl KineticaRecord for BenchmarkRecord {
     fn avro_schema(&self) -> &'static str {
-        avro_schema!(
-            AvroSchemaBuilder::new("BenchmarkRecord")
-                .int_field("id")
-                .int_field("thread_id")
-                .long_field("timestamp")
-                .string_field("name")
-                .double_field("score")
-        )
+        avro_schema!(AvroSchemaBuilder::new("BenchmarkRecord")
+            .int_field("id")
+            .int_field("thread_id")
+            .long_field("timestamp")
+            .string_field("name")
+            .double_field("score"))
     }
     fn type_properties() -> std::collections::HashMap<String, Vec<String>> {
         TypePropertiesBuilder::new()
@@ -72,48 +74,58 @@ async fn main() -> Result<(), KineticaError> {
     // Drop schema if it exists (with CASCADE to drop all contained objects)
     println!("Dropping schema '{schema_name}' if exists...");
     let drop_schema_sql = format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE");
-    let _ = kinetica.execute_sql_raw(&ExecuteSqlRequest {
-        statement: drop_schema_sql,
-        offset: 0,
-        limit: -9999,
-        encoding: "json".to_string(),
-        ..Default::default()
-    }).await;
+    let _ = kinetica
+        .execute_sql_raw(&ExecuteSqlRequest {
+            statement: drop_schema_sql,
+            offset: 0,
+            limit: -9999,
+            encoding: "json".to_string(),
+            ..Default::default()
+        })
+        .await;
 
     // Create schema
     println!("Creating schema '{schema_name}'...");
-    let _ = kinetica.create_schema_raw(&CreateSchemaRequest {
-        schema_name: schema_name.to_string(),
-        options: std::collections::HashMap::new(),
-    }).await;
+    let _ = kinetica
+        .create_schema_raw(&CreateSchemaRequest {
+            schema_name: schema_name.to_string(),
+            options: std::collections::HashMap::new(),
+        })
+        .await;
 
     // Drop table if it exists (no longer necessary due to CASCADE, but kept for clarity)
     println!("Dropping table if exists...");
     let drop_sql = format!("DROP TABLE IF EXISTS {table}");
-    let _ = kinetica.execute_sql_raw(&ExecuteSqlRequest {
-        statement: drop_sql,
-        offset: 0,
-        limit: -9999,
-        encoding: "json".to_string(),
-        ..Default::default()
-    }).await;
+    let _ = kinetica
+        .execute_sql_raw(&ExecuteSqlRequest {
+            statement: drop_sql,
+            offset: 0,
+            limit: -9999,
+            encoding: "json".to_string(),
+            ..Default::default()
+        })
+        .await;
 
     // Create type
     println!("Creating type...");
-    let res = kinetica.create_type_raw(&CreateTypeRequest {
-        type_definition: BenchmarkRecord::default().avro_schema().to_string(),
-        label: "bench_type_bin".into(),
-        properties: BenchmarkRecord::type_properties(),
-        ..Default::default()
-    }).await?;
+    let res = kinetica
+        .create_type_raw(&CreateTypeRequest {
+            type_definition: BenchmarkRecord::default().avro_schema().to_string(),
+            label: "bench_type_bin".into(),
+            properties: BenchmarkRecord::type_properties(),
+            ..Default::default()
+        })
+        .await?;
 
     // Create table
     println!("Creating table...");
-    kinetica.create_table_raw(&CreateTableRequest {
-        table_name: table.clone(),
-        type_id: res.type_id,
-        ..Default::default()
-    }).await?;
+    kinetica
+        .create_table_raw(&CreateTableRequest {
+            table_name: table.clone(),
+            type_id: res.type_id,
+            ..Default::default()
+        })
+        .await?;
 
     // 50K records per batch suits most systems
     // Note: 20K batches were tested but gave similar/slightly worse performance
@@ -122,7 +134,12 @@ async fn main() -> Result<(), KineticaError> {
     let barrier = Arc::new(Barrier::new(threads));
     let start = std::time::Instant::now();
 
-    println!("Starting {} threads to insert {} records each ({} total) using binary encoding...", threads, RECS_PER_THREAD, threads * RECS_PER_THREAD);
+    println!(
+        "Starting {} threads to insert {} records each ({} total) using binary encoding...",
+        threads,
+        RECS_PER_THREAD,
+        threads * RECS_PER_THREAD
+    );
     println!("Configuration: 50K batch size, 16 flush workers, Arc<T> zero-copy, flume MPMC channel, hyper client, binary (Avro) encoding");
     let mut handles = vec![];
     for t in 0..threads {
@@ -140,7 +157,7 @@ async fn main() -> Result<(), KineticaError> {
                     thread_id: t as i32,
                     timestamp: chrono::Utc::now().timestamp_millis(),
                     name: format!("u_{id}"),
-                    score: 1.0
+                    score: 1.0,
                 }));
             }
 
@@ -151,7 +168,9 @@ async fn main() -> Result<(), KineticaError> {
         }));
     }
 
-    for h in handles { h.await.unwrap(); }
+    for h in handles {
+        h.await.unwrap();
+    }
 
     println!("Flushing remaining buffered records...");
     ins.flush().await?;
@@ -161,13 +180,15 @@ async fn main() -> Result<(), KineticaError> {
     let mut prev_count = 0i64;
     let mut stable_iterations = 0;
 
-    for _ in 0..30 {  // Max 30 seconds
+    for _ in 0..30 {
+        // Max 30 seconds
         tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
         let current_count = ins.count_inserted();
 
         if current_count == prev_count {
             stable_iterations += 1;
-            if stable_iterations >= 3 {  // Stable for 3 seconds
+            if stable_iterations >= 3 {
+                // Stable for 3 seconds
                 break;
             }
         } else {
@@ -186,7 +207,10 @@ async fn main() -> Result<(), KineticaError> {
     println!("========================================");
     println!("Total Records Attempted : {}", threads * RECS_PER_THREAD);
     println!("Total Records Inserted  : {final_count}");
-    println!("Success Rate            : {:.2}%", (final_count as f64 / (threads * RECS_PER_THREAD) as f64) * 100.0);
+    println!(
+        "Success Rate            : {:.2}%",
+        (final_count as f64 / (threads * RECS_PER_THREAD) as f64) * 100.0
+    );
     println!("Total Time Elapsed      : {:.2} seconds", d.as_secs_f64());
     println!("Overall Throughput      : {actual_throughput:.2} rec/s");
     println!("Encoding                : Binary (Avro)");

@@ -32,11 +32,9 @@
 //! ```
 
 use gpudb_api::{
-    BulkInserter, BulkInserterOptions,
-    CreateSchemaRequest, CreateTableRequest, CreateTypeRequest, ExecuteSqlRequest,
-    FlushOptions, Kinetica,
-    KineticaOptions, KineticaRecord, ShardKeyExtractor, ShardKeyValue, ShardKeyValues,
-    TypePropertiesBuilder,
+    BulkInserter, BulkInserterOptions, CreateSchemaRequest, CreateTableRequest, CreateTypeRequest,
+    ExecuteSqlRequest, FlushOptions, Kinetica, KineticaOptions, KineticaRecord, ShardKeyExtractor,
+    ShardKeyValue, ShardKeyValues, TypePropertiesBuilder,
 };
 use smallvec::smallvec;
 use std::collections::HashMap;
@@ -170,8 +168,9 @@ pub struct MetricsCollector<T> {
     max_history_size: usize,
 }
 
-impl<T: serde::Serialize + KineticaRecord + ShardKeyExtractor + Send + Sync + 'static + Default>
-    MetricsCollector<T>
+impl<
+        T: serde::Serialize + KineticaRecord + ShardKeyExtractor + Send + Sync + 'static + Default,
+    > MetricsCollector<T>
 {
     /// Create a new MetricsCollector that monitors an existing BulkInserter.
     ///
@@ -277,9 +276,12 @@ impl<T: serde::Serialize + KineticaRecord + ShardKeyExtractor + Send + Sync + 's
         }
 
         // Store current values for next rate calculation
-        self.prev_inserted.store(total_inserted as u64, Ordering::Relaxed);
-        self.prev_updated.store(total_updated as u64, Ordering::Relaxed);
-        self.prev_errors.store(error_count as u64, Ordering::Relaxed);
+        self.prev_inserted
+            .store(total_inserted as u64, Ordering::Relaxed);
+        self.prev_updated
+            .store(total_updated as u64, Ordering::Relaxed);
+        self.prev_errors
+            .store(error_count as u64, Ordering::Relaxed);
         *self.prev_timestamp.write().await = now;
 
         // ----------------------------------------------------------------
@@ -395,9 +397,15 @@ impl ConsoleDashboard {
     pub fn render(&self, metrics: &DashboardMetrics) {
         self.clear_screen();
 
-        println!("╔══════════════════════════════════════════════════════════════════════════════╗");
-        println!("║                    BULKINSERTER MONITORING DASHBOARD                         ║");
-        println!("╠══════════════════════════════════════════════════════════════════════════════╣");
+        println!(
+            "╔══════════════════════════════════════════════════════════════════════════════╗"
+        );
+        println!(
+            "║                    BULKINSERTER MONITORING DASHBOARD                         ║"
+        );
+        println!(
+            "╠══════════════════════════════════════════════════════════════════════════════╣"
+        );
 
         // Uptime and timestamp
         println!(
@@ -406,9 +414,15 @@ impl ConsoleDashboard {
             chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
         );
 
-        println!("╠══════════════════════════════════════════════════════════════════════════════╣");
-        println!("║  THROUGHPUT                                                                  ║");
-        println!("╠══════════════════════════════════════════════════════════════════════════════╣");
+        println!(
+            "╠══════════════════════════════════════════════════════════════════════════════╣"
+        );
+        println!(
+            "║  THROUGHPUT                                                                  ║"
+        );
+        println!(
+            "╠══════════════════════════════════════════════════════════════════════════════╣"
+        );
 
         // Record counts
         println!(
@@ -422,7 +436,9 @@ impl ConsoleDashboard {
             format_number(metrics.total_processed)
         );
 
-        println!("║                                                                              ║");
+        println!(
+            "║                                                                              ║"
+        );
 
         // Rates
         let rate_bar = create_rate_bar(metrics.throughput_rate, 500_000.0, 30);
@@ -439,9 +455,15 @@ impl ConsoleDashboard {
             metrics.throughput_rate, rate_bar
         );
 
-        println!("╠══════════════════════════════════════════════════════════════════════════════╣");
-        println!("║  QUEUE & BACKPRESSURE                                                        ║");
-        println!("╠══════════════════════════════════════════════════════════════════════════════╣");
+        println!(
+            "╠══════════════════════════════════════════════════════════════════════════════╣"
+        );
+        println!(
+            "║  QUEUE & BACKPRESSURE                                                        ║"
+        );
+        println!(
+            "╠══════════════════════════════════════════════════════════════════════════════╣"
+        );
 
         // Queue status
         println!(
@@ -477,11 +499,21 @@ impl ConsoleDashboard {
             );
         }
 
-        println!("╠══════════════════════════════════════════════════════════════════════════════╣");
-        println!("║  ERRORS & WARNINGS                                                           ║");
-        println!("╠══════════════════════════════════════════════════════════════════════════════╣");
+        println!(
+            "╠══════════════════════════════════════════════════════════════════════════════╣"
+        );
+        println!(
+            "║  ERRORS & WARNINGS                                                           ║"
+        );
+        println!(
+            "╠══════════════════════════════════════════════════════════════════════════════╣"
+        );
 
-        let error_status = if metrics.error_count > 0 { "⚠" } else { "✓" };
+        let error_status = if metrics.error_count > 0 {
+            "⚠"
+        } else {
+            "✓"
+        };
         println!(
             "║  Errors: {:>6} {}    Warnings: {:>6}    Error Rate: {:>8.2}/s              ║",
             metrics.error_count, error_status, metrics.warning_count, metrics.error_rate
@@ -489,21 +521,36 @@ impl ConsoleDashboard {
 
         // Show recent errors if any
         if self.show_errors && !metrics.recent_errors.is_empty() {
-            println!("║                                                                              ║");
-            println!("║  Recent Errors:                                                              ║");
+            println!(
+                "║                                                                              ║"
+            );
+            println!(
+                "║  Recent Errors:                                                              ║"
+            );
             for (i, err) in metrics.recent_errors.iter().take(3).enumerate() {
                 let msg = if err.message.len() > 50 {
                     format!("{}...", &err.message[..47])
                 } else {
                     err.message.clone()
                 };
-                println!("║    {}. {} ({} recs)                              ║", i + 1, msg, err.record_count);
+                println!(
+                    "║    {}. {} ({} recs)                              ║",
+                    i + 1,
+                    msg,
+                    err.record_count
+                );
             }
         }
 
-        println!("╠══════════════════════════════════════════════════════════════════════════════╣");
-        println!("║  CONFIGURATION                                                               ║");
-        println!("╠══════════════════════════════════════════════════════════════════════════════╣");
+        println!(
+            "╠══════════════════════════════════════════════════════════════════════════════╣"
+        );
+        println!(
+            "║  CONFIGURATION                                                               ║"
+        );
+        println!(
+            "╠══════════════════════════════════════════════════════════════════════════════╣"
+        );
 
         let multi_head = if metrics.multi_head_enabled {
             "Enabled"
@@ -519,7 +566,9 @@ impl ConsoleDashboard {
             metrics.max_in_flight, metrics.avg_batch_time_ms
         );
 
-        println!("╚══════════════════════════════════════════════════════════════════════════════╝");
+        println!(
+            "╚══════════════════════════════════════════════════════════════════════════════╝"
+        );
         println!();
         println!("Press Ctrl+C to stop");
     }
@@ -540,10 +589,7 @@ fn format_number(n: i64) -> String {
 fn create_rate_bar(rate: f64, max_rate: f64, width: usize) -> String {
     let filled = ((rate / max_rate) * width as f64).min(width as f64) as usize;
     let empty = width - filled;
-    format!("{}{}",
-        "█".repeat(filled),
-        "░".repeat(empty)
-    )
+    format!("{}{}", "█".repeat(filled), "░".repeat(empty))
 }
 
 fn create_utilization_bar(pct: f64, width: usize) -> String {
@@ -551,11 +597,11 @@ fn create_utilization_bar(pct: f64, width: usize) -> String {
     let empty = width - filled;
 
     let bar_char = if pct > 90.0 {
-        "▓"  // Critical
+        "▓" // Critical
     } else if pct > 70.0 {
-        "▒"  // Warning
+        "▒" // Warning
     } else {
-        "█"  // Normal
+        "█" // Normal
     };
 
     format!("{}{}", bar_char.repeat(filled), "░".repeat(empty))
@@ -596,9 +642,7 @@ impl KineticaRecord for DashboardTestRecord {
     }
 
     fn type_properties() -> HashMap<String, Vec<String>> {
-        TypePropertiesBuilder::new()
-            .shard_key("id")
-            .build()
+        TypePropertiesBuilder::new().shard_key("id").build()
     }
 }
 
@@ -621,7 +665,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!();
 
     // Get Kinetica URL
-    let url = gpudb_examples::common::kinetica_url().unwrap_or_else(|| "http://localhost:9191".to_string());
+    let url = gpudb_examples::common::kinetica_url()
+        .unwrap_or_else(|| "http://localhost:9191".to_string());
     println!("Connecting to Kinetica at: {url}");
 
     // Create client
@@ -730,7 +775,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // The monitoring dashboard reads metrics while inserts are happening.
     // ========================================================================
 
-    let inserter_producer = inserter.clone();  // Another Arc clone for the producer
+    let inserter_producer = inserter.clone(); // Another Arc clone for the producer
     let running_producer = running.clone();
     let producer_handle = tokio::spawn(async move {
         let mut id = 0i32;

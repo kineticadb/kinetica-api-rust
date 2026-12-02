@@ -88,7 +88,9 @@ fn parse(text: &str, root: Frame) -> Result<(), ()> {
                     if x.next_clean() != ':' {
                         return Err(());
                     }
-                    let Some(Frame::Object(names)) = stack.last_mut() else { return Err(()) };
+                    let Some(Frame::Object(names)) = stack.last_mut() else {
+                        return Err(());
+                    };
                     // A name given twice is an error
                     if !names.insert(name) {
                         return Err(());
@@ -187,7 +189,14 @@ struct Tokener {
 
 impl Tokener {
     fn new(text: &str) -> Self {
-        Tokener { chars: text.chars().collect(), position: 0, eof: false, index: 0, previous: '\0', use_previous: false }
+        Tokener {
+            chars: text.chars().collect(),
+            position: 0,
+            eof: false,
+            index: 0,
+            previous: '\0',
+            use_previous: false,
+        }
     }
 
     /// The next character, or NUL at the end.
@@ -340,7 +349,9 @@ fn string_to_number(text: &str) -> Option<String> {
             // A negative zero is written as a double
             Some(value) if text.starts_with('-') && value.is_zero() => Some("-0.0".to_string()),
             Some(value) => Some(value.to_string()),
-            None => parse_double(text).filter(|v| v.is_finite()).map(double_to_string),
+            None => parse_double(text)
+                .filter(|v| v.is_finite())
+                .map(double_to_string),
         };
     }
     // A leading zero before another digit is not a number
@@ -382,7 +393,11 @@ impl BigDecimal {
         if whole.is_empty() && fraction.is_empty() {
             return None;
         }
-        if !whole.bytes().chain(fraction.bytes()).all(|b| b.is_ascii_digit()) {
+        if !whole
+            .bytes()
+            .chain(fraction.bytes())
+            .all(|b| b.is_ascii_digit())
+        {
             return None;
         }
         let exponent = match exponent {
@@ -393,7 +408,11 @@ impl BigDecimal {
         let digits = format!("{whole}{fraction}");
         let digits = digits.trim_start_matches('0');
         let digits = if digits.is_empty() { "0" } else { digits };
-        Some(BigDecimal { negative, digits: digits.to_string(), scale })
+        Some(BigDecimal {
+            negative,
+            digits: digits.to_string(),
+            scale,
+        })
     }
 
     fn is_zero(&self) -> bool {
@@ -444,11 +463,19 @@ fn parse_exponent(text: &str) -> Option<i64> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let significant = if digits.len() > 10 { digits.trim_start_matches('0') } else { digits };
+    let significant = if digits.len() > 10 {
+        digits.trim_start_matches('0')
+    } else {
+        digits
+    };
     if significant.len() > 10 {
         return None;
     }
-    let value: i64 = if significant.is_empty() { 0 } else { significant.parse().ok()? };
+    let value: i64 = if significant.is_empty() {
+        0
+    } else {
+        significant.parse().ok()?
+    };
     Some(if negative { -value } else { value })
 }
 
@@ -479,7 +506,11 @@ fn decimal_float(text: &str) -> Option<f64> {
     if whole.is_empty() && fraction.is_empty() {
         return None;
     }
-    if !whole.bytes().chain(fraction.bytes()).all(|b| b.is_ascii_digit()) {
+    if !whole
+        .bytes()
+        .chain(fraction.bytes())
+        .all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     if let Some(exponent) = exponent {
@@ -506,14 +537,22 @@ fn hex_float(text: &str) -> Option<f64> {
     if whole.is_empty() && fraction.is_empty() {
         return None;
     }
-    if !whole.chars().chain(fraction.chars()).all(|c| c.is_ascii_hexdigit()) {
+    if !whole
+        .chars()
+        .chain(fraction.chars())
+        .all(|c| c.is_ascii_hexdigit())
+    {
         return None;
     }
     let exponent_digits = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
     if exponent_digits.is_empty() || !exponent_digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let exponent: i64 = exponent.parse().unwrap_or(if exponent.starts_with('-') { i64::MIN / 2 } else { i64::MAX / 2 });
+    let exponent: i64 = exponent.parse().unwrap_or(if exponent.starts_with('-') {
+        i64::MIN / 2
+    } else {
+        i64::MAX / 2
+    });
 
     // The digits as one integer, scaled by a power of two
     let mut mantissa: u128 = 0;
@@ -553,167 +592,176 @@ mod tests {
 
     #[test]
     fn records_are_sent_as_one_array() {
-        assert_eq!(to_json_array(["{\"a\":1}", "{\"a\":2}"]), "[{\"a\":1},{\"a\":2}]");
+        assert_eq!(
+            to_json_array(["{\"a\":1}", "{\"a\":2}"]),
+            "[{\"a\":1},{\"a\":2}]"
+        );
         assert_eq!(to_json_array(Vec::<String>::new()), "[]");
-        assert_eq!(to_json_array(vec![String::from("x"), String::from("{")]), "[x,{]");
+        assert_eq!(
+            to_json_array(vec![String::from("x"), String::from("{")]),
+            "[x,{]"
+        );
     }
 
     // Each text, and whether it is taken for an object.
     #[test]
     fn records_are_valid_where_org_json_takes_them() {
         let cases: &[(&str, bool)] = &[
-        ("{}", true),
-        ("{\"a\":1}", true),
-        (" \t\n{\"a\":1}", true),
-        ("{\"a\":1} trailing", true),
-        ("{\"a\":1}}", true),
-        ("[1]", false),
-        ("", false),
-        ("{", false),
-        ("{\"a\"}", false),
-        ("{\"a\":}", false),
-        ("{\"a\":1,}", true),
-        ("{\"a\":1,,\"b\":2}", false),
-        ("{\"a\":1;\"b\":2}", true),
-        ("{\"a\":1;}", true),
-        ("{a:1}", true),
-        ("{'a':'b'}", true),
-        ("{\"a\":hello world}", true),
-        ("{\"a\":hello\tworld}", false),
-        ("{\"a\":\"x\",\"a\":\"y\"}", false),
-        ("{\"1\":1,1:2}", false),
-        ("{\"1E+2\":1,1e2:2}", false),
-        ("{\"-0.0\":1,-0:2}", false),
-        ("{\"true\":1,TRUE:2}", false),
-        ("{\"false\":1,fal\u{17f}e:2}", false),
-        ("{\"null\":1,Null:2}", false),
-        ("{\"0.0000010\":1,1.0E-6:2}", false),
-        ("{\"1.5\":1,1.5f:2}", false),
-        ("{\"3.0\":1,0x1.8p1:2}", false),
-        ("{\"240.0\":1,0x1ep3:2}", false),
-        ("{\"0.0\":1,1e-2147483648:2}", false),
-        ("{\"-0.0\":1,-1e-2147483648:2}", false),
-        ("{\"1e99999999999\":1,1e99999999999:2}", false),
-        ("{\"01\":1,01:2}", false),
-        ("{\"1\":1,01:2}", true),
-        ("{\"12.50\":1,00012.50:2}", false),
-        ("{\"5\":1,5.:2}", false),
-        ("{\"1E+5\":1,1.e5:2}", false),
-        ("{\"a\":[1,2,]}", true),
-        ("{\"a\":[,1]}", true),
-        ("{\"a\":[,]}", true),
-        ("{\"a\":[]}", true),
-        ("{\"a\":[1 2]}", true),
-        ("{\"a\":[1,,2]}", true),
-        ("{\"a\":[}", false),
-        ("{\"a\":{\"b\":{\"c\":[{\"d\":null}]}}}", true),
-        ("{\"a\":\"\\u00e9\"}", true),
-        ("{\"a\":\"\\u-123\"}", true),
-        ("{\"a\":\"\\u+12f\"}", true),
-        ("{\"a\":\"\\u12g4\"}", false),
-        ("{\"a\":\"\\u12\"}", false),
-        ("{\"a\":\"\\x\"}", false),
-        ("{\"a\":\"line\nbreak\"}", false),
-        ("{\"a\":\"tab\there\"}", true),
-        ("{\"a\":\"\\/\"}", true),
-        ("{\"a\":'it\\'s'}", true),
-        ("{\"a\":1/2}", false),
-        ("{\"a\":1#}", false),
-        ("{\"a\"=1}", false),
-        ("{\"a\":1=}", false),
-        ("{\"a\":1\0}", true),
-        ("{\"a\":1,\0\"b\":2}", false),
-        ("{\"x\":1\0;\"b\":2}", false),
-        ("{\"a\":\"\\u0041\"\0}", false),
-        ("\0{\"a\":1}", false),
-        ("{\"a\":tru\0e}", false),
-        ("{\"a\":\"x\0\"}", false),
-        ("{\"a\":1}\0garbage", true),
-        ("{\"a\" : 1 , \"b\" : [ 1 , { } ] }", true),
-        ("{\"\":1}", true),
-        ("{ :1}", false),
-        ("{\"a\":-}", true),
-        ("{\"a\":.5}", true),
-        ("{\"a\":NaN}", true),
-        ("{\"a\":1e5000}", true),
-        ("{\"a\":{}}", true),
-        ("{\"a\":{\"a\":1,\"a\":2}}", false),
-        ("{\"a\":{\"b\":1},\"b\":{\"b\":2}}", true),
-        ("{\"a\":[{\"x\":1,\"x\":1}]}", false),
-        ("{\"a\":\"x\"}{\"b\":1}", true),
-        ("{\"a\"\n:1}", true),
-        ("{\"a\":\n1\n}", true),
-        ("{\"a\":1\r}", true),
-        ("{\"a\":\"\\b\\f\\n\\r\\t\\\"\\\\\\/\\'\"}", true),
-        ("{\"a\":\"x\" \"b\":1}", false),
-        ("{\"a\":1,\"b\"}", false),
-        ("{\"a\":{\"b\":1}", false),
-        ("{\"a\" :[1,2],}", true),
-        ("{'a':1, a:2}", false),
-        ("{\" a\":1, a :2}", true),
-        ("{a b:1}", true),
-        ("{\"a\":[[[[]]]]}", true),
-        ("{\"k\":\"v\",}", true),
-        ("{,}", false),
-        ("{;}", false),
-        ("{\"a\":1,;}", false),
-        ("{\"a\":1;;}", false),
-        ("{\"a\":\"x\"\0,\"b\":2}", false),
-        ("\u{feff}{\"a\":1}", false),
-        ("{\"a\":\"\\u0000\"}", true),
-        ("{\"a\":1,\"b\":2,\"a\":3}", false),
-        ("{-:1, \"-\":2}", false),
-        ("{-0:1,\"-0\":2}", true),
-        ("{0e5:1,\"0E+5\":2}", false),
-        ("{1e2147483648:1,\"1E+2147483648\":2}", false),
-        ("{1.5e-2147483647:1,\"0.0\":2}", false),
-        ("{100e-2:1,\"1.00\":2}", false),
-        ("{\"x\":[1,2]  ,  \"y\":3}", true),
-        ("{\"a\":[1;2]}", false),
-        ("{\"a\":[1,2]x}", false),
-        ("{\"\\u0061\":1,\"a\":2}", false),
-        ("{'a\\\"b':1}", true),
-        ("{\"a\":\"\\u00\"}", false),
-        ("{\"a\":\"\\uD83D\\uDE00\"}", true),
-        ("{\"a\":\"\u{1f600}\"}", true),
-        ("{\"\u{1f600}\":1,\u{1f600}:2}", false),
-        ("{\"\\uD83D\\uDE00\":1,\"\u{1f600}\":2}", false),
-        ("{\"\\uD800\":1,\"\\uD801\":2}", true),
-        ("{\"a\":1}   ", true),
-        ("  ", false),
-        ("{\"a\":[1,\0]}", false),
-        ("{\"a\":[\0]}", false),
-        ("{\"1.5E10\":1,1.5e10f:2}", false),
-        ("{\"1.0E-7\":1,1e-7d:2}", false),
-        ("{\"a\":1,\n}", true),
-        ("{\"a\":\"b\"\t,\t\"c\":\"d\"}", true),
-        ("{\"a\":1,\"b\":}", false),
-        ("{\"a\":x\0y}", false),
-        ("{\"a\":\"s\",\0}", false),
-        ("{\"a\0\":1}", false),
-        ("{a\0:1}", false),
-        ("{\"x\":1\0;\"a\":\"\\u0041\"}", false),
-        ("{\"x\":1;\"a\":\"\\u0041\"}", true),
-        ("{\"a\":1}\n", true),
-        ("{\"a\":tRuE}", true),
-        ("{\"a\":[{},[],\"\",0,-1.5e3,true,null]}", true),
-        ("{\"a\":\"unterminated}", false),
-        ("{'a':\"mixed'}", false),
-        ("{\"a\":\"\\u+-12\"}", false),
-        ("{\"a\":\"\\u-fff\"}", true),
-        ("{\"o\u{212a}\":1,\"OK\":2}", true),
-        ("{OK:1,o\u{212a}:2}", true),
-        ("{\"a\":\"b\",\u{1}\"c\":\"d\"}", true),
-        ("{\u{1}\"a\":1}", true),
-        ("{\"a\":1\u{1}}", true),
-        ("{\"a\":x\u{1}}", true),
-        ("{\"a\":x\u{1}y}", false),
-        ("{\"a\":1e-7d}", true),
-        ("{\"a\":-0x1.8p1}", true),
-        ("{\"a\" :\"v\" ; \"b\":\"w\" , }", true),
-        ("{\"a\":\"b\"};", true),
+            ("{}", true),
+            ("{\"a\":1}", true),
+            (" \t\n{\"a\":1}", true),
+            ("{\"a\":1} trailing", true),
+            ("{\"a\":1}}", true),
+            ("[1]", false),
+            ("", false),
+            ("{", false),
+            ("{\"a\"}", false),
+            ("{\"a\":}", false),
+            ("{\"a\":1,}", true),
+            ("{\"a\":1,,\"b\":2}", false),
+            ("{\"a\":1;\"b\":2}", true),
+            ("{\"a\":1;}", true),
+            ("{a:1}", true),
+            ("{'a':'b'}", true),
+            ("{\"a\":hello world}", true),
+            ("{\"a\":hello\tworld}", false),
+            ("{\"a\":\"x\",\"a\":\"y\"}", false),
+            ("{\"1\":1,1:2}", false),
+            ("{\"1E+2\":1,1e2:2}", false),
+            ("{\"-0.0\":1,-0:2}", false),
+            ("{\"true\":1,TRUE:2}", false),
+            ("{\"false\":1,fal\u{17f}e:2}", false),
+            ("{\"null\":1,Null:2}", false),
+            ("{\"0.0000010\":1,1.0E-6:2}", false),
+            ("{\"1.5\":1,1.5f:2}", false),
+            ("{\"3.0\":1,0x1.8p1:2}", false),
+            ("{\"240.0\":1,0x1ep3:2}", false),
+            ("{\"0.0\":1,1e-2147483648:2}", false),
+            ("{\"-0.0\":1,-1e-2147483648:2}", false),
+            ("{\"1e99999999999\":1,1e99999999999:2}", false),
+            ("{\"01\":1,01:2}", false),
+            ("{\"1\":1,01:2}", true),
+            ("{\"12.50\":1,00012.50:2}", false),
+            ("{\"5\":1,5.:2}", false),
+            ("{\"1E+5\":1,1.e5:2}", false),
+            ("{\"a\":[1,2,]}", true),
+            ("{\"a\":[,1]}", true),
+            ("{\"a\":[,]}", true),
+            ("{\"a\":[]}", true),
+            ("{\"a\":[1 2]}", true),
+            ("{\"a\":[1,,2]}", true),
+            ("{\"a\":[}", false),
+            ("{\"a\":{\"b\":{\"c\":[{\"d\":null}]}}}", true),
+            ("{\"a\":\"\\u00e9\"}", true),
+            ("{\"a\":\"\\u-123\"}", true),
+            ("{\"a\":\"\\u+12f\"}", true),
+            ("{\"a\":\"\\u12g4\"}", false),
+            ("{\"a\":\"\\u12\"}", false),
+            ("{\"a\":\"\\x\"}", false),
+            ("{\"a\":\"line\nbreak\"}", false),
+            ("{\"a\":\"tab\there\"}", true),
+            ("{\"a\":\"\\/\"}", true),
+            ("{\"a\":'it\\'s'}", true),
+            ("{\"a\":1/2}", false),
+            ("{\"a\":1#}", false),
+            ("{\"a\"=1}", false),
+            ("{\"a\":1=}", false),
+            ("{\"a\":1\0}", true),
+            ("{\"a\":1,\0\"b\":2}", false),
+            ("{\"x\":1\0;\"b\":2}", false),
+            ("{\"a\":\"\\u0041\"\0}", false),
+            ("\0{\"a\":1}", false),
+            ("{\"a\":tru\0e}", false),
+            ("{\"a\":\"x\0\"}", false),
+            ("{\"a\":1}\0garbage", true),
+            ("{\"a\" : 1 , \"b\" : [ 1 , { } ] }", true),
+            ("{\"\":1}", true),
+            ("{ :1}", false),
+            ("{\"a\":-}", true),
+            ("{\"a\":.5}", true),
+            ("{\"a\":NaN}", true),
+            ("{\"a\":1e5000}", true),
+            ("{\"a\":{}}", true),
+            ("{\"a\":{\"a\":1,\"a\":2}}", false),
+            ("{\"a\":{\"b\":1},\"b\":{\"b\":2}}", true),
+            ("{\"a\":[{\"x\":1,\"x\":1}]}", false),
+            ("{\"a\":\"x\"}{\"b\":1}", true),
+            ("{\"a\"\n:1}", true),
+            ("{\"a\":\n1\n}", true),
+            ("{\"a\":1\r}", true),
+            ("{\"a\":\"\\b\\f\\n\\r\\t\\\"\\\\\\/\\'\"}", true),
+            ("{\"a\":\"x\" \"b\":1}", false),
+            ("{\"a\":1,\"b\"}", false),
+            ("{\"a\":{\"b\":1}", false),
+            ("{\"a\" :[1,2],}", true),
+            ("{'a':1, a:2}", false),
+            ("{\" a\":1, a :2}", true),
+            ("{a b:1}", true),
+            ("{\"a\":[[[[]]]]}", true),
+            ("{\"k\":\"v\",}", true),
+            ("{,}", false),
+            ("{;}", false),
+            ("{\"a\":1,;}", false),
+            ("{\"a\":1;;}", false),
+            ("{\"a\":\"x\"\0,\"b\":2}", false),
+            ("\u{feff}{\"a\":1}", false),
+            ("{\"a\":\"\\u0000\"}", true),
+            ("{\"a\":1,\"b\":2,\"a\":3}", false),
+            ("{-:1, \"-\":2}", false),
+            ("{-0:1,\"-0\":2}", true),
+            ("{0e5:1,\"0E+5\":2}", false),
+            ("{1e2147483648:1,\"1E+2147483648\":2}", false),
+            ("{1.5e-2147483647:1,\"0.0\":2}", false),
+            ("{100e-2:1,\"1.00\":2}", false),
+            ("{\"x\":[1,2]  ,  \"y\":3}", true),
+            ("{\"a\":[1;2]}", false),
+            ("{\"a\":[1,2]x}", false),
+            ("{\"\\u0061\":1,\"a\":2}", false),
+            ("{'a\\\"b':1}", true),
+            ("{\"a\":\"\\u00\"}", false),
+            ("{\"a\":\"\\uD83D\\uDE00\"}", true),
+            ("{\"a\":\"\u{1f600}\"}", true),
+            ("{\"\u{1f600}\":1,\u{1f600}:2}", false),
+            ("{\"\\uD83D\\uDE00\":1,\"\u{1f600}\":2}", false),
+            ("{\"\\uD800\":1,\"\\uD801\":2}", true),
+            ("{\"a\":1}   ", true),
+            ("  ", false),
+            ("{\"a\":[1,\0]}", false),
+            ("{\"a\":[\0]}", false),
+            ("{\"1.5E10\":1,1.5e10f:2}", false),
+            ("{\"1.0E-7\":1,1e-7d:2}", false),
+            ("{\"a\":1,\n}", true),
+            ("{\"a\":\"b\"\t,\t\"c\":\"d\"}", true),
+            ("{\"a\":1,\"b\":}", false),
+            ("{\"a\":x\0y}", false),
+            ("{\"a\":\"s\",\0}", false),
+            ("{\"a\0\":1}", false),
+            ("{a\0:1}", false),
+            ("{\"x\":1\0;\"a\":\"\\u0041\"}", false),
+            ("{\"x\":1;\"a\":\"\\u0041\"}", true),
+            ("{\"a\":1}\n", true),
+            ("{\"a\":tRuE}", true),
+            ("{\"a\":[{},[],\"\",0,-1.5e3,true,null]}", true),
+            ("{\"a\":\"unterminated}", false),
+            ("{'a':\"mixed'}", false),
+            ("{\"a\":\"\\u+-12\"}", false),
+            ("{\"a\":\"\\u-fff\"}", true),
+            ("{\"o\u{212a}\":1,\"OK\":2}", true),
+            ("{OK:1,o\u{212a}:2}", true),
+            ("{\"a\":\"b\",\u{1}\"c\":\"d\"}", true),
+            ("{\u{1}\"a\":1}", true),
+            ("{\"a\":1\u{1}}", true),
+            ("{\"a\":x\u{1}}", true),
+            ("{\"a\":x\u{1}y}", false),
+            ("{\"a\":1e-7d}", true),
+            ("{\"a\":-0x1.8p1}", true),
+            ("{\"a\" :\"v\" ; \"b\":\"w\" , }", true),
+            ("{\"a\":\"b\"};", true),
         ];
-        let wrong: Vec<_> = cases.iter().filter(|(text, valid)| is_valid_json(text) != *valid).collect();
+        let wrong: Vec<_> = cases
+            .iter()
+            .filter(|(text, valid)| is_valid_json(text) != *valid)
+            .collect();
         assert!(wrong.is_empty(), "misjudged: {wrong:#?}");
     }
 
@@ -721,70 +769,73 @@ mod tests {
     #[test]
     fn arrays_are_valid_where_org_json_takes_them() {
         let cases: &[(&str, bool)] = &[
-        ("[]", true),
-        ("[1,2]", true),
-        (" \t\n[1]", true),
-        ("[1] trailing", true),
-        ("[1]]", true),
-        ("{}", false),
-        ("", false),
-        ("  ", false),
-        ("[", false),
-        ("[,]", true),
-        ("[,1]", true),
-        ("[1,]", true),
-        ("[1,,2]", true),
-        ("[1 2]", true),
-        ("[1;2]", false),
-        ("[{\"a\":1,\"a\":2}]", false),
-        ("[{\"a\":1},{\"a\":2}]", true),
-        ("[\0]", false),
-        ("[1,\0]", false),
-        ("[1]\0x", true),
-        ("\0[1]", false),
-        ("[[[]]]", true),
-        ("[\"a\" \"b\"]", false),
-        ("['a']", true),
-        ("[a b]", true),
-        ("[1}", false),
-        ("[{]", false),
-        ("[1,2", false),
-        ("[}]", false),
-        ("[]x", true),
-        ("\u{feff}[1]", false),
-        ("[\"x\0\"]", false),
-        ("[null]", true),
-        ("[-]", true),
-        ("[,,]", true),
-        ("[ , ]", true),
-        ("[1,]x", true),
-        ("[1],[2]", true),
-        ("[{}]", true),
-        ("[{\"a\":[1,{\"b\":2}]}]", true),
-        ("[\"\\u12g4\"]", false),
-        ("[\"line\nbreak\"]", false),
-        ("[\u{1} 1]", true),
-        ("[1\u{1}]", true),
-        ("[]\0", true),
-        ("[,\0]", false),
-        ("[1 , ]", true),
-        ("[:]", false),
-        ("[1:2]", false),
-        ("[=]", false),
-        ("[#]", false),
-        ("[/]", false),
-        ("[tRuE, NaN, 1e5000]", true),
-        ("[\"a\",'b',c]", true),
-        ("[\n]", true),
-        ("[\r\n1\r\n]", true),
-        ("[[]", false),
-        ("[]]", true),
-        ("[[],]", true),
-        ("[[],,]", true),
-        ("[{}{}]", false),
-        ("[{},{}]", true),
+            ("[]", true),
+            ("[1,2]", true),
+            (" \t\n[1]", true),
+            ("[1] trailing", true),
+            ("[1]]", true),
+            ("{}", false),
+            ("", false),
+            ("  ", false),
+            ("[", false),
+            ("[,]", true),
+            ("[,1]", true),
+            ("[1,]", true),
+            ("[1,,2]", true),
+            ("[1 2]", true),
+            ("[1;2]", false),
+            ("[{\"a\":1,\"a\":2}]", false),
+            ("[{\"a\":1},{\"a\":2}]", true),
+            ("[\0]", false),
+            ("[1,\0]", false),
+            ("[1]\0x", true),
+            ("\0[1]", false),
+            ("[[[]]]", true),
+            ("[\"a\" \"b\"]", false),
+            ("['a']", true),
+            ("[a b]", true),
+            ("[1}", false),
+            ("[{]", false),
+            ("[1,2", false),
+            ("[}]", false),
+            ("[]x", true),
+            ("\u{feff}[1]", false),
+            ("[\"x\0\"]", false),
+            ("[null]", true),
+            ("[-]", true),
+            ("[,,]", true),
+            ("[ , ]", true),
+            ("[1,]x", true),
+            ("[1],[2]", true),
+            ("[{}]", true),
+            ("[{\"a\":[1,{\"b\":2}]}]", true),
+            ("[\"\\u12g4\"]", false),
+            ("[\"line\nbreak\"]", false),
+            ("[\u{1} 1]", true),
+            ("[1\u{1}]", true),
+            ("[]\0", true),
+            ("[,\0]", false),
+            ("[1 , ]", true),
+            ("[:]", false),
+            ("[1:2]", false),
+            ("[=]", false),
+            ("[#]", false),
+            ("[/]", false),
+            ("[tRuE, NaN, 1e5000]", true),
+            ("[\"a\",'b',c]", true),
+            ("[\n]", true),
+            ("[\r\n1\r\n]", true),
+            ("[[]", false),
+            ("[]]", true),
+            ("[[],]", true),
+            ("[[],,]", true),
+            ("[{}{}]", false),
+            ("[{},{}]", true),
         ];
-        let wrong: Vec<_> = cases.iter().filter(|(text, valid)| is_valid_json_array(text) != *valid).collect();
+        let wrong: Vec<_> = cases
+            .iter()
+            .filter(|(text, valid)| is_valid_json_array(text) != *valid)
+            .collect();
         assert!(wrong.is_empty(), "misjudged: {wrong:#?}");
     }
 

@@ -194,10 +194,17 @@ mod tests {
     /// message and the BulkInserter's give it.
     #[test]
     fn a_failure_is_described_by_its_cause() {
-        assert_eq!(KineticaError::Connection("refused".into()).cause_description(), "Connection error: refused");
-        assert_eq!(KineticaError::Http("cut".into()).cause_description(), "HTTP error: cut");
         assert_eq!(
-            KineticaError::caused("wrapped", KineticaError::Exit("gone".into())).cause_description(),
+            KineticaError::Connection("refused".into()).cause_description(),
+            "Connection error: refused"
+        );
+        assert_eq!(
+            KineticaError::Http("cut".into()).cause_description(),
+            "HTTP error: cut"
+        );
+        assert_eq!(
+            KineticaError::caused("wrapped", KineticaError::Exit("gone".into()))
+                .cause_description(),
             "Server exit: gone"
         );
         assert_eq!(

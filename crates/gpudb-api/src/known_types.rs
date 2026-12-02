@@ -11,7 +11,10 @@
 
 use crate::generic_record::Type;
 use crate::record_retriever::RetrievedRecord;
-use crate::{Kinetica, KineticaError, KineticaRecord, ShowTableRequest, ShowTableResponse, ShowTypesRequest, ShowTypesResponse};
+use crate::{
+    Kinetica, KineticaError, KineticaRecord, ShowTableRequest, ShowTableResponse, ShowTypesRequest,
+    ShowTypesResponse,
+};
 use serde_bytes::ByteBuf;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -42,7 +45,10 @@ impl Kinetica {
         table_name: &str,
         record_type: Option<Arc<Type>>,
     ) -> Result<(), KineticaError> {
-        let request = ShowTableRequest { table_name: table_name.to_string(), options: HashMap::new() };
+        let request = ShowTableRequest {
+            table_name: table_name.to_string(),
+            options: HashMap::new(),
+        };
         let response: ShowTableResponse = self
             .submit_request(
                 "/show/table",
@@ -53,10 +59,14 @@ impl Kinetica {
             .await?;
 
         let Some(type_id) = response.type_ids.first() else {
-            return Err(KineticaError::Api(format!("Table {table_name} does not exist.")));
+            return Err(KineticaError::Api(format!(
+                "Table {table_name} does not exist."
+            )));
         };
         if response.type_ids.iter().any(|id| id != type_id) {
-            return Err(KineticaError::Api(format!("Table {table_name} is not homogeneous.")));
+            return Err(KineticaError::Api(format!(
+                "Table {table_name} is not homogeneous."
+            )));
         }
 
         self.add_known_type(type_id, record_type);
@@ -85,9 +95,11 @@ impl Kinetica {
             )
             .await?;
 
-        let (Some(label), Some(schema), Some(properties)) =
-            (response.labels.first(), response.type_schemas.first(), response.properties.first())
-        else {
+        let (Some(label), Some(schema), Some(properties)) = (
+            response.labels.first(),
+            response.type_schemas.first(),
+            response.properties.first(),
+        ) else {
             return Err(KineticaError::Api(format!(
                 "Unable to obtain type information for type {type_id}."
             )));
@@ -114,8 +126,15 @@ impl Kinetica {
         if type_id == COLLECTION_TYPE_ID || self.known_types.read().contains_key(type_id) {
             return Ok(());
         }
-        let record_type = Arc::new(Type::from_type_schema(label.to_string(), type_schema, properties)?);
-        self.known_types.write().entry(type_id.to_string()).or_insert(record_type);
+        let record_type = Arc::new(Type::from_type_schema(
+            label.to_string(),
+            type_schema,
+            properties,
+        )?);
+        self.known_types
+            .write()
+            .entry(type_id.to_string())
+            .or_insert(record_type);
         Ok(())
     }
 
@@ -135,7 +154,12 @@ impl Kinetica {
                 // Skip generating a type if no schema is available
                 continue;
             }
-            self.set_type_descriptor_if_missing(type_id, entry(labels, i)?, schema, entry(properties, i)?)?;
+            self.set_type_descriptor_if_missing(
+                type_id,
+                entry(labels, i)?,
+                schema,
+                entry(properties, i)?,
+            )?;
         }
         Ok(())
     }
@@ -171,12 +195,18 @@ impl Kinetica {
         for i in 1..data.len() {
             let type_id = entry(type_ids, i)?;
             if type_id != last_type_id {
-                result.extend(self.decode_records_of_type::<R>(last_type_id, &data[start..i]).await?);
+                result.extend(
+                    self.decode_records_of_type::<R>(last_type_id, &data[start..i])
+                        .await?,
+                );
                 last_type_id = type_id;
                 start = i;
             }
         }
-        result.extend(self.decode_records_of_type::<R>(last_type_id, &data[start..]).await?);
+        result.extend(
+            self.decode_records_of_type::<R>(last_type_id, &data[start..])
+                .await?,
+        );
         Ok(result)
     }
 
@@ -190,7 +220,10 @@ impl Kinetica {
     ) -> Result<Vec<Vec<R>>, KineticaError> {
         let mut result = Vec::with_capacity(data.len());
         for (i, records) in data.iter().enumerate() {
-            result.push(self.decode_records_of_type::<R>(entry(type_ids, i)?, records).await?);
+            result.push(
+                self.decode_records_of_type::<R>(entry(type_ids, i)?, records)
+                    .await?,
+            );
         }
         Ok(result)
     }
@@ -202,13 +235,17 @@ pub fn decode_record_lists<R: RetrievedRecord>(
     record_type: &Arc<Type>,
     data: &[Vec<ByteBuf>],
 ) -> Result<Vec<Vec<R>>, KineticaError> {
-    data.iter().map(|records| R::decode_records(record_type, records)).collect()
+    data.iter()
+        .map(|records| R::decode_records(record_type, records))
+        .collect()
 }
 
 /// Encodes records for a data endpoint: all by the schema of the first, and a
 /// record that does not encode as an empty buffer, for the server to report.
 #[doc(hidden)]
-pub fn encode_records_for_request<T: KineticaRecord>(data: &[T]) -> Result<Vec<ByteBuf>, KineticaError> {
+pub fn encode_records_for_request<T: KineticaRecord>(
+    data: &[T],
+) -> Result<Vec<ByteBuf>, KineticaError> {
     let Some(first) = data.first() else {
         return Ok(Vec::new());
     };
@@ -220,20 +257,25 @@ pub fn encode_records_for_request<T: KineticaRecord>(data: &[T]) -> Result<Vec<B
     Ok(data
         .iter()
         .enumerate()
-        .map(|(i, record)| match serde_avro_fast::to_datum(record, Vec::new(), &mut config) {
-            Ok(bytes) => ByteBuf::from(bytes),
-            Err(e) => {
-                log::debug!("{i}:{}", crate::generic_record::encode_failure_message(&e));
-                ByteBuf::new()
-            }
-        })
+        .map(
+            |(i, record)| match serde_avro_fast::to_datum(record, Vec::new(), &mut config) {
+                Ok(bytes) => ByteBuf::from(bytes),
+                Err(e) => {
+                    log::debug!("{i}:{}", crate::generic_record::encode_failure_message(&e));
+                    ByteBuf::new()
+                }
+            },
+        )
         .collect())
 }
 
 /// Entry `index` of a list in a response, failing for one that is too short.
 fn entry<T>(list: &[T], index: usize) -> Result<&T, KineticaError> {
     list.get(index).ok_or_else(|| {
-        KineticaError::Config(format!("The response has no entry {index}; it has {}", list.len()))
+        KineticaError::Config(format!(
+            "The response has no entry {index}; it has {}",
+            list.len()
+        ))
     })
 }
 
@@ -246,7 +288,9 @@ mod tests {
 
     fn options() -> KineticaOptions {
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0);
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0);
         options
     }
 
@@ -259,7 +303,10 @@ mod tests {
         struct Row {
             id: i32,
         }
-        ByteBuf::from(encode(&id_type().schema_string().parse().unwrap(), &Row { id }))
+        ByteBuf::from(encode(
+            &id_type().schema_string().parse().unwrap(),
+            &Row { id },
+        ))
     }
 
     /// Serves `/show/types` for one type and `/show/table` for a table of it.
@@ -275,18 +322,26 @@ mod tests {
                     properties: vec![HashMap::new()],
                     info: HashMap::new(),
                 };
-                Some(Ok(encode(&crate::generated::SHOW_TYPES_RESPONSE_SCHEMA, &response)))
+                Some(Ok(encode(
+                    &crate::generated::SHOW_TYPES_RESPONSE_SCHEMA,
+                    &response,
+                )))
             } else if path.ends_with("/show/table") {
                 let response = ShowTableResponse {
                     type_ids: vec!["t1".to_string(), "t2".to_string()],
                     ..Default::default()
                 };
-                Some(Ok(encode(&crate::generated::SHOW_TABLE_RESPONSE_SCHEMA, &response)))
+                Some(Ok(encode(
+                    &crate::generated::SHOW_TABLE_RESPONSE_SCHEMA,
+                    &response,
+                )))
             } else {
                 None
             }
         }));
-        let k = Kinetica::new(vec![head.url.to_string()], options()).await.expect("client");
+        let k = Kinetica::new(vec![head.url.to_string()], options())
+            .await
+            .expect("client");
         (head, k)
     }
 
@@ -295,7 +350,10 @@ mod tests {
     async fn an_unknown_type_is_asked_for_once() {
         let (head, k) = server().await;
 
-        let first: Vec<GenericRecord> = k.decode_records_of_type("t1", &[id_record(7)]).await.unwrap();
+        let first: Vec<GenericRecord> = k
+            .decode_records_of_type("t1", &[id_record(7)])
+            .await
+            .unwrap();
         let none: Vec<GenericRecord> = k.decode_records_of_type("t1", &[]).await.unwrap();
 
         assert_eq!(first[0].get(0), Some(&RecordValue::Int(7)));
@@ -308,13 +366,16 @@ mod tests {
     #[tokio::test]
     async fn known_types_decode_their_runs() {
         let (head, k) = server().await;
-        let other = Arc::new(Type::new("other", vec![Column::new("n", ColumnType::Integer)]).unwrap());
+        let other =
+            Arc::new(Type::new("other", vec![Column::new("n", ColumnType::Integer)]).unwrap());
         k.add_known_type("t2", Some(other.clone()));
         k.add_known_type("t1", Some(id_type()));
 
         let types = ["t1", "t1", "t2"].map(String::from);
-        let records: Vec<GenericRecord> =
-            k.decode_records_of_types(&types, &[id_record(1), id_record(2), id_record(3)]).await.unwrap();
+        let records: Vec<GenericRecord> = k
+            .decode_records_of_types(&types, &[id_record(1), id_record(2), id_record(3)])
+            .await
+            .unwrap();
 
         assert_eq!(records.len(), 3);
         assert_eq!(records[1].record_type().label(), "ids");
@@ -323,13 +384,20 @@ mod tests {
 
         k.add_known_type("t1", None);
         let _: Vec<GenericRecord> = k.decode_records_of_type("t1", &[]).await.unwrap();
-        assert_eq!(head.behavior.count("/show/types"), 1, "a forgotten type is asked for");
+        assert_eq!(
+            head.behavior.count("/show/types"),
+            1,
+            "a forgotten type is asked for"
+        );
     }
 
     #[tokio::test]
     async fn a_table_of_two_types_is_refused() {
         let (_head, k) = server().await;
-        let err = k.add_known_type_from_table("t", Some(id_type())).await.unwrap_err();
+        let err = k
+            .add_known_type_from_table("t", Some(id_type()))
+            .await
+            .unwrap_err();
         assert_eq!(err.to_string(), "API error: Table t is not homogeneous.");
     }
 
@@ -338,10 +406,13 @@ mod tests {
         let k = futures_lite_block_on(async {
             let head = fake_server::start("127.0.0.72").await;
             *head.behavior.properties.lock() = cluster_properties(&address(&head), &[]);
-            Kinetica::new(vec![head.url.to_string()], options()).await.expect("client")
+            Kinetica::new(vec![head.url.to_string()], options())
+                .await
+                .expect("client")
         });
         let schema = id_type().schema_string().to_string();
-        k.set_type_descriptor_if_missing("<collection>", "", "not a schema", &HashMap::new()).unwrap();
+        k.set_type_descriptor_if_missing("<collection>", "", "not a schema", &HashMap::new())
+            .unwrap();
         assert!(k.known_types.read().is_empty());
 
         k.set_type_descriptors_if_missing(
@@ -351,17 +422,30 @@ mod tests {
             &[HashMap::new(), HashMap::new()],
         )
         .unwrap();
-        assert_eq!(k.known_types.read().get("a").map(|t| t.label().to_string()), Some("first".to_string()));
-        assert!(!k.known_types.read().contains_key("b"), "an entry without a schema is skipped");
+        assert_eq!(
+            k.known_types.read().get("a").map(|t| t.label().to_string()),
+            Some("first".to_string())
+        );
+        assert!(
+            !k.known_types.read().contains_key("b"),
+            "an entry without a schema is skipped"
+        );
 
-        k.set_type_descriptor_if_missing("a", "replaced", &schema, &HashMap::new()).unwrap();
+        k.set_type_descriptor_if_missing("a", "replaced", &schema, &HashMap::new())
+            .unwrap();
         assert_eq!(k.known_types.read()["a"].label(), "first");
 
-        assert!(k.set_type_descriptor_if_missing("c", "", "{", &HashMap::new()).is_err());
+        assert!(k
+            .set_type_descriptor_if_missing("c", "", "{", &HashMap::new())
+            .is_err());
     }
 
     fn futures_lite_block_on<F: std::future::Future>(future: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(future)
     }
 
     #[test]
@@ -370,12 +454,18 @@ mod tests {
         let mut good = GenericRecord::new(t.clone());
         good.set(0, RecordValue::Int(5)).unwrap();
         let mut bad = GenericRecord::new(t);
-        bad.set(0, RecordValue::String("not an int".into())).unwrap();
+        bad.set(0, RecordValue::String("not an int".into()))
+            .unwrap();
 
         let encoded = encode_records_for_request(&[good, bad]).unwrap();
         assert_eq!(encoded[0], id_record(5));
-        assert!(encoded[1].is_empty(), "a record that does not encode is sent empty");
-        assert!(encode_records_for_request::<GenericRecord>(&[]).unwrap().is_empty());
+        assert!(
+            encoded[1].is_empty(),
+            "a record that does not encode is sent empty"
+        );
+        assert!(encode_records_for_request::<GenericRecord>(&[])
+            .unwrap()
+            .is_empty());
     }
 }
 
@@ -386,8 +476,8 @@ mod data_endpoint_tests {
     use crate::generic_record::{Column, ColumnType, GenericRecord, RecordValue};
     use crate::gpudb::fake_server::{self, address, cluster_properties, encode, FakeServer};
     use crate::{
-        ExecuteSqlRequest, GetRecordsRequest, InsertRecordsResponse, KineticaOptions, RawExecuteSqlResponse,
-        RawGetRecordsResponse, RawInsertRecordsRequest,
+        ExecuteSqlRequest, GetRecordsRequest, InsertRecordsResponse, KineticaOptions,
+        RawExecuteSqlResponse, RawGetRecordsResponse, RawInsertRecordsRequest,
     };
     use parking_lot::Mutex;
 
@@ -401,7 +491,10 @@ mod data_endpoint_tests {
     }
 
     fn id_record(id: i32) -> ByteBuf {
-        ByteBuf::from(encode(&id_type().schema_string().parse().unwrap(), &Row { id }))
+        ByteBuf::from(encode(
+            &id_type().schema_string().parse().unwrap(),
+            &Row { id },
+        ))
     }
 
     /// What each path was sent.
@@ -467,7 +560,11 @@ mod data_endpoint_tests {
                     }
                     let data = encode(
                         &dynamic.parse().unwrap(),
-                        &Columns { column_1: vec![1, 2], column_headers: vec!["n".into()], column_datatypes: vec!["int".into()] },
+                        &Columns {
+                            column_1: vec![1, 2],
+                            column_headers: vec!["n".into()],
+                            column_datatypes: vec!["int".into()],
+                        },
                     );
                     encode(
                         &crate::generated::EXECUTE_SQL_RESPONSE_SCHEMA,
@@ -482,15 +579,23 @@ mod data_endpoint_tests {
                 }
                 "/insert/records" => encode(
                     &crate::generated::INSERT_RECORDS_RESPONSE_SCHEMA,
-                    &InsertRecordsResponse { count_inserted: 2, ..Default::default() },
+                    &InsertRecordsResponse {
+                        count_inserted: 2,
+                        ..Default::default()
+                    },
                 ),
                 _ => return None,
             };
             Some(Ok(reply))
         }));
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0).set_use_snappy(false);
-        let k = Kinetica::new(vec![server.url.to_string()], options).await.expect("client");
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0)
+            .set_use_snappy(false);
+        let k = Kinetica::new(vec![server.url.to_string()], options)
+            .await
+            .expect("client");
         (server, k, bodies)
     }
 
@@ -500,14 +605,21 @@ mod data_endpoint_tests {
     async fn records_are_decoded_by_the_type_the_server_names() {
         let (server, k, bodies) = client("127.0.0.81").await;
 
-        let generic = k.get_records::<GenericRecord>("t".into(), 0, 10).await.unwrap();
+        let generic = k
+            .get_records::<GenericRecord>("t".into(), 0, 10)
+            .await
+            .unwrap();
         let typed = k.get_records::<Row>("t".into(), 0, 10).await.unwrap();
 
         assert_eq!(generic.data[0].get(0), Some(&RecordValue::Int(7)));
         assert_eq!(generic.data[0].record_type().label(), "ids");
         assert_eq!(typed.data, [Row { id: 7 }]);
         assert_eq!(typed.total_number_of_records, 1);
-        assert_eq!(server.behavior.count("/show/types"), 1, "the type is read once, then kept");
+        assert_eq!(
+            server.behavior.count("/show/types"),
+            1,
+            "the type is read once, then kept"
+        );
         let request: GetRecordsRequest = serde_avro_fast::from_datum_slice(
             &bodies.lock()["/get/records"],
             &crate::generated::GET_RECORDS_REQUEST_SCHEMA,
@@ -522,7 +634,10 @@ mod data_endpoint_tests {
         let (server, k, _) = client("127.0.0.82").await;
         k.show_table("t".into()).await.unwrap();
 
-        let _ = k.get_records::<GenericRecord>("t".into(), 0, 10).await.unwrap();
+        let _ = k
+            .get_records::<GenericRecord>("t".into(), 0, 10)
+            .await
+            .unwrap();
 
         assert_eq!(server.behavior.count("/show/types"), 0);
     }
@@ -532,7 +647,8 @@ mod data_endpoint_tests {
     #[tokio::test]
     async fn a_given_type_decodes_and_only_binary_is_decoded() {
         let (server, k, _) = client("127.0.0.83").await;
-        let given = Arc::new(Type::new("given", vec![Column::new("id", ColumnType::Integer)]).unwrap());
+        let given =
+            Arc::new(Type::new("given", vec![Column::new("id", ColumnType::Integer)]).unwrap());
 
         let records = k
             .get_records_with_type::<GenericRecord>(&given, "t".into(), 0, 10, Default::default())
@@ -541,11 +657,25 @@ mod data_endpoint_tests {
         assert_eq!(records.data[0].record_type().label(), "given");
         assert_eq!(server.behavior.count("/show/types"), 0);
 
-        let json = GetRecordsRequest { table_name: "t".into(), encoding: "json".into(), ..Default::default() };
-        let err = k.get_records_request::<GenericRecord>(&json, None).await.unwrap_err();
-        assert_eq!(err.to_string(), "API error: This method only supports binary encoding.");
+        let json = GetRecordsRequest {
+            table_name: "t".into(),
+            encoding: "json".into(),
+            ..Default::default()
+        };
+        let err = k
+            .get_records_request::<GenericRecord>(&json, None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "API error: This method only supports binary encoding."
+        );
         assert_eq!(server.behavior.count("/get/records"), 1, "nothing is sent");
-        assert_eq!(GetRecordsRequest::default().encoding, "binary", "the default encoding");
+        assert_eq!(
+            GetRecordsRequest::default().encoding,
+            "binary",
+            "the default encoding"
+        );
     }
 
     #[tokio::test]
@@ -553,12 +683,32 @@ mod data_endpoint_tests {
         let (_server, k, bodies) = client("127.0.0.84").await;
 
         let result = k
-            .execute_sql("SELECT n FROM t".into(), 0, -9999, String::new(), Vec::new())
+            .execute_sql(
+                "SELECT n FROM t".into(),
+                0,
+                -9999,
+                String::new(),
+                Vec::new(),
+            )
             .await
             .unwrap();
 
-        assert_eq!(result.data_type.columns().map(Column::name).collect::<Vec<_>>(), ["n"]);
-        assert_eq!(result.data.iter().map(|r| r.get(0).cloned()).collect::<Vec<_>>(), [Some(RecordValue::Int(1)), Some(RecordValue::Int(2))]);
+        assert_eq!(
+            result
+                .data_type
+                .columns()
+                .map(Column::name)
+                .collect::<Vec<_>>(),
+            ["n"]
+        );
+        assert_eq!(
+            result
+                .data
+                .iter()
+                .map(|r| r.get(0).cloned())
+                .collect::<Vec<_>>(),
+            [Some(RecordValue::Int(1)), Some(RecordValue::Int(2))]
+        );
         assert_eq!(result.paging_table, "p");
         let request: ExecuteSqlRequest = serde_avro_fast::from_datum_slice(
             &bodies.lock()["/execute/sql"],

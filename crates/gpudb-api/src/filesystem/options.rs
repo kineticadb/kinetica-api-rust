@@ -244,7 +244,9 @@ impl KifsFileHandlerOptions {
             .map(|n| n.get())
             .unwrap_or(1);
         if size == 0 || size > cpus {
-            return Err(KineticaError::Config(format!("Thread pool size must be between 1 and {cpus}")));
+            return Err(KineticaError::Config(format!(
+                "Thread pool size must be between 1 and {cpus}"
+            )));
         }
         self.full_file_dispatcher_threadpool_size = size;
         Ok(self)
@@ -333,19 +335,33 @@ mod tests {
         let message = |e: KineticaError| e.to_string();
         for size in [0, -1, DEFAULT_FILE_SIZE_TO_SPLIT + 1] {
             assert_eq!(
-                message(KifsFileHandlerOptions::new().with_file_size_to_split(size).unwrap_err()),
+                message(
+                    KifsFileHandlerOptions::new()
+                        .with_file_size_to_split(size)
+                        .unwrap_err()
+                ),
                 "Configuration error: file_size_to_split must be positive and at most 62914560"
             );
         }
-        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
         for size in [0, cpus + 1] {
             assert_eq!(
-                message(KifsFileHandlerOptions::new().with_thread_pool_size(size).unwrap_err()),
+                message(
+                    KifsFileHandlerOptions::new()
+                        .with_thread_pool_size(size)
+                        .unwrap_err()
+                ),
                 format!("Configuration error: Thread pool size must be between 1 and {cpus}")
             );
         }
         assert_eq!(
-            message(KifsFileHandlerOptions::new().with_max_upload_bytes_in_flight(0).unwrap_err()),
+            message(
+                KifsFileHandlerOptions::new()
+                    .with_max_upload_bytes_in_flight(0)
+                    .unwrap_err()
+            ),
             "Configuration error: max_upload_bytes_in_flight must be positive; got 0"
         );
     }
@@ -353,7 +369,9 @@ mod tests {
     #[test]
     fn default_download_options_overwrite() {
         assert!(DownloadOptions::default().is_overwrite_existing());
-        assert!(!DownloadOptions::default().with_overwrite_existing(false).is_overwrite_existing());
+        assert!(!DownloadOptions::default()
+            .with_overwrite_existing(false)
+            .is_overwrite_existing());
     }
 
     #[test]

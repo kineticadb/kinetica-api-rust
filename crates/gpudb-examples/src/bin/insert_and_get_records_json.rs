@@ -18,14 +18,13 @@
 use gpudb_examples::common;
 
 use gpudb_api::{
-    avro_schema, AvroSchemaBuilder, KineticaColumnProperties,
-    Kinetica, KineticaRecord, TypePropertiesBuilder,
-    CreateTypeRequest, CreateTableRequest, CreateSchemaRequest,
-    RawInsertRecordsRequest, GetRecordsRequest, ExecuteSqlRequest,
+    avro_schema, AvroSchemaBuilder, CreateSchemaRequest, CreateTableRequest, CreateTypeRequest,
+    ExecuteSqlRequest, GetRecordsRequest, Kinetica, KineticaColumnProperties, KineticaRecord,
+    RawInsertRecordsRequest, TypePropertiesBuilder,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
-use serde::{Serialize, Deserialize};
 
 // Define our Employee record as a native Rust struct
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
@@ -34,20 +33,18 @@ struct Employee {
     name: String,
     department: String,
     salary: f64,
-    hire_date: i64,  // milliseconds since epoch
+    hire_date: i64, // milliseconds since epoch
 }
 
 // Implement the KineticaRecord trait to get schema information
 impl KineticaRecord for Employee {
     fn avro_schema(&self) -> &'static str {
-        avro_schema!(
-            AvroSchemaBuilder::new("employee")
-                .int_field("id")
-                .string_field("name")
-                .string_field("department")
-                .double_field("salary")
-                .long_field("hire_date")
-        )
+        avro_schema!(AvroSchemaBuilder::new("employee")
+            .int_field("id")
+            .string_field("name")
+            .string_field("department")
+            .double_field("salary")
+            .long_field("hire_date"))
     }
 
     fn type_properties() -> HashMap<String, Vec<String>> {
@@ -87,22 +84,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ========================================
     println!("Step 0: Dropping schema '{schema_name}' if exists...");
     let drop_schema_sql = format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE");
-    let _ = kinetica.execute_sql_raw(&ExecuteSqlRequest {
-        statement: drop_schema_sql,
-        offset: 0,
-        limit: -9999,
-        encoding: "json".to_string(),
-        ..Default::default()
-    }).await;
+    let _ = kinetica
+        .execute_sql_raw(&ExecuteSqlRequest {
+            statement: drop_schema_sql,
+            offset: 0,
+            limit: -9999,
+            encoding: "json".to_string(),
+            ..Default::default()
+        })
+        .await;
 
     // ========================================
     // Step 1: Create Schema
     // ========================================
     println!("\nStep 1: Creating schema '{schema_name}'...");
-    let _ = kinetica.create_schema_raw(&CreateSchemaRequest {
-        schema_name: schema_name.to_string(),
-        options: HashMap::new(),
-    }).await;
+    let _ = kinetica
+        .create_schema_raw(&CreateSchemaRequest {
+            schema_name: schema_name.to_string(),
+            options: HashMap::new(),
+        })
+        .await;
 
     // ========================================
     // Step 2: Drop Table if Exists
@@ -110,13 +111,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\nStep 2: Dropping table '{table_name}' if exists...");
 
     let drop_sql = format!("DROP TABLE IF EXISTS {table_name}");
-    let _ = kinetica.execute_sql_raw(&ExecuteSqlRequest {
-        statement: drop_sql,
-        offset: 0,
-        limit: -9999,
-        encoding: "json".to_string(),
-        ..Default::default()
-    }).await;
+    let _ = kinetica
+        .execute_sql_raw(&ExecuteSqlRequest {
+            statement: drop_sql,
+            offset: 0,
+            limit: -9999,
+            encoding: "json".to_string(),
+            ..Default::default()
+        })
+        .await;
 
     // ========================================
     // Step 3: Create Type from Rust Struct
@@ -196,8 +199,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let insert_req = RawInsertRecordsRequest {
         table_name: table_name.to_string(),
-        list: Vec::new(),  // Empty for JSON encoding
-        list_str: json_records,  // JSON-encoded records
+        list: Vec::new(),       // Empty for JSON encoding
+        list_str: json_records, // JSON-encoded records
         list_encoding: "json".to_string(),
         options: insert_options,
     };
@@ -224,7 +227,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let get_req = GetRecordsRequest {
         table_name: table_name.to_string(),
         offset: 0,
-        limit: -9999,  // Get all records
+        limit: -9999, // Get all records
         encoding: "json".to_string(),
         options: HashMap::new(),
     };
@@ -232,11 +235,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match kinetica.get_records_raw(&get_req).await {
         Ok(response) => {
             println!("    ✓ Retrieved {} records", response.records_json.len());
-            println!("    Total records in table: {}", response.total_number_of_records);
+            println!(
+                "    Total records in table: {}",
+                response.total_number_of_records
+            );
 
             for (i, record_json) in response.records_json.iter().enumerate() {
                 let record: serde_json::Value = serde_json::from_str(record_json)?;
-                println!("    Record {}: id={}, name={}, department={}, salary={}",
+                println!(
+                    "    Record {}: id={}, name={}, department={}, salary={}",
                     i + 1,
                     record["id"],
                     record["name"].as_str().unwrap_or("N/A"),
@@ -254,7 +261,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Example 6b: Get records with filtering
     println!("\n  6b. Getting records filtered by department='Engineering':");
     let mut filter_options = HashMap::new();
-    filter_options.insert("expression".to_string(), "department = 'Engineering'".to_string());
+    filter_options.insert(
+        "expression".to_string(),
+        "department = 'Engineering'".to_string(),
+    );
 
     let get_filtered_req = GetRecordsRequest {
         table_name: table_name.to_string(),
@@ -266,11 +276,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match kinetica.get_records_raw(&get_filtered_req).await {
         Ok(response) => {
-            println!("    ✓ Retrieved {} engineering records", response.records_json.len());
+            println!(
+                "    ✓ Retrieved {} engineering records",
+                response.records_json.len()
+            );
 
             for (i, record_json) in response.records_json.iter().enumerate() {
                 let record: serde_json::Value = serde_json::from_str(record_json)?;
-                println!("    Record {}: id={}, name={}, salary={}",
+                println!(
+                    "    Record {}: id={}, name={}, salary={}",
                     i + 1,
                     record["id"],
                     record["name"].as_str().unwrap_or("N/A"),
@@ -300,11 +314,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match kinetica.get_records_raw(&get_sorted_req).await {
         Ok(response) => {
-            println!("    ✓ Retrieved {} records (sorted)", response.records_json.len());
+            println!(
+                "    ✓ Retrieved {} records (sorted)",
+                response.records_json.len()
+            );
 
             for (i, record_json) in response.records_json.iter().enumerate() {
                 let record: serde_json::Value = serde_json::from_str(record_json)?;
-                println!("    #{}: {} - ${:.2}",
+                println!(
+                    "    #{}: {} - ${:.2}",
                     i + 1,
                     record["name"].as_str().unwrap_or("N/A"),
                     record["salary"].as_f64().unwrap_or(0.0)
@@ -338,11 +356,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     break;
                 }
 
-                println!("    Page {} ({} records):", page_num, response.records_json.len());
+                println!(
+                    "    Page {} ({} records):",
+                    page_num,
+                    response.records_json.len()
+                );
 
                 for record_json in response.records_json.iter() {
                     let record: serde_json::Value = serde_json::from_str(record_json)?;
-                    println!("      - {} ({})",
+                    println!(
+                        "      - {} ({})",
                         record["name"].as_str().unwrap_or("N/A"),
                         record["department"].as_str().unwrap_or("N/A")
                     );

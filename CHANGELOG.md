@@ -2,16 +2,26 @@
 
 ## Version 7.2
 
+### Version 7.2.5 - 2026-12-01
+
+#### Fixed
+-   Prevented distributed operations from proceeding before rank URLs have been
+    established.
+-   Prevented fail-back from enabling distributed operations if they have been
+    disabled by request.
+-   Supported fail-back with OAuth.
+-   Distributed key lookups on a replicated table are now pinned to a
+    randomly-chosen rank after the first read.
+-   Distributed key lookups given a sort option or given no key or expression
+    now go to the head node instead of erroring out.
+-   Properly reported BulkInserter construction errors when confirming target
+    table.
+
+
 ### Version 7.2.4 - 2026-11-24
 
 #### Added
--   `RecordRetriever::lookup()` returns a `Lookup` of the records a lookup
-    matches, read from the server a page at a time with `next()`, and
-    `size()` for the count.  On a replicated table every page comes from one
-    worker rank, drawn at random for that lookup, so a lookup's pages neither
-    repeat nor skip records.  A lookup is read once, and fails rather than
-    continue from another rank if the cluster or shard mapping changes during
-    it.
+-   `RecordRetriever::lookup()` for paged distributed key lookups.
 -   `ErrorHandlingMode::Skip`, `FileType::Avro`, `FileType::Gdb` and
     `PartitionType::Series`.
 -   `get_default()` on `ErrorHandlingMode`, `FileType` and

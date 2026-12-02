@@ -12,7 +12,7 @@
 
 use gpudb_examples::common;
 
-use gpudb_api::{Kinetica, CreateTableRequest, CreateSchemaRequest, ExecuteSqlRequest};
+use gpudb_api::{CreateSchemaRequest, CreateTableRequest, ExecuteSqlRequest, Kinetica};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -31,21 +31,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Drop schema if it exists (with CASCADE to drop all contained objects)
     println!("Dropping schema '{schema_name}' if exists...");
     let drop_schema_sql = format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE");
-    let _ = kinetica.execute_sql_raw(&ExecuteSqlRequest {
-        statement: drop_schema_sql,
-        offset: 0,
-        limit: -9999,
-        encoding: "json".to_string(),
-        ..Default::default()
-    }).await;
+    let _ = kinetica
+        .execute_sql_raw(&ExecuteSqlRequest {
+            statement: drop_schema_sql,
+            offset: 0,
+            limit: -9999,
+            encoding: "json".to_string(),
+            ..Default::default()
+        })
+        .await;
     println!("✓ Schema dropped if it existed\n");
 
     // Create schema
     println!("Creating schema '{schema_name}'...");
-    let _ = kinetica.create_schema_raw(&CreateSchemaRequest {
-        schema_name: schema_name.to_string(),
-        options: HashMap::new(),
-    }).await;
+    let _ = kinetica
+        .create_schema_raw(&CreateSchemaRequest {
+            schema_name: schema_name.to_string(),
+            options: HashMap::new(),
+        })
+        .await;
     println!("✓ Schema created\n");
 
     println!("Creating table '{table_name}' with type '{type_id}'...");

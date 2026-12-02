@@ -108,7 +108,8 @@ impl Kinetica {
     /// Runs an SQL statement (DML or DDL, say) and returns the number of
     /// records it affected. An empty `query_parameters` option is sent.
     pub async fn execute(&self, sql: &str) -> Result<i64, KineticaError> {
-        self.execute_with_parameters(sql, Some(SqlParameters::Text(String::new())), None).await
+        self.execute_with_parameters(sql, Some(SqlParameters::Text(String::new())), None)
+            .await
     }
 
     /// Runs an SQL statement with query parameters and SQL options, and
@@ -144,7 +145,8 @@ impl Kinetica {
         parameters: Option<SqlParameters>,
         sql_options: Option<HashMap<String, String>>,
     ) -> Result<SqlIterator, KineticaError> {
-        SqlIterator::with_options(self.clone(), sql, sql_options_with(parameters, sql_options)).await
+        SqlIterator::with_options(self.clone(), sql, sql_options_with(parameters, sql_options))
+            .await
     }
 }
 
@@ -183,7 +185,11 @@ impl SqlIterator {
     }
 
     /// Runs `sql`, fetching `batch_size` records at a time.
-    pub async fn with_batch_size(db: Arc<Kinetica>, sql: &str, batch_size: i32) -> Result<Self, KineticaError> {
+    pub async fn with_batch_size(
+        db: Arc<Kinetica>,
+        sql: &str,
+        batch_size: i32,
+    ) -> Result<Self, KineticaError> {
         Self::with_batch_size_and_options(db, sql, batch_size, None).await
     }
 
@@ -242,7 +248,8 @@ impl SqlIterator {
 
     /// Whether another record is to come.
     pub fn has_next(&self) -> bool {
-        !self.records.is_empty() && self.record_position < self.records.len() || self.has_more_records
+        !self.records.is_empty() && self.record_position < self.records.len()
+            || self.has_more_records
     }
 
     /// The next record, fetching the next batch when this one is done.
@@ -251,7 +258,9 @@ impl SqlIterator {
         self.check_and_fetch_records().await?;
 
         let Some(slot) = self.records.get_mut(self.record_position) else {
-            return Err(KineticaError::Config("No more records exist in result set.".to_string()));
+            return Err(KineticaError::Config(
+                "No more records exist in result set.".to_string(),
+            ));
         };
         self.record_position += 1;
         Ok(slot.take().expect("each record is returned once"))
@@ -260,9 +269,15 @@ impl SqlIterator {
     /// Drops the server-side tables the iteration created. A table that
     /// cannot be dropped is logged and skipped.
     pub async fn close(&mut self) {
-        let options = ClearTableRequestOptions { no_error_if_not_exists: "true".to_string() };
+        let options = ClearTableRequestOptions {
+            no_error_if_not_exists: "true".to_string(),
+        };
         for table_name in &self.paging_table_names {
-            if let Err(e) = self.db.clear_table_with_opts(table_name.clone(), String::new(), options.clone()).await {
+            if let Err(e) = self
+                .db
+                .clear_table_with_opts(table_name.clone(), String::new(), options.clone())
+                .await
+            {
                 debug!("Error in deleting paging table <{table_name}>: {e}");
             }
         }
@@ -317,8 +332,16 @@ impl SqlIterator {
         self.paging_table_name = response.paging_table;
         if !self.paging_table_name.is_empty() {
             let mut created = vec![self.paging_table_name.clone()];
-            if let Some(result_tables) = response.info.get("result_table_list").filter(|l| !l.is_empty()) {
-                created.extend(split_dropping_trailing_empty(result_tables, ",").into_iter().map(str::to_string));
+            if let Some(result_tables) = response
+                .info
+                .get("result_table_list")
+                .filter(|l| !l.is_empty())
+            {
+                created.extend(
+                    split_dropping_trailing_empty(result_tables, ",")
+                        .into_iter()
+                        .map(str::to_string),
+                );
             }
             for table_name in created {
                 if !self.paging_table_names.contains(&table_name) {
@@ -333,8 +356,8 @@ impl SqlIterator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpudb::fake_server::{self, address, cluster_properties, encode};
     use crate::generic_record::RecordValue;
+    use crate::gpudb::fake_server::{self, address, cluster_properties, encode};
     use crate::{ClearTableRequest, ClearTableResponse, KineticaOptions, RawExecuteSqlResponse};
     use parking_lot::Mutex;
     use serde_bytes::ByteBuf;
@@ -355,7 +378,11 @@ mod tests {
         }
         let data = encode(
             &SCHEMA.parse().unwrap(),
-            &Columns { column_1: values, column_headers: vec!["n".into()], column_datatypes: vec!["int".into()] },
+            &Columns {
+                column_1: values,
+                column_headers: vec!["n".into()],
+                column_datatypes: vec!["int".into()],
+            },
         );
         encode(
             &crate::generated::EXECUTE_SQL_RESPONSE_SCHEMA,
@@ -380,33 +407,51 @@ mod tests {
         *server.behavior.properties.lock() = cluster_properties(&address(&server), &[]);
         let received: Received = Arc::default();
         let log = received.clone();
-        *server.behavior.handler.lock() = Some(Arc::new(move |path: &str, body: &[u8]| match path {
-            "/execute/sql" => {
-                let request: ExecuteSqlRequest =
-                    serde_avro_fast::from_datum_slice(body, &crate::generated::EXECUTE_SQL_REQUEST_SCHEMA).unwrap();
-                let reply = match request.offset {
-                    0 => batch(vec![1, 2], true),
-                    2 => batch(vec![3], false),
-                    _ => batch(Vec::new(), false),
-                };
-                log.lock().0.push(request);
-                Some(Ok(reply))
-            }
-            "/clear/table" => {
-                log.lock().1.push(
-                    serde_avro_fast::from_datum_slice(body, &crate::generated::CLEAR_TABLE_REQUEST_SCHEMA).unwrap(),
-                );
-                Some(Ok(encode(&crate::generated::CLEAR_TABLE_RESPONSE_SCHEMA, &ClearTableResponse::default())))
-            }
-            _ => None,
-        }));
+        *server.behavior.handler.lock() =
+            Some(Arc::new(move |path: &str, body: &[u8]| match path {
+                "/execute/sql" => {
+                    let request: ExecuteSqlRequest = serde_avro_fast::from_datum_slice(
+                        body,
+                        &crate::generated::EXECUTE_SQL_REQUEST_SCHEMA,
+                    )
+                    .unwrap();
+                    let reply = match request.offset {
+                        0 => batch(vec![1, 2], true),
+                        2 => batch(vec![3], false),
+                        _ => batch(Vec::new(), false),
+                    };
+                    log.lock().0.push(request);
+                    Some(Ok(reply))
+                }
+                "/clear/table" => {
+                    log.lock().1.push(
+                        serde_avro_fast::from_datum_slice(
+                            body,
+                            &crate::generated::CLEAR_TABLE_REQUEST_SCHEMA,
+                        )
+                        .unwrap(),
+                    );
+                    Some(Ok(encode(
+                        &crate::generated::CLEAR_TABLE_RESPONSE_SCHEMA,
+                        &ClearTableResponse::default(),
+                    )))
+                }
+                _ => None,
+            }));
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0);
-        let k = Arc::new(Kinetica::new(vec![server.url.to_string()], options).await.expect("client"));
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0);
+        let k = Arc::new(
+            Kinetica::new(vec![server.url.to_string()], options)
+                .await
+                .expect("client"),
+        );
         let user_options = HashMap::from([("paging_table".to_string(), "mine".to_string())]);
-        let iterator = SqlIterator::with_batch_size_and_options(k, "SELECT n FROM t", 2, Some(user_options))
-            .await
-            .expect("iterator");
+        let iterator =
+            SqlIterator::with_batch_size_and_options(k, "SELECT n FROM t", 2, Some(user_options))
+                .await
+                .expect("iterator");
         (iterator, received)
     }
 
@@ -421,25 +466,49 @@ mod tests {
         while records.has_next() {
             values.push(records.next().await.unwrap().get(0).cloned());
         }
-        assert_eq!(values, [Some(RecordValue::Int(1)), Some(RecordValue::Int(2)), Some(RecordValue::Int(3))]);
+        assert_eq!(
+            values,
+            [
+                Some(RecordValue::Int(1)),
+                Some(RecordValue::Int(2)),
+                Some(RecordValue::Int(3))
+            ]
+        );
 
         // A call past the end asks the server once more
         let err = records.next().await.unwrap_err();
-        assert_eq!(err.to_string(), "Configuration error: No more records exist in result set.");
+        assert_eq!(
+            err.to_string(),
+            "Configuration error: No more records exist in result set."
+        );
 
         records.close().await;
         let (queries, clears) = &*received.lock();
-        assert_eq!(queries.iter().map(|q| (q.offset, q.limit)).collect::<Vec<_>>(), [(0, 2), (2, 2), (3, 2)]);
+        assert_eq!(
+            queries
+                .iter()
+                .map(|q| (q.offset, q.limit))
+                .collect::<Vec<_>>(),
+            [(0, 2), (2, 2), (3, 2)]
+        );
         let paging_table = &queries[0].options["paging_table"];
-        assert_ne!(paging_table, "mine", "the iterator pages through a table of its own");
+        assert_ne!(
+            paging_table, "mine",
+            "the iterator pages through a table of its own"
+        );
         assert_eq!(paging_table.len(), 36);
         assert!(!paging_table.contains('-'));
         assert_eq!(
-            clears.iter().map(|c| c.table_name.as_str()).collect::<Vec<_>>(),
+            clears
+                .iter()
+                .map(|c| c.table_name.as_str())
+                .collect::<Vec<_>>(),
             ["p1", "r1", "r2"],
             "each created table, once"
         );
-        assert!(clears.iter().all(|c| c.options.get("no_error_if_not_exists").map(String::as_str) == Some("true")));
+        assert!(clears
+            .iter()
+            .all(|c| c.options.get("no_error_if_not_exists").map(String::as_str) == Some("true")));
     }
 
     // `execute` runs the statement for one record, sending an empty
@@ -451,7 +520,9 @@ mod tests {
 
         assert_eq!(k.execute("DELETE FROM t").await.unwrap(), 0);
         let values: SqlParameters = (&["a", "b"][..]).into();
-        k.execute_with_parameters("DELETE FROM t WHERE x IN (?, ?)", Some(values), None).await.unwrap();
+        k.execute_with_parameters("DELETE FROM t WHERE x IN (?, ?)", Some(values), None)
+            .await
+            .unwrap();
         let mut iterator = k.query("SELECT n FROM t").await.unwrap();
         assert_eq!(iterator.total_records(), 3);
         iterator.close().await;
@@ -460,10 +531,24 @@ mod tests {
         let executed: Vec<_> = queries
             .iter()
             .filter(|q| q.statement.starts_with("DELETE"))
-            .map(|q| (q.offset, q.limit, q.options.get("query_parameters").cloned()))
+            .map(|q| {
+                (
+                    q.offset,
+                    q.limit,
+                    q.options.get("query_parameters").cloned(),
+                )
+            })
             .collect();
-        assert_eq!(executed, [(0, 1, Some(String::new())), (0, 1, Some(r#"["a","b"]"#.to_string()))]);
-        let queried = queries.iter().find(|q| q.statement.starts_with("SELECT n FROM t") && q.limit == 10000);
+        assert_eq!(
+            executed,
+            [
+                (0, 1, Some(String::new())),
+                (0, 1, Some(r#"["a","b"]"#.to_string()))
+            ]
+        );
+        let queried = queries
+            .iter()
+            .find(|q| q.statement.starts_with("SELECT n FROM t") && q.limit == 10000);
         assert!(queried.is_some_and(|q| !q.options.contains_key("query_parameters")));
     }
 
@@ -472,17 +557,25 @@ mod tests {
     #[test]
     fn parameters_keep_their_json_types() {
         use serde_json::json;
-        let sent = |parameters: SqlParameters| sql_options_with(Some(parameters), None)["query_parameters"].clone();
+        let sent = |parameters: SqlParameters| {
+            sql_options_with(Some(parameters), None)["query_parameters"].clone()
+        };
 
         assert_eq!(sent("[1, 'a']".into()), "[1, 'a']", "text as it is");
-        assert_eq!(sent(vec!["a".to_string(), "1".to_string()].into()), r#"["a","1"]"#);
+        assert_eq!(
+            sent(vec!["a".to_string(), "1".to_string()].into()),
+            r#"["a","1"]"#
+        );
         assert_eq!(
             sent(vec![json!(1), json!(2.5), json!(null), json!(true), json!("x")].into()),
             r#"[1,2.5,null,true,"x"]"#
         );
         assert_eq!(sent(json!({"a": [1, "b"]}).into()), r#"{"a":[1,"b"]}"#);
 
-        let options = sql_options_with(Some("[1]".into()), Some(HashMap::from([("k".into(), "v".into())])));
+        let options = sql_options_with(
+            Some("[1]".into()),
+            Some(HashMap::from([("k".into(), "v".into())])),
+        );
         assert_eq!(options.len(), 2, "the caller's options are kept");
         assert!(!sql_options_with(None, None).contains_key("query_parameters"));
     }
@@ -492,7 +585,10 @@ mod tests {
     #[tokio::test]
     async fn new_options_keep_the_paging_table() {
         let (mut records, _) = iterator("127.0.0.92").await;
-        records.set_sql_options(Some(HashMap::from([("paging_table".to_string(), "other".to_string())])));
+        records.set_sql_options(Some(HashMap::from([(
+            "paging_table".to_string(),
+            "other".to_string(),
+        )])));
         assert_eq!(records.sql_options["paging_table"], "p1");
     }
 }

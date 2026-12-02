@@ -11,9 +11,12 @@
 
 use gpudb_examples::common;
 
-use gpudb_api::{Kinetica, RawInsertRecordsRequest, CreateTableRequest, CreateTypeRequest, ExecuteSqlRequest, CreateSchemaRequest};
-use std::sync::Arc;
+use gpudb_api::{
+    CreateSchemaRequest, CreateTableRequest, CreateTypeRequest, ExecuteSqlRequest, Kinetica,
+    RawInsertRecordsRequest,
+};
 use std::collections::HashMap;
+use std::sync::Arc;
 use tokio::sync::Barrier;
 
 const RECS_PER_THREAD: usize = 1_000_000;
@@ -55,54 +58,68 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Drop schema if it exists (with CASCADE to drop all contained objects)
     println!("Dropping schema '{schema_name}' if exists...");
     let drop_schema_sql = format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE");
-    let _ = kinetica.execute_sql_raw(&ExecuteSqlRequest {
-        statement: drop_schema_sql,
-        offset: 0,
-        limit: -9999,
-        encoding: "json".to_string(),
-        ..Default::default()
-    }).await;
+    let _ = kinetica
+        .execute_sql_raw(&ExecuteSqlRequest {
+            statement: drop_schema_sql,
+            offset: 0,
+            limit: -9999,
+            encoding: "json".to_string(),
+            ..Default::default()
+        })
+        .await;
 
     // Create schema
     println!("Creating schema '{schema_name}'...");
-    let _ = kinetica.create_schema_raw(&CreateSchemaRequest {
-        schema_name: schema_name.to_string(),
-        options: HashMap::new(),
-    }).await;
+    let _ = kinetica
+        .create_schema_raw(&CreateSchemaRequest {
+            schema_name: schema_name.to_string(),
+            options: HashMap::new(),
+        })
+        .await;
 
     // Drop table if it exists (no longer necessary due to CASCADE, but kept for clarity)
     println!("Dropping table if exists...");
     let drop_sql = format!("DROP TABLE IF EXISTS {table}");
-    let _ = kinetica.execute_sql_raw(&ExecuteSqlRequest {
-        statement: drop_sql,
-        offset: 0,
-        limit: -9999,
-        encoding: "json".to_string(),
-        ..Default::default()
-    }).await;
+    let _ = kinetica
+        .execute_sql_raw(&ExecuteSqlRequest {
+            statement: drop_sql,
+            offset: 0,
+            limit: -9999,
+            encoding: "json".to_string(),
+            ..Default::default()
+        })
+        .await;
 
     // Create type
     println!("Creating type...");
-    let res = kinetica.create_type_raw(&CreateTypeRequest {
-        type_definition: avro_schema().to_string(),
-        label: "bench_type_json".into(),
-        properties: type_properties(),
-        ..Default::default()
-    }).await?;
+    let res = kinetica
+        .create_type_raw(&CreateTypeRequest {
+            type_definition: avro_schema().to_string(),
+            label: "bench_type_json".into(),
+            properties: type_properties(),
+            ..Default::default()
+        })
+        .await?;
 
     // Create table
     println!("Creating table...");
-    kinetica.create_table_raw(&CreateTableRequest {
-        table_name: table.clone(),
-        type_id: res.type_id,
-        ..Default::default()
-    }).await?;
+    kinetica
+        .create_table_raw(&CreateTableRequest {
+            table_name: table.clone(),
+            type_id: res.type_id,
+            ..Default::default()
+        })
+        .await?;
 
     let barrier = Arc::new(Barrier::new(threads));
     let start = std::time::Instant::now();
 
-    println!("Starting {} threads to insert {} records each ({} total) using JSON encoding...",
-             threads, RECS_PER_THREAD, threads * RECS_PER_THREAD);
+    println!(
+        "Starting {} threads to insert {} records each ({} total) using JSON encoding...",
+        threads,
+        RECS_PER_THREAD,
+        threads * RECS_PER_THREAD
+    );
 
     let mut handles = vec![];
     let batch_size = 10000; // Batch size for JSON inserts
@@ -125,7 +142,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     thread_id: t as i32,
                     timestamp: chrono::Utc::now().timestamp_millis(),
                     name: format!("u_{id}"),
-                    score: 1.0
+                    score: 1.0,
                 };
 
                 batch.push(serde_json::to_string(&record).unwrap());
@@ -189,7 +206,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("========================================");
     println!("Total Records Attempted : {}", threads * RECS_PER_THREAD);
     println!("Total Records Inserted  : {final_count}");
-    println!("Success Rate            : {:.2}%", (final_count as f64 / (threads * RECS_PER_THREAD) as f64) * 100.0);
+    println!(
+        "Success Rate            : {:.2}%",
+        (final_count as f64 / (threads * RECS_PER_THREAD) as f64) * 100.0
+    );
     println!("Total Time Elapsed      : {:.2} seconds", d.as_secs_f64());
     println!("Overall Throughput      : {actual_throughput:.2} rec/s");
     println!("Encoding                : JSON");

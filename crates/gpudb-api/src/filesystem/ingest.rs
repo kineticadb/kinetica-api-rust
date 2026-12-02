@@ -10,7 +10,9 @@ use std::sync::Arc;
 use log::{error, warn};
 use uuid::Uuid;
 
-use crate::{InsertRecordsFromFilesRequest, InsertRecordsFromFilesResponse, Kinetica, KineticaError};
+use crate::{
+    InsertRecordsFromFilesRequest, InsertRecordsFromFilesResponse, Kinetica, KineticaError,
+};
 
 use super::options::{KifsFileHandlerOptions, UploadOptions};
 use super::uploader::FileUploader;
@@ -52,7 +54,10 @@ impl ErrorHandlingMode {
 
     /// The name of [`Self::Permissive`], which is not the server's default;
     /// that is [`Self::Abort`].
-    #[deprecated(since = "7.2.4", note = "use `ErrorHandlingMode::get_default()`, which returns the server's default")]
+    #[deprecated(
+        since = "7.2.4",
+        note = "use `ErrorHandlingMode::get_default()`, which returns the server's default"
+    )]
     pub fn default_mode(&self) -> &'static str {
         Self::Permissive.as_str()
     }
@@ -196,7 +201,10 @@ impl TypeInferenceMode {
     /// The name of [`Self::Speed`], which is not the server's default; that
     /// is [`Self::Accuracy`]. Misnamed, as it has nothing to do with
     /// partitioning.
-    #[deprecated(since = "7.2.4", note = "use `TypeInferenceMode::get_default()`, which returns the server's default")]
+    #[deprecated(
+        since = "7.2.4",
+        note = "use `TypeInferenceMode::get_default()`, which returns the server's default"
+    )]
     pub fn default_partition_type(&self) -> &'static str {
         Self::Speed.as_str()
     }
@@ -337,7 +345,10 @@ impl IngestOptions {
             warn!("BAD_RECORD_TABLE_NAME is empty; value not set");
         } else {
             self.bad_record_table_name = Some(bad_record_table_name.to_string());
-            self.options.insert(ingest_option::BAD_RECORD_TABLE_NAME, bad_record_table_name.to_string());
+            self.options.insert(
+                ingest_option::BAD_RECORD_TABLE_NAME,
+                bad_record_table_name.to_string(),
+            );
         }
         self
     }
@@ -348,7 +359,10 @@ impl IngestOptions {
 
     pub fn set_bad_record_table_limit(&mut self, bad_record_table_limit: i64) -> &mut Self {
         self.bad_record_table_limit = bad_record_table_limit;
-        self.options.insert(ingest_option::BAD_RECORD_TABLE_LIMIT, bad_record_table_limit.to_string());
+        self.options.insert(
+            ingest_option::BAD_RECORD_TABLE_LIMIT,
+            bad_record_table_limit.to_string(),
+        );
         self
     }
 
@@ -361,7 +375,10 @@ impl IngestOptions {
     /// Sets the format of each column named, sent as a JSON object such as
     /// `{"column":{"date":"%Y-%m-%d"}}`; an empty list is ignored, with a
     /// warning.
-    pub fn set_column_formats(&mut self, column_formats: Vec<(String, (String, String))>) -> &mut Self {
+    pub fn set_column_formats(
+        &mut self,
+        column_formats: Vec<(String, (String, String))>,
+    ) -> &mut Self {
         if column_formats.is_empty() {
             warn!("COLUMN_FORMATS is empty; value not set");
             return self;
@@ -374,7 +391,10 @@ impl IngestOptions {
                 (column.clone(), serde_json::Value::Object(pair))
             })
             .collect();
-        self.options.insert(ingest_option::COLUMN_FORMATS, serde_json::Value::Object(json).to_string());
+        self.options.insert(
+            ingest_option::COLUMN_FORMATS,
+            serde_json::Value::Object(json).to_string(),
+        );
         self.column_formats = Some(column_formats);
         self
     }
@@ -389,7 +409,10 @@ impl IngestOptions {
     /// # Errors
     ///
     /// Fails if a column is also one to skip.
-    pub fn set_columns_to_load(&mut self, columns_to_load: Vec<String>) -> Result<&mut Self, KineticaError> {
+    pub fn set_columns_to_load(
+        &mut self,
+        columns_to_load: Vec<String>,
+    ) -> Result<&mut Self, KineticaError> {
         let columns_to_load = distinct(columns_to_load);
         if let Some(skip) = &self.columns_to_skip {
             if columns_to_load.iter().any(|c| skip.contains(c)) {
@@ -398,10 +421,8 @@ impl IngestOptions {
                 ));
             }
         }
-        self.options.insert(
-            ingest_option::COLUMNS_TO_LOAD,
-            columns_to_load.join(","),
-        );
+        self.options
+            .insert(ingest_option::COLUMNS_TO_LOAD, columns_to_load.join(","));
         self.columns_to_load = Some(columns_to_load);
         Ok(self)
     }
@@ -415,7 +436,10 @@ impl IngestOptions {
     /// # Errors
     ///
     /// Fails if a column is also one to load.
-    pub fn set_columns_to_skip(&mut self, columns_to_skip: Vec<String>) -> Result<&mut Self, KineticaError> {
+    pub fn set_columns_to_skip(
+        &mut self,
+        columns_to_skip: Vec<String>,
+    ) -> Result<&mut Self, KineticaError> {
         let columns_to_skip = distinct(columns_to_skip);
         if let Some(load) = &self.columns_to_load {
             if columns_to_skip.iter().any(|c| load.contains(c)) {
@@ -424,10 +448,8 @@ impl IngestOptions {
                 ));
             }
         }
-        self.options.insert(
-            ingest_option::COLUMNS_TO_SKIP,
-            columns_to_skip.join(","),
-        );
+        self.options
+            .insert(ingest_option::COLUMNS_TO_SKIP, columns_to_skip.join(","));
         self.columns_to_skip = Some(columns_to_skip);
         Ok(self)
     }
@@ -438,7 +460,10 @@ impl IngestOptions {
 
     /// Sets the default format of each kind of column, sent as a JSON
     /// object; an empty list is ignored, with a warning.
-    pub fn set_default_column_formats(&mut self, default_column_formats: Vec<(String, String)>) -> &mut Self {
+    pub fn set_default_column_formats(
+        &mut self,
+        default_column_formats: Vec<(String, String)>,
+    ) -> &mut Self {
         if default_column_formats.is_empty() {
             warn!("DEFAULT_COLUMN_FORMATS cannot be empty; value not set");
             return self;
@@ -447,7 +472,10 @@ impl IngestOptions {
             .iter()
             .map(|(kind, format)| (kind.clone(), serde_json::Value::String(format.clone())))
             .collect();
-        self.options.insert(ingest_option::DEFAULT_COLUMN_FORMATS, serde_json::Value::Object(json).to_string());
+        self.options.insert(
+            ingest_option::DEFAULT_COLUMN_FORMATS,
+            serde_json::Value::Object(json).to_string(),
+        );
         self.default_column_formats = Some(default_column_formats);
         self
     }
@@ -458,7 +486,10 @@ impl IngestOptions {
 
     pub fn set_error_handling_mode(&mut self, error_handling_mode: ErrorHandlingMode) -> &mut Self {
         self.error_handling_mode = Some(error_handling_mode);
-        self.options.insert(ingest_option::ERROR_HANDLING, error_handling_mode.as_str().to_string());
+        self.options.insert(
+            ingest_option::ERROR_HANDLING,
+            error_handling_mode.as_str().to_string(),
+        );
         self
     }
 
@@ -468,7 +499,8 @@ impl IngestOptions {
 
     pub fn set_file_type(&mut self, file_type: FileType) -> &mut Self {
         self.file_type = Some(file_type);
-        self.options.insert(ingest_option::FILE_TYPE, file_type.as_str().to_string());
+        self.options
+            .insert(ingest_option::FILE_TYPE, file_type.as_str().to_string());
         self
     }
 
@@ -482,7 +514,8 @@ impl IngestOptions {
         if primary_keys.is_empty() {
             warn!("PRIMARY_KEYS cannot be empty; value not set");
         } else {
-            self.options.insert(ingest_option::PRIMARY_KEYS, primary_keys.join(","));
+            self.options
+                .insert(ingest_option::PRIMARY_KEYS, primary_keys.join(","));
             self.primary_keys = Some(primary_keys);
         }
         self
@@ -498,7 +531,8 @@ impl IngestOptions {
         if shard_keys.is_empty() {
             warn!("SHARD_KEYS cannot be empty; value not set");
         } else {
-            self.options.insert(ingest_option::SHARD_KEYS, shard_keys.join(","));
+            self.options
+                .insert(ingest_option::SHARD_KEYS, shard_keys.join(","));
             self.shard_keys = Some(shard_keys);
         }
         self
@@ -510,7 +544,10 @@ impl IngestOptions {
 
     pub fn set_text_comment_string(&mut self, text_comment_string: &str) -> &mut Self {
         self.text_comment_string = Some(text_comment_string.to_string());
-        self.options.insert(ingest_option::TEXT_COMMENT_STRING, text_comment_string.to_string());
+        self.options.insert(
+            ingest_option::TEXT_COMMENT_STRING,
+            text_comment_string.to_string(),
+        );
         self
     }
 
@@ -520,7 +557,8 @@ impl IngestOptions {
 
     pub fn set_text_delimiter(&mut self, text_delimiter: &str) -> &mut Self {
         self.text_delimiter = Some(text_delimiter.to_string());
-        self.options.insert(ingest_option::TEXT_DELIMITER, text_delimiter.to_string());
+        self.options
+            .insert(ingest_option::TEXT_DELIMITER, text_delimiter.to_string());
         self
     }
 
@@ -530,7 +568,10 @@ impl IngestOptions {
 
     pub fn set_text_escape_character(&mut self, text_escape_character: &str) -> &mut Self {
         self.text_escape_character = Some(text_escape_character.to_string());
-        self.options.insert(ingest_option::TEXT_ESCAPE_CHARACTER, text_escape_character.to_string());
+        self.options.insert(
+            ingest_option::TEXT_ESCAPE_CHARACTER,
+            text_escape_character.to_string(),
+        );
         self
     }
 
@@ -540,7 +581,8 @@ impl IngestOptions {
 
     pub fn set_text_has_header(&mut self, text_has_header: bool) -> &mut Self {
         self.text_has_header = text_has_header;
-        self.options.insert(ingest_option::TEXT_HAS_HEADER, true_false(text_has_header));
+        self.options
+            .insert(ingest_option::TEXT_HAS_HEADER, true_false(text_has_header));
         self
     }
 
@@ -548,9 +590,15 @@ impl IngestOptions {
         self.text_header_property_delimiter.as_deref()
     }
 
-    pub fn set_text_header_property_delimiter(&mut self, text_header_property_delimiter: &str) -> &mut Self {
+    pub fn set_text_header_property_delimiter(
+        &mut self,
+        text_header_property_delimiter: &str,
+    ) -> &mut Self {
         self.text_header_property_delimiter = Some(text_header_property_delimiter.to_string());
-        self.options.insert(ingest_option::TEXT_HEADER_PROPERTY_DELIMITER, text_header_property_delimiter.to_string());
+        self.options.insert(
+            ingest_option::TEXT_HEADER_PROPERTY_DELIMITER,
+            text_header_property_delimiter.to_string(),
+        );
         self
     }
 
@@ -560,7 +608,10 @@ impl IngestOptions {
 
     pub fn set_text_null_string(&mut self, text_null_string: &str) -> &mut Self {
         self.text_null_string = Some(text_null_string.to_string());
-        self.options.insert(ingest_option::TEXT_NULL_STRING, text_null_string.to_string());
+        self.options.insert(
+            ingest_option::TEXT_NULL_STRING,
+            text_null_string.to_string(),
+        );
         self
     }
 
@@ -570,7 +621,10 @@ impl IngestOptions {
 
     pub fn set_text_quote_character(&mut self, text_quote_character: &str) -> &mut Self {
         self.text_quote_character = Some(text_quote_character.to_string());
-        self.options.insert(ingest_option::TEXT_QUOTE_CHARACTER, text_quote_character.to_string());
+        self.options.insert(
+            ingest_option::TEXT_QUOTE_CHARACTER,
+            text_quote_character.to_string(),
+        );
         self
     }
 
@@ -580,7 +634,8 @@ impl IngestOptions {
 
     pub fn set_truncate_table(&mut self, truncate_table: bool) -> &mut Self {
         self.truncate_table = truncate_table;
-        self.options.insert(ingest_option::TRUNCATE_TABLE, true_false(truncate_table));
+        self.options
+            .insert(ingest_option::TRUNCATE_TABLE, true_false(truncate_table));
         self
     }
 
@@ -590,7 +645,10 @@ impl IngestOptions {
 
     pub fn set_type_inference_mode(&mut self, type_inference_mode: TypeInferenceMode) -> &mut Self {
         self.type_inference_mode = Some(type_inference_mode);
-        self.options.insert(ingest_option::TYPE_INFERENCE_MODE, type_inference_mode.as_str().to_string());
+        self.options.insert(
+            ingest_option::TYPE_INFERENCE_MODE,
+            type_inference_mode.as_str().to_string(),
+        );
         self
     }
 
@@ -640,7 +698,8 @@ impl TableCreationOptions {
 
     pub fn set_type_id(&mut self, type_id: &str) -> &mut Self {
         self.type_id = Some(type_id.to_string());
-        self.options.insert(table_creation_option::TYPE_ID, type_id.to_string());
+        self.options
+            .insert(table_creation_option::TYPE_ID, type_id.to_string());
         self
     }
 
@@ -650,7 +709,10 @@ impl TableCreationOptions {
 
     pub fn set_no_error_if_exists(&mut self, no_error_if_exists: bool) -> &mut Self {
         self.no_error_if_exists = no_error_if_exists;
-        self.options.insert(table_creation_option::NO_ERROR_IF_EXISTS, true_false(no_error_if_exists));
+        self.options.insert(
+            table_creation_option::NO_ERROR_IF_EXISTS,
+            true_false(no_error_if_exists),
+        );
         self
     }
 
@@ -661,7 +723,8 @@ impl TableCreationOptions {
     /// Sets whether the table is replicated.
     pub fn set_replicated(&mut self, replicated: bool) -> &mut Self {
         self.is_replicated = replicated;
-        self.options.insert(table_creation_option::IS_REPLICATED, true_false(replicated));
+        self.options
+            .insert(table_creation_option::IS_REPLICATED, true_false(replicated));
         self
     }
 
@@ -676,7 +739,8 @@ impl TableCreationOptions {
         if foreign_keys.is_empty() {
             warn!("FOREIGN_KEYS cannot be empty; value not set");
         } else {
-            self.options.insert(table_creation_option::FOREIGN_KEYS, foreign_keys.join(";"));
+            self.options
+                .insert(table_creation_option::FOREIGN_KEYS, foreign_keys.join(";"));
             self.foreign_keys = Some(foreign_keys);
         }
         self
@@ -692,7 +756,10 @@ impl TableCreationOptions {
             warn!("FOREIGN_SHARD_KEY cannot be empty; value not set");
         } else {
             self.foreign_shard_key = Some(foreign_shard_key.to_string());
-            self.options.insert(table_creation_option::FOREIGN_SHARD_KEY, foreign_shard_key.to_string());
+            self.options.insert(
+                table_creation_option::FOREIGN_SHARD_KEY,
+                foreign_shard_key.to_string(),
+            );
         }
         self
     }
@@ -705,7 +772,10 @@ impl TableCreationOptions {
     /// it.
     pub fn set_partition_type(&mut self, partition_type: PartitionType) -> &mut Self {
         self.partition_type = Some(partition_type);
-        self.options.insert(table_creation_option::PARTITION_TYPE, partition_type.as_str().to_uppercase());
+        self.options.insert(
+            table_creation_option::PARTITION_TYPE,
+            partition_type.as_str().to_uppercase(),
+        );
         self
     }
 
@@ -719,7 +789,10 @@ impl TableCreationOptions {
         if partition_keys.is_empty() {
             warn!("PARTITION_KEYS list cannot be empty; value not set");
         } else {
-            self.options.insert(table_creation_option::PARTITION_KEYS, partition_keys.join(","));
+            self.options.insert(
+                table_creation_option::PARTITION_KEYS,
+                partition_keys.join(","),
+            );
             self.partition_keys = Some(partition_keys);
         }
         self
@@ -735,7 +808,10 @@ impl TableCreationOptions {
         if partition_definitions.is_empty() {
             warn!("PARTITION_DEFINITIONS list cannot be empty; value not set");
         } else {
-            self.options.insert(table_creation_option::PARTITION_DEFINITIONS, partition_definitions.join(","));
+            self.options.insert(
+                table_creation_option::PARTITION_DEFINITIONS,
+                partition_definitions.join(","),
+            );
             self.partition_definitions = Some(partition_definitions);
         }
         self
@@ -747,7 +823,10 @@ impl TableCreationOptions {
 
     pub fn set_automatic_partition(&mut self, automatic_partition: bool) -> &mut Self {
         self.automatic_partition = automatic_partition;
-        self.options.insert(table_creation_option::IS_AUTOMATIC_PARTITION, true_false(automatic_partition));
+        self.options.insert(
+            table_creation_option::IS_AUTOMATIC_PARTITION,
+            true_false(automatic_partition),
+        );
         self
     }
 
@@ -757,7 +836,8 @@ impl TableCreationOptions {
 
     pub fn set_ttl(&mut self, ttl: i32) -> &mut Self {
         self.ttl = ttl;
-        self.options.insert(table_creation_option::TTL, ttl.to_string());
+        self.options
+            .insert(table_creation_option::TTL, ttl.to_string());
         self
     }
 
@@ -767,7 +847,10 @@ impl TableCreationOptions {
 
     pub fn set_result_table(&mut self, result_table: bool) -> &mut Self {
         self.result_table = result_table;
-        self.options.insert(table_creation_option::IS_RESULT_TABLE, true_false(result_table));
+        self.options.insert(
+            table_creation_option::IS_RESULT_TABLE,
+            true_false(result_table),
+        );
         self
     }
 
@@ -879,7 +962,10 @@ impl IngestResult {
     }
 
     /// The result of an ingest that gave `response`, or failed with `error`.
-    fn from(response: Option<InsertRecordsFromFilesResponse>, error: Option<KineticaError>) -> Self {
+    fn from(
+        response: Option<InsertRecordsFromFilesResponse>,
+        error: Option<KineticaError>,
+    ) -> Self {
         let mut result = IngestResult {
             successful: error.is_none(),
             error_message: error.as_ref().map(KineticaError::message),
@@ -932,7 +1018,10 @@ impl FileIngestor {
     // A bare file name would lose the subdirectory of a file found by a
     // recursive search.
     pub(crate) async fn ingest_from_files(&self) -> IngestResult {
-        let staging_dir = format!("{REMOTE_USER_HOME_DIR_PREFIX}{KIFS_PATH_SEPARATOR}{}", Uuid::new_v4());
+        let staging_dir = format!(
+            "{REMOTE_USER_HOME_DIR_PREFIX}{KIFS_PATH_SEPARATOR}{}",
+            Uuid::new_v4()
+        );
         let uploader = FileUploader::new(
             self.db.clone(),
             self.file_names.clone(),
@@ -1011,9 +1100,14 @@ mod tests {
             .set_type_inference_mode(TypeInferenceMode::Accuracy)
             .set_option(ingest_option::BATCH_SIZE, 1000)
             .set_option(ingest_option::FILE_TYPE, "json");
-        options.set_columns_to_load(vec!["a".into(), "c".into(), "a".into()]).unwrap();
+        options
+            .set_columns_to_load(vec!["a".into(), "c".into(), "a".into()])
+            .unwrap();
         assert_eq!(
-            options.set_columns_to_skip(vec!["c".into()]).unwrap_err().to_string(),
+            options
+                .set_columns_to_skip(vec!["c".into()])
+                .unwrap_err()
+                .to_string(),
             "Configuration error:  Columns to load and columns to skip are mutually exclusive .."
         );
 
@@ -1039,7 +1133,10 @@ mod tests {
 
         // Empty values are ignored
         let mut empty = IngestOptions::new();
-        empty.set_bad_record_table_name("").set_primary_keys(Vec::new()).set_shard_keys(Vec::new());
+        empty
+            .set_bad_record_table_name("")
+            .set_primary_keys(Vec::new())
+            .set_shard_keys(Vec::new());
         assert!(empty.options().is_empty());
     }
 
@@ -1054,7 +1151,14 @@ mod tests {
         deleted: Vec<String>,
     }
 
-    async fn server(host: &str, fail_insert: bool) -> (crate::gpudb::fake_server::FakeServer, KifsFileHandler, Arc<parking_lot::Mutex<Asked>>) {
+    async fn server(
+        host: &str,
+        fail_insert: bool,
+    ) -> (
+        crate::gpudb::fake_server::FakeServer,
+        KifsFileHandler,
+        Arc<parking_lot::Mutex<Asked>>,
+    ) {
         use crate::gpudb::fake_server::{self, address, cluster_properties, encode};
         #[derive(serde::Deserialize)]
         struct Upload {
@@ -1077,10 +1181,16 @@ mod tests {
         *server.behavior.handler.lock() = Some(Arc::new(move |path: &str, body: &[u8]| {
             let reply = match path {
                 "/upload/files" => {
-                    let request: Upload =
-                        serde_avro_fast::from_datum_slice(body, &crate::generated::UPLOAD_FILES_REQUEST_SCHEMA).unwrap();
+                    let request: Upload = serde_avro_fast::from_datum_slice(
+                        body,
+                        &crate::generated::UPLOAD_FILES_REQUEST_SCHEMA,
+                    )
+                    .unwrap();
                     log.lock().uploaded.extend(request.file_names);
-                    encode(&crate::generated::UPLOAD_FILES_RESPONSE_SCHEMA, &crate::UploadFilesResponse::default())
+                    encode(
+                        &crate::generated::UPLOAD_FILES_RESPONSE_SCHEMA,
+                        &crate::UploadFilesResponse::default(),
+                    )
                 }
                 "/insert/records/fromfiles" => {
                     let request: Insert = serde_avro_fast::from_datum_slice(
@@ -1106,18 +1216,31 @@ mod tests {
                     )
                 }
                 "/delete/directory" => {
-                    let request: Delete =
-                        serde_avro_fast::from_datum_slice(body, &crate::generated::DELETE_DIRECTORY_REQUEST_SCHEMA).unwrap();
+                    let request: Delete = serde_avro_fast::from_datum_slice(
+                        body,
+                        &crate::generated::DELETE_DIRECTORY_REQUEST_SCHEMA,
+                    )
+                    .unwrap();
                     log.lock().deleted.push(request.directory_name);
-                    encode(&crate::generated::DELETE_DIRECTORY_RESPONSE_SCHEMA, &crate::DeleteDirectoryResponse::default())
+                    encode(
+                        &crate::generated::DELETE_DIRECTORY_RESPONSE_SCHEMA,
+                        &crate::DeleteDirectoryResponse::default(),
+                    )
                 }
                 _ => return None,
             };
             Some(Ok(reply))
         }));
         let mut options = crate::KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0).set_use_snappy(false);
-        let k = Arc::new(Kinetica::new(vec![server.url.to_string()], options).await.expect("client"));
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0)
+            .set_use_snappy(false);
+        let k = Arc::new(
+            Kinetica::new(vec![server.url.to_string()], options)
+                .await
+                .expect("client"),
+        );
         (server, KifsFileHandler::new(k, None), asked)
     }
 
@@ -1140,7 +1263,12 @@ mod tests {
         table_options.set_replicated(true);
 
         let result = handler
-            .ingest(vec![format!("{}/*.csv", dir.str())], "t", Some(ingest_options), Some(table_options))
+            .ingest(
+                vec![format!("{}/*.csv", dir.str())],
+                "t",
+                Some(ingest_options),
+                Some(table_options),
+            )
             .await
             .unwrap();
         assert!(result.is_successful());
@@ -1149,13 +1277,26 @@ mod tests {
 
         let asked = asked.lock();
         let staging = asked.deleted[0].clone();
-        assert!(staging.starts_with("~/") && staging.len() == 2 + 36, "{staging}");
+        assert!(
+            staging.starts_with("~/") && staging.len() == 2 + 36,
+            "{staging}"
+        );
         let mut uploaded = asked.uploaded.clone();
         uploaded.sort();
-        assert_eq!(uploaded, [format!("{staging}/a.csv"), format!("{staging}/sub/b.csv")], "found recursively");
+        assert_eq!(
+            uploaded,
+            [format!("{staging}/a.csv"), format!("{staging}/sub/b.csv")],
+            "found recursively"
+        );
         let mut ingested = asked.ingested.clone();
         ingested.sort();
-        assert_eq!(ingested, [format!("kifs://{staging}/a.csv"), format!("kifs://{staging}/sub/b.csv")]);
+        assert_eq!(
+            ingested,
+            [
+                format!("kifs://{staging}/a.csv"),
+                format!("kifs://{staging}/sub/b.csv")
+            ]
+        );
         assert_eq!(asked.options["file_type"], "delimited_text");
         assert_eq!(asked.create_table_options["is_replicated"], "true");
         assert_eq!(asked.deleted, std::slice::from_ref(&staging));
@@ -1171,16 +1312,33 @@ mod tests {
         dir.write("b.csv", b"2");
 
         handler
-            .ingest(vec![format!("{}/a.csv", dir.str()), format!("{}/*.csv", dir.str())], "t", None, None)
+            .ingest(
+                vec![
+                    format!("{}/a.csv", dir.str()),
+                    format!("{}/*.csv", dir.str()),
+                ],
+                "t",
+                None,
+                None,
+            )
             .await
             .unwrap();
 
         let asked = asked.lock();
         let staging = asked.deleted[0].clone();
-        assert_eq!(asked.ingested, [format!("kifs://{staging}/a.csv"), format!("kifs://{staging}/b.csv")]);
+        assert_eq!(
+            asked.ingested,
+            [
+                format!("kifs://{staging}/a.csv"),
+                format!("kifs://{staging}/b.csv")
+            ]
+        );
         let mut uploaded = asked.uploaded.clone();
         uploaded.sort();
-        assert_eq!(uploaded, [format!("{staging}/a.csv"), format!("{staging}/b.csv")]);
+        assert_eq!(
+            uploaded,
+            [format!("{staging}/a.csv"), format!("{staging}/b.csv")]
+        );
     }
 
     /// Two files that would be staged at one path are refused before
@@ -1194,7 +1352,15 @@ mod tests {
         dir.write("b/x.csv", b"2");
 
         let err = handler
-            .ingest(vec![format!("{}/a/x.csv", dir.str()), format!("{}/b/*.csv", dir.str())], "t", None, None)
+            .ingest(
+                vec![
+                    format!("{}/a/x.csv", dir.str()),
+                    format!("{}/b/*.csv", dir.str()),
+                ],
+                "t",
+                None,
+                None,
+            )
             .await
             .unwrap_err();
         assert_eq!(
@@ -1206,7 +1372,10 @@ mod tests {
             )
         );
         let asked = asked.lock();
-        assert!(asked.uploaded.is_empty() && asked.ingested.is_empty(), "nothing was uploaded or ingested");
+        assert!(
+            asked.uploaded.is_empty() && asked.ingested.is_empty(),
+            "nothing was uploaded or ingested"
+        );
     }
 
     /// A failed insert is the ingest's error, and the staging directory is
@@ -1217,16 +1386,27 @@ mod tests {
         let dir = TempDir::new("ingest_failure");
         let file = dir.write("a.csv", b"1").to_string_lossy().to_string();
 
-        let err = handler.ingest(vec![file], "t", None, None).await.unwrap_err();
+        let err = handler
+            .ingest(vec![file], "t", None, None)
+            .await
+            .unwrap_err();
         assert_eq!(err.to_string(), "API error: no such table");
         assert_eq!(asked.lock().deleted.len(), 1);
 
         assert_eq!(
-            handler.ingest(Vec::new(), "t", None, None).await.unwrap_err().to_string(),
+            handler
+                .ingest(Vec::new(), "t", None, None)
+                .await
+                .unwrap_err()
+                .to_string(),
             "Configuration error: List of files to ingest cannot be empty"
         );
         assert_eq!(
-            handler.ingest(vec!["/no/such.csv".into()], "t", None, None).await.unwrap_err().to_string(),
+            handler
+                .ingest(vec!["/no/such.csv".into()], "t", None, None)
+                .await
+                .unwrap_err()
+                .to_string(),
             "Configuration error: Input file names [[/no/such.csv]] to ingest are not found "
         );
     }
@@ -1243,7 +1423,10 @@ mod tests {
         let sent = options.options();
         assert_eq!(sent["is_replicated"], "true");
         assert_eq!(sent["no_error_if_exists"], "false");
-        assert_eq!(sent["partition_type"], "HASH", "in uppercase, as the server documents it");
+        assert_eq!(
+            sent["partition_type"], "HASH",
+            "in uppercase, as the server documents it"
+        );
         assert_eq!(sent["partition_keys"], "x,y");
         assert_eq!(sent["ttl"], "5");
         assert_eq!(PartitionType::Interval.to_string(), "interval");
@@ -1259,15 +1442,26 @@ mod tests {
         assert_eq!(ErrorHandlingMode::get_default(), ErrorHandlingMode::Abort);
         assert_eq!(ErrorHandlingMode::default(), ErrorHandlingMode::Abort);
         assert_eq!(FileType::get_default(), FileType::DelimitedText);
-        assert_eq!(TypeInferenceMode::get_default(), TypeInferenceMode::Accuracy);
         assert_eq!(
-            [ErrorHandlingMode::Skip.as_str(), FileType::Avro.as_str(), FileType::Gdb.as_str(), PartitionType::Series.as_str()],
+            TypeInferenceMode::get_default(),
+            TypeInferenceMode::Accuracy
+        );
+        assert_eq!(
+            [
+                ErrorHandlingMode::Skip.as_str(),
+                FileType::Avro.as_str(),
+                FileType::Gdb.as_str(),
+                PartitionType::Series.as_str()
+            ],
             ["skip", "avro", "gdb", "series"]
         );
         // The deprecated names keep what they returned
         assert_eq!(ErrorHandlingMode::Abort.default_mode(), "permissive");
         assert_eq!(FileType::Json.default_partition_type(), "delimited_text");
-        assert_eq!(TypeInferenceMode::Accuracy.default_partition_type(), "speed");
+        assert_eq!(
+            TypeInferenceMode::Accuracy.default_partition_type(),
+            "speed"
+        );
     }
 
     // The columns to skip are sent as a comma-separated list, in the order
@@ -1275,8 +1469,13 @@ mod tests {
     #[test]
     fn columns_to_skip_are_sent_as_a_list() {
         let mut options = IngestOptions::new();
-        options.set_columns_to_skip(vec!["z".into(), "a".into(), "z".into()]).unwrap();
-        assert_eq!(options.options().get("columns_to_skip").map(String::as_str), Some("z,a"));
+        options
+            .set_columns_to_skip(vec!["z".into(), "a".into(), "z".into()])
+            .unwrap();
+        assert_eq!(
+            options.options().get("columns_to_skip").map(String::as_str),
+            Some("z,a")
+        );
     }
 
     // Foreign keys are separated by semicolons; a key's own column lists keep

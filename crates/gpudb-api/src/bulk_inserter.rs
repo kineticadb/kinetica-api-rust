@@ -171,46 +171,53 @@
 //! # }
 //! ```
 
-use crate::{
-    Kinetica, KineticaError, RawInsertRecordsRequest, InsertRecordsResponse, KineticaRecord,
-    AdminShowShardsRequest, ShowTableRequest, HasPermissionRequest,
-    record_key_builder::{RecordKeyBuilder, KineticaType},
-    worker_list::WorkerList,
-    bulk_inserter_common::{
-        FlushJob, WorkerQueue, WorkerUrlCache,
-        INSERT_RECORDS_RESPONSE_SCHEMA,
-        build_kinetica_type, compute_random_worker_index, current_thread_stripe, encode_insert_records_body,
-        EncodeFailure,
-        compute_worker_index_from_values, map_ranks_to_workers,
-        pooled_vec, return_to_pool,
-    },
-};
-use parking_lot::RwLock;
-use std::sync::{Arc, atomic::{AtomicI64, AtomicUsize, AtomicBool, Ordering}};
-use std::str::FromStr;
-use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
-use parking_lot::Mutex;
-use serde::Serialize;
-use serde_avro_fast::Schema as FastSchema;
-use rayon::prelude::*;
-use log::{debug, error, warn, trace};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use url::Url;
-use arc_swap::ArcSwap;
 use crate::gpudb::MultiHeadSnapshot;
-use crate::retry_rules::RequestRetries;
-use crate::text_format::equals_ignore_case;
 use crate::json_records::{json_kind, json_text, type_mismatch, JsonOptions};
 use crate::json_utils;
+use crate::retry_rules::RequestRetries;
+use crate::text_format::equals_ignore_case;
+use crate::{
+    bulk_inserter_common::{
+        build_kinetica_type, compute_random_worker_index, compute_worker_index_from_values,
+        current_thread_stripe, encode_insert_records_body, map_ranks_to_workers, pooled_vec,
+        return_to_pool, EncodeFailure, FlushJob, WorkerQueue, WorkerUrlCache,
+        INSERT_RECORDS_RESPONSE_SCHEMA,
+    },
+    record_key_builder::{KineticaType, RecordKeyBuilder},
+    worker_list::WorkerList,
+    AdminShowShardsRequest, HasPermissionRequest, InsertRecordsResponse, Kinetica, KineticaError,
+    KineticaRecord, RawInsertRecordsRequest, ShowTableRequest,
+};
+use arc_swap::ArcSwap;
+use log::{debug, error, trace, warn};
+use parking_lot::Mutex;
+use parking_lot::RwLock;
+use rayon::prelude::*;
+use serde::Serialize;
+use serde_avro_fast::Schema as FastSchema;
+use std::collections::HashMap;
+use std::str::FromStr;
+use std::sync::{
+    atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
+    Arc,
+};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use url::Url;
 
 /// Milliseconds since the epoch, for shard update times.
 fn now_millis() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
 }
 
 /// Whether two multi-head snapshots are the same one, by identity.
-pub(crate) fn same_snapshot(a: &Option<Arc<MultiHeadSnapshot>>, b: &Option<Arc<MultiHeadSnapshot>>) -> bool {
+pub(crate) fn same_snapshot(
+    a: &Option<Arc<MultiHeadSnapshot>>,
+    b: &Option<Arc<MultiHeadSnapshot>>,
+) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
         (None, None) => true,
@@ -231,16 +238,27 @@ const REQUEST_SCHEMA_VERSION: crate::KineticaVersion = crate::KineticaVersion::n
 fn base_definition(schema_str: &str) -> Result<String, KineticaError> {
     let schema: serde_json::Value = serde_json::from_str(schema_str)
         .map_err(|e| KineticaError::Avro(format!("serde_avro_fast schema error: {e}")))?;
-    let fields = schema.get("fields").and_then(|f| f.as_array()).map(Vec::as_slice).unwrap_or_default();
+    let fields = schema
+        .get("fields")
+        .and_then(|f| f.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let mut definition = String::from("[");
     for field in fields {
         if definition.len() > 1 {
             definition.push(',');
         }
-        let name = field.get("name").and_then(|n| n.as_str()).unwrap_or_default();
+        let name = field
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or_default();
         let (avro_type, nullable) = match field.get("type") {
             Some(serde_json::Value::Array(members)) => (
-                members.iter().filter_map(|m| m.as_str()).find(|m| *m != "null").unwrap_or_default(),
+                members
+                    .iter()
+                    .filter_map(|m| m.as_str())
+                    .find(|m| *m != "null")
+                    .unwrap_or_default(),
                 members.iter().any(|m| m.as_str() == Some("null")),
             ),
             Some(member) => (member.as_str().unwrap_or_default(), false),
@@ -279,7 +297,11 @@ enum BatchRequest {
     /// `Bytes`, so that a retry sends it again without copying it. The
     /// records that did not encode were sent empty, and are reported with the
     /// server's per-record errors once it has answered.
-    Avro { body: hyper::body::Bytes, snappy: bool, encode_failures: Vec<EncodeFailure> },
+    Avro {
+        body: hyper::body::Bytes,
+        snappy: bool,
+        encode_failures: Vec<EncodeFailure>,
+    },
     Json(String),
 }
 
@@ -287,7 +309,9 @@ impl BatchRequest {
     /// The records of the batch that did not encode.
     fn encode_failures(&self) -> &[EncodeFailure] {
         match self {
-            BatchRequest::Avro { encode_failures, .. } => encode_failures,
+            BatchRequest::Avro {
+                encode_failures, ..
+            } => encode_failures,
             BatchRequest::Json(_) => &[],
         }
     }
@@ -308,7 +332,9 @@ struct BatchOutcome {
 /// The warnings (`warning_*`, ignoring case) in the `info` of a JSON
 /// insert's `data`, in key order.
 fn json_reply_warnings(response: &serde_json::Map<String, serde_json::Value>) -> Vec<String> {
-    let Some(serde_json::Value::Object(info)) = response.get("data").and_then(|data| data.get("info")) else {
+    let Some(serde_json::Value::Object(info)) =
+        response.get("data").and_then(|data| data.get("info"))
+    else {
         return Vec::new();
     };
     let mut warnings: Vec<(&String, String)> = info
@@ -348,7 +374,9 @@ fn possibly_stored(
     let before = warnings.len();
     warnings.retain(|warning| !crate::retry_rules::is_primary_key_collision(warning));
     if warnings.len() < before {
-        possibly_stored.push(format!("Records the server reported as already existing {note}"));
+        possibly_stored.push(format!(
+            "Records the server reported as already existing {note}"
+        ));
     }
     possibly_stored
 }
@@ -368,24 +396,41 @@ fn json_insert_counts(
         return Err(missing("status"));
     };
     if !equals_ignore_case(&json_text(status), "OK") {
-        let message = present(response.get("message")).map_or_else(|| "(no message)".to_string(), json_text);
+        let message =
+            present(response.get("message")).map_or_else(|| "(no message)".to_string(), json_text);
         return Err(KineticaError::Api(format!(
             "Error inserting <{record_count}> JSON objects: {message}"
         )));
     }
     let data = match present(response.get("data")) {
         Some(serde_json::Value::Object(data)) => data,
-        Some(other) => return Err(KineticaError::Api(type_mismatch("data", json_kind(other), "object"))),
+        Some(other) => {
+            return Err(KineticaError::Api(type_mismatch(
+                "data",
+                json_kind(other),
+                "object",
+            )))
+        }
         None => return Err(missing("data")),
     };
     let count = |key: &str| {
         let path = format!("data.{key}");
         match present(data.get(key)) {
-            Some(value @ serde_json::Value::Number(n)) => match n.as_i64().filter(|v| i32::try_from(*v).is_ok()) {
-                Some(count) => Ok(count),
-                None => Err(KineticaError::Api(type_mismatch(&path, json_kind(value), "i32"))),
-            },
-            Some(other) => Err(KineticaError::Api(type_mismatch(&path, json_kind(other), "i32"))),
+            Some(value @ serde_json::Value::Number(n)) => {
+                match n.as_i64().filter(|v| i32::try_from(*v).is_ok()) {
+                    Some(count) => Ok(count),
+                    None => Err(KineticaError::Api(type_mismatch(
+                        &path,
+                        json_kind(value),
+                        "i32",
+                    ))),
+                }
+            }
+            Some(other) => Err(KineticaError::Api(type_mismatch(
+                &path,
+                json_kind(other),
+                "i32",
+            ))),
             None => Err(missing(&path)),
         }
     };
@@ -465,7 +510,11 @@ impl FlushOptions {
     /// Creates FlushOptions with specified values.
     pub fn new(flush_when_full: bool, flush_interval: i32) -> Self {
         Self {
-            flush_interval: if flush_interval < 0 { Self::NO_PERIODIC_FLUSH } else { flush_interval },
+            flush_interval: if flush_interval < 0 {
+                Self::NO_PERIODIC_FLUSH
+            } else {
+                flush_interval
+            },
             flush_when_full,
         }
     }
@@ -543,7 +592,6 @@ pub struct BulkInserterOptions {
     // ========================================================================
     // Backpressure and Callbacks
     // ========================================================================
-
     /// Maximum number of concurrent in-flight batch requests.
     /// Limits memory usage by blocking when this limit is reached.
     /// Default is 100.
@@ -565,7 +613,13 @@ impl std::fmt::Debug for BulkInserterOptions {
             .field("max_retries", &self.max_retries)
             .field("worker_list", &self.worker_list)
             .field("max_in_flight_batches", &self.max_in_flight_batches)
-            .field("batch_listener", &self.batch_listener.as_ref().map(|_| "<BatchInsertionListener>"))
+            .field(
+                "batch_listener",
+                &self
+                    .batch_listener
+                    .as_ref()
+                    .map(|_| "<BatchInsertionListener>"),
+            )
             .finish()
     }
 }
@@ -595,7 +649,12 @@ impl BulkInserterOptions {
         if let Some(ref mut opts) = self.insert_options {
             opts.insert(
                 insert_records_options::UPDATE_ON_EXISTING_PK.to_string(),
-                if value { insert_records_options::TRUE } else { insert_records_options::FALSE }.to_string()
+                if value {
+                    insert_records_options::TRUE
+                } else {
+                    insert_records_options::FALSE
+                }
+                .to_string(),
             );
         }
         self
@@ -607,7 +666,12 @@ impl BulkInserterOptions {
         if let Some(ref mut opts) = self.insert_options {
             opts.insert(
                 insert_records_options::IGNORE_EXISTING_PK.to_string(),
-                if value { insert_records_options::TRUE } else { insert_records_options::FALSE }.to_string()
+                if value {
+                    insert_records_options::TRUE
+                } else {
+                    insert_records_options::FALSE
+                }
+                .to_string(),
             );
         }
         self
@@ -619,7 +683,12 @@ impl BulkInserterOptions {
         if let Some(ref mut opts) = self.insert_options {
             opts.insert(
                 insert_records_options::RETURN_INDIVIDUAL_ERRORS.to_string(),
-                if value { insert_records_options::TRUE } else { insert_records_options::FALSE }.to_string()
+                if value {
+                    insert_records_options::TRUE
+                } else {
+                    insert_records_options::FALSE
+                }
+                .to_string(),
             );
         }
         self
@@ -631,7 +700,12 @@ impl BulkInserterOptions {
         if let Some(ref mut opts) = self.insert_options {
             opts.insert(
                 insert_records_options::ALLOW_PARTIAL_BATCH.to_string(),
-                if value { insert_records_options::TRUE } else { insert_records_options::FALSE }.to_string()
+                if value {
+                    insert_records_options::TRUE
+                } else {
+                    insert_records_options::FALSE
+                }
+                .to_string(),
             );
         }
         self
@@ -643,7 +717,12 @@ impl BulkInserterOptions {
         if let Some(ref mut opts) = self.insert_options {
             opts.insert(
                 insert_records_options::TRUNCATE_STRINGS.to_string(),
-                if value { insert_records_options::TRUE } else { insert_records_options::FALSE }.to_string()
+                if value {
+                    insert_records_options::TRUE
+                } else {
+                    insert_records_options::FALSE
+                }
+                .to_string(),
             );
         }
         self
@@ -723,7 +802,10 @@ impl BulkInserterOptions {
         let Some(ref opts) = self.insert_options else {
             return false;
         };
-        let is_true = |key: &str| opts.get(key).is_some_and(|v| v == insert_records_options::TRUE);
+        let is_true = |key: &str| {
+            opts.get(key)
+                .is_some_and(|v| v == insert_records_options::TRUE)
+        };
 
         if !is_true(insert_records_options::RETURN_INDIVIDUAL_ERRORS) {
             return false;
@@ -737,7 +819,6 @@ impl BulkInserterOptions {
 
 /// Default number of times a batch is sent again to the same worker.
 const DEFAULT_INSERTION_RETRY_COUNT: usize = 7;
-
 
 // ============================================================================
 // Backpressure Metrics
@@ -858,7 +939,10 @@ impl<T> std::fmt::Debug for InsertError<T> {
         f.debug_struct("InsertError")
             .field("worker_url", &self.worker_url)
             .field("record_count", &self.record_count)
-            .field("records", &format_args!("[{} record(s)]", self.records.len()))
+            .field(
+                "records",
+                &format_args!("[{} record(s)]", self.records.len()),
+            )
             .field("message", &self.message)
             .field("timestamp", &self.timestamp)
             .finish()
@@ -867,8 +951,11 @@ impl<T> std::fmt::Debug for InsertError<T> {
 
 impl<T> std::fmt::Display for InsertError<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "InsertError at {}: {} ({} records)",
-               self.worker_url, self.message, self.record_count)
+        write!(
+            f,
+            "InsertError at {}: {} ({} records)",
+            self.worker_url, self.message, self.record_count
+        )
     }
 }
 
@@ -904,7 +991,10 @@ impl<T> std::fmt::Debug for QueueError<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("QueueError")
             .field("error", &self.error)
-            .field("records", &format_args!("[{} record(s)]", self.records.len()))
+            .field(
+                "records",
+                &format_args!("[{} record(s)]", self.records.len()),
+            )
             .finish()
     }
 }
@@ -1072,7 +1162,9 @@ fn record_messages_from_info(
     encode_failures: &[EncodeFailure],
 ) -> (Vec<(Option<usize>, String)>, Vec<String>) {
     let with_prefix = |prefix: &str| -> Vec<(&String, &String)> {
-        info.iter().filter(|(k, _)| k.to_lowercase().starts_with(prefix)).collect()
+        info.iter()
+            .filter(|(k, _)| k.to_lowercase().starts_with(prefix))
+            .collect()
     };
 
     // The errors, keyed and so ordered by record index
@@ -1089,14 +1181,19 @@ fn record_messages_from_info(
     for (index, message) in encode_failures {
         by_index.insert(*index, message);
     }
-    let mut errors: Vec<(Option<usize>, String)> =
-        by_index.into_iter().map(|(index, message)| (Some(index), message.to_string())).collect();
+    let mut errors: Vec<(Option<usize>, String)> = by_index
+        .into_iter()
+        .map(|(index, message)| (Some(index), message.to_string()))
+        .collect();
     errors.extend(unindexed);
 
     let mut warnings = with_prefix("warning_");
     warnings.sort_by(|a, b| a.0.cmp(b.0));
 
-    (errors, warnings.into_iter().map(|(_, v)| v.clone()).collect())
+    (
+        errors,
+        warnings.into_iter().map(|(_, v)| v.clone()).collect(),
+    )
 }
 
 /// Whether a batch's failure fails over to another cluster, its re-sends to
@@ -1107,7 +1204,10 @@ fn record_messages_from_info(
 /// not be read). Any other failure, such as a server-side data error, is the
 /// batch's own, and another cluster would meet it again.
 fn is_failover_trigger(error: &KineticaError) -> bool {
-    matches!(error, KineticaError::Connection(_) | KineticaError::Exit(_) | KineticaError::Http(_))
+    matches!(
+        error,
+        KineticaError::Connection(_) | KineticaError::Exit(_) | KineticaError::Http(_)
+    )
 }
 
 /// Whether a failure to read the shard mapping is an outage, a server exit or
@@ -1122,7 +1222,10 @@ fn is_connection_error(error: &KineticaError) -> bool {
 /// The account of why a batch's worker failed, added to the message of a
 /// batch that gives up: one entry, for the one worker this batch went to.
 fn original_causes(worker_url: &str, error: &KineticaError) -> String {
-    format!("[ worker URL {worker_url}: {};  ]", error.cause_description())
+    format!(
+        "[ worker URL {worker_url}: {};  ]",
+        error.cause_description()
+    )
 }
 
 /// How many flush workers to start for a requested `num_workers`.
@@ -1170,7 +1273,6 @@ pub struct BulkInserter<T> {
     // ========================================================================
     // Table and Connection Members
     // ========================================================================
-
     /// The Kinetica client instance
     kinetica: Arc<Kinetica>,
 
@@ -1189,7 +1291,6 @@ pub struct BulkInserter<T> {
     // ========================================================================
     // Ingest Processing Members
     // ========================================================================
-
     /// Number of stripes of each worker queue; each producer thread fills
     /// one of them (see `current_thread_stripe`)
     num_stripes: usize,
@@ -1241,7 +1342,6 @@ pub struct BulkInserter<T> {
     // ========================================================================
     // Sharding Members
     // ========================================================================
-
     /// Current routing state - atomically swappable for HA failover safety.
     ///
     /// Everything a record's destination depends on lives in here, behind one
@@ -1261,11 +1361,9 @@ pub struct BulkInserter<T> {
     /// KineticaType for schema reference during key building
     kinetica_type: KineticaType,
 
-
     // ========================================================================
     // Schema and Encoding Members
     // ========================================================================
-
     /// How the records are sent: Avro-encoded with the record type's schema,
     /// or as JSON
     format: RecordFormat<T>,
@@ -1283,7 +1381,6 @@ pub struct BulkInserter<T> {
     // ========================================================================
     // Backpressure, Callbacks, Errors and Shutdown Members
     // ========================================================================
-
     /// Semaphore to limit in-flight batches (backpressure control). Each
     /// queued batch that takes a permit carries it in its `FlushJob`, so it is
     /// returned exactly once, when the batch finishes.
@@ -1320,7 +1417,6 @@ pub struct BulkInserter<T> {
     // ========================================================================
     // HA (High Availability) Members
     // ========================================================================
-
     /// Size of the HA ring (number of clusters)
     db_ha_ring_size: usize,
 
@@ -1352,7 +1448,9 @@ pub struct BulkInserter<T> {
 }
 
 // Implementation block for types that implement Default (backwards compatible convenience methods)
-impl<T: Serialize + KineticaRecord + ShardKeyExtractor + Send + Sync + 'static + Default> BulkInserter<T> {
+impl<T: Serialize + KineticaRecord + ShardKeyExtractor + Send + Sync + 'static + Default>
+    BulkInserter<T>
+{
     /// Creates a new shard-aware BulkInserter instance with default options.
     ///
     /// This is a convenience method that calls `with_options` with `None` for options.
@@ -1410,7 +1508,15 @@ impl<T: Serialize + KineticaRecord + ShardKeyExtractor + Send + Sync + 'static +
     ) -> Result<Arc<Self>, KineticaError> {
         // Get schema from default instance and delegate to with_schema
         let schema_str = T::default().avro_schema();
-        Self::with_schema(kinetica, table_name, batch_size, num_workers, options, schema_str).await
+        Self::with_schema(
+            kinetica,
+            table_name,
+            batch_size,
+            num_workers,
+            options,
+            schema_str,
+        )
+        .await
     }
 }
 
@@ -1462,7 +1568,15 @@ impl<T: Serialize + KineticaRecord + ShardKeyExtractor + Send + Sync + 'static> 
         options: Option<BulkInserterOptions>,
         schema_str: &str,
     ) -> Result<Arc<Self>, KineticaError> {
-        Self::create(kinetica, table_name, batch_size, num_workers, options, NewFormat::Avro(schema_str)).await
+        Self::create(
+            kinetica,
+            table_name,
+            batch_size,
+            num_workers,
+            options,
+            NewFormat::Avro(schema_str),
+        )
+        .await
     }
 }
 
@@ -1483,7 +1597,15 @@ impl BulkInserter<String> {
         batch_size: usize,
         num_workers: usize,
     ) -> Result<Arc<Self>, KineticaError> {
-        Self::with_json_options(kinetica, table_name, batch_size, num_workers, None, JsonOptions::default()).await
+        Self::with_json_options(
+            kinetica,
+            table_name,
+            batch_size,
+            num_workers,
+            None,
+            JsonOptions::default(),
+        )
+        .await
     }
 
     /// Creates a JSON inserter. With [`JsonOptions::is_validate_json`], each
@@ -1496,8 +1618,15 @@ impl BulkInserter<String> {
         options: Option<BulkInserterOptions>,
         json_options: JsonOptions,
     ) -> Result<Arc<Self>, KineticaError> {
-        Self::create(kinetica, table_name, batch_size, num_workers, options, NewFormat::Json(String::as_str, json_options))
-            .await
+        Self::create(
+            kinetica,
+            table_name,
+            batch_size,
+            num_workers,
+            options,
+            NewFormat::Json(String::as_str, json_options),
+        )
+        .await
     }
 }
 
@@ -1528,7 +1657,7 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         // ====================================================================
         if batch_size < 1 {
             return Err(KineticaError::Config(
-                "Batch size must be greater than zero.".to_string()
+                "Batch size must be greater than zero.".to_string(),
             ));
         }
 
@@ -1539,25 +1668,53 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                 .server_version()
                 .is_some_and(|server| REQUEST_SCHEMA_VERSION <= *server)
             {
-                insert_options
-                    .get_or_insert_with(HashMap::new)
-                    .insert("request_schema_str".to_string(), base_definition(schema_str)?);
+                insert_options.get_or_insert_with(HashMap::new).insert(
+                    "request_schema_str".to_string(),
+                    base_definition(schema_str)?,
+                );
             }
         }
 
         // ====================================================================
         // Step 3: Call show_table to check table existence & replicated nature
         // ====================================================================
-        let table_resp = kinetica.show_table_raw(&ShowTableRequest {
-            table_name: table_name.clone(),
-            options: HashMap::new(),
-        }).await.map_err(|_| {
-            KineticaError::Config(format!("Table '{table_name}' does not exist!"))
-        })?;
+        let table_resp = kinetica
+            .show_table_raw(&ShowTableRequest {
+                table_name: table_name.clone(),
+                options: HashMap::new(),
+            })
+            .await
+            .map_err(|e| {
+                // An outage is not a missing table: report it as it is, so
+                // that the caller can tell the two apart
+                let outage = matches!(
+                    e.root_cause(),
+                    KineticaError::Connection(_)
+                        | KineticaError::Http(_)
+                        | KineticaError::Exit(_)
+                        | KineticaError::HaUnavailable(_)
+                        | KineticaError::FailoverDisabled(_)
+                );
+                if outage {
+                    e
+                } else {
+                    // A rejection: keep the server's message, which says why
+                    // the table could not be described
+                    KineticaError::caused(
+                        format!(
+                            "Table '{table_name}' does not exist or cannot be used: {}",
+                            e.message()
+                        ),
+                        e,
+                    )
+                }
+            })?;
 
         // Check if table is replicated
         let is_table_replicated = if !table_resp.table_descriptions.is_empty() {
-            table_resp.table_descriptions[0].iter().any(|desc| desc == "REPLICATED")
+            table_resp.table_descriptions[0]
+                .iter()
+                .any(|desc| desc == "REPLICATED")
         } else {
             false
         };
@@ -1567,14 +1724,17 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         // Step 4: Configure worker list
         // ====================================================================
         // A caller-supplied list is honored as given; otherwise use the rank
-        // addresses the connection already resolved for its current cluster.
-        // Those were filtered through the user's hostname regex at discovery, so
-        // this honors it without a second /show/system/properties round trip
-        // that could itself fail.
-        let workers = if let Some(ref worker_list) = options.worker_list {
-            worker_list.clone()
+        // addresses the connection has determined for its current cluster,
+        // acquired rather than read from the snapshot the connection holds, so
+        // that the first inserter built after connecting or after a fail-over
+        // does not start on unverified addresses and rebuild on its first
+        // flush. The connection filtered them through the user's hostname
+        // regex and checked that each one answers.
+        let (workers, multi_head_snapshot) = if let Some(ref worker_list) = options.worker_list {
+            (worker_list.clone(), kinetica.current_multi_head_snapshot())
         } else {
-            WorkerList::from_cluster(&kinetica)
+            let snapshot = kinetica.acquire_multi_head_snapshot(false).await;
+            (WorkerList::from_snapshot(snapshot.as_deref()), snapshot)
         };
 
         // Set if multi-head I/O is turned on at the server and rank URLs are accessible
@@ -1594,9 +1754,15 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         // needs one is refused ("No shard mapping is available ..."). Any
         // other failure fails the construction.
         let (routing_table, initial_shard_version, initial_shard_update_time) = if !use_head_node {
-            match kinetica.admin_show_shards_raw(&AdminShowShardsRequest::default()).await {
+            match kinetica
+                .admin_show_shards_raw(&AdminShowShardsRequest::default())
+                .await
+            {
                 Ok(shards_resp) => {
-                    debug!("Fetched routing table with {} entries", shards_resp.rank.len());
+                    debug!(
+                        "Fetched routing table with {} entries",
+                        shards_resp.rank.len()
+                    );
                     (shards_resp.rank.clone(), shards_resp.version, now_millis())
                 }
                 Err(e) if is_connection_error(&e) => {
@@ -1618,7 +1784,9 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         // the server need not pass it on.
         let kinetica_type = match format {
             NewFormat::Avro(_) => build_kinetica_type(&table_resp)?,
-            NewFormat::Json(..) => KineticaType { columns: Vec::new() },
+            NewFormat::Json(..) => KineticaType {
+                columns: Vec::new(),
+            },
         };
         let key_builder = RecordKeyBuilder::new(&kinetica_type)?;
         // A JSON inserter routes each batch to a random worker, so no key
@@ -1627,17 +1795,25 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             .columns
             .iter()
             .any(|column| column.properties.iter().any(|p| p == "primary_key"));
-        let table_has_primary_key = table_resp
-            .properties
-            .first()
-            .is_some_and(|columns| columns.values().any(|properties| properties.iter().any(|p| p == "primary_key")));
-        debug!("Built RecordKeyBuilder with {} shard columns, buffer size {} bytes",
-               key_builder.shard_indices.len(), key_builder.buffer_size);
+        let table_has_primary_key = table_resp.properties.first().is_some_and(|columns| {
+            columns
+                .values()
+                .any(|properties| properties.iter().any(|p| p == "primary_key"))
+        });
+        debug!(
+            "Built RecordKeyBuilder with {} shard columns, buffer size {} bytes",
+            key_builder.shard_indices.len(),
+            key_builder.buffer_size
+        );
         if !key_builder.shard_indices.is_empty() {
-            debug!("Shard columns: {:?}",
-                   key_builder.shard_indices.iter()
-                       .map(|&i| &kinetica_type.columns[i].name)
-                       .collect::<Vec<_>>());
+            debug!(
+                "Shard columns: {:?}",
+                key_builder
+                    .shard_indices
+                    .iter()
+                    .map(|&i| &kinetica_type.columns[i].name)
+                    .collect::<Vec<_>>()
+            );
         }
 
         // ====================================================================
@@ -1645,21 +1821,24 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         // ====================================================================
         let (format, json_options) = match format {
             NewFormat::Avro(schema_str) => (
-                RecordFormat::Avro(Arc::new(
-                    FastSchema::from_str(schema_str)
-                        .map_err(|e| KineticaError::Avro(format!("serde_avro_fast schema error: {e}")))?,
-                )),
+                RecordFormat::Avro(Arc::new(FastSchema::from_str(schema_str).map_err(|e| {
+                    KineticaError::Avro(format!("serde_avro_fast schema error: {e}"))
+                })?)),
                 None,
             ),
             NewFormat::Json(text, json_options) => (RecordFormat::Json(text), Some(json_options)),
         };
 
         let req_schema_str = RawInsertRecordsRequest::default().avro_schema();
-        let req_schema = Arc::new(FastSchema::from_str(req_schema_str)
-            .map_err(|e| KineticaError::Avro(format!("RawInsertRecordsRequest schema error: {e}")))?);
+        let req_schema = Arc::new(FastSchema::from_str(req_schema_str).map_err(|e| {
+            KineticaError::Avro(format!("RawInsertRecordsRequest schema error: {e}"))
+        })?);
 
-        let resp_schema = Arc::new(FastSchema::from_str(INSERT_RECORDS_RESPONSE_SCHEMA)
-            .map_err(|e| KineticaError::Avro(format!("InsertRecordsResponse schema error: {e}")))?);
+        let resp_schema = Arc::new(
+            FastSchema::from_str(INSERT_RECORDS_RESPONSE_SCHEMA).map_err(|e| {
+                KineticaError::Avro(format!("InsertRecordsResponse schema error: {e}"))
+            })?,
+        );
 
         // ====================================================================
         // Step 8: Build worker URLs
@@ -1696,7 +1875,10 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             rank_to_worker_array = mapping;
         }
         debug!("Configured {} worker URLs", worker_urls.len());
-        trace!("Worker URLs: {:?}", worker_urls.iter().map(|u| u.as_ref()).collect::<Vec<_>>());
+        trace!(
+            "Worker URLs: {:?}",
+            worker_urls.iter().map(|u| u.as_ref()).collect::<Vec<_>>()
+        );
 
         // ====================================================================
         // Step 9: Create worker queues and channels
@@ -1789,7 +1971,7 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             db_ha_ring_size: kinetica.ha_ring_size(),
             // Remember the multi-head state the queues were built from, to
             // detect a change after a failover, fail-back or rebalance
-            last_multi_head_snapshot: Mutex::new(kinetica.current_multi_head_snapshot()),
+            last_multi_head_snapshot: Mutex::new(multi_head_snapshot),
             monitor: tokio::sync::Mutex::new(()),
             pending_routing_table: Mutex::new(None),
             shard_version: AtomicI64::new(initial_shard_version),
@@ -1832,7 +2014,13 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                         );
                         break;
                     };
-                    let FlushJob { worker_idx, insert_url, records, permit, mut ticket } = job;
+                    let FlushJob {
+                        worker_idx,
+                        insert_url,
+                        records,
+                        permit,
+                        mut ticket,
+                    } = job;
                     // The queue's earlier batches holding one of its keys
                     // first, where order matters; the keys are hashed here,
                     // off the inserting thread
@@ -1878,15 +2066,21 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             options: HashMap::new(),
         };
 
-        let insert_permission_ok = kinetica.has_permission_raw(&has_permission("insert")).await?.has_permission;
+        let insert_permission_ok = kinetica
+            .has_permission_raw(&has_permission("insert"))
+            .await?
+            .has_permission;
 
         // If the user requests upserts, check update permission on the table
         let upserts = insert_options
             .as_ref()
             .and_then(|options| options.get(insert_records_options::UPDATE_ON_EXISTING_PK))
             .is_some_and(|value| value.eq_ignore_ascii_case(insert_records_options::TRUE));
-        let update_permission_ok =
-            !upserts || kinetica.has_permission_raw(&has_permission("update")).await?.has_permission;
+        let update_permission_ok = !upserts
+            || kinetica
+                .has_permission_raw(&has_permission("update"))
+                .await?
+                .has_permission;
 
         if !(insert_permission_ok && update_permission_ok) {
             return Err(KineticaError::Api(format!(
@@ -1927,8 +2121,9 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             // shard key work. Note this is worker rank 1 — not the head node,
             // which the branch above handles. If rank 1 was removed it has no
             // queue, and the record is refused.
-            return routing.rank_to_worker_array[1]
-                .ok_or_else(|| crate::bulk_inserter_common::RouteFailure::RankRemoved.into_error(&self.table_name));
+            return routing.rank_to_worker_array[1].ok_or_else(|| {
+                crate::bulk_inserter_common::RouteFailure::RankRemoved.into_error(&self.table_name)
+            });
         }
 
         let worker_idx = match self.format {
@@ -1987,18 +2182,30 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
     ) -> Result<(), QueueError<T>> {
         let insert_url = routing.worker_url_cache[worker_idx].insert_url.clone();
         let count = records.len();
-        let closed = || KineticaError::Config(format!(
-            "BulkInserter for table '{}' is closed; {count} record(s) were not sent",
-            self.table_name
-        ));
+        let closed = || {
+            KineticaError::Config(format!(
+                "BulkInserter for table '{}' is closed; {count} record(s) were not sent",
+                self.table_name
+            ))
+        };
         if self.closed.load(Ordering::Acquire) {
             return Err(QueueError::new(closed(), records));
         }
         // Increment pending batch count before sending
         self.pending_batches.fetch_add(1, Ordering::Acquire);
-        let send = |ticket| self.flush_tx.send(FlushJob { worker_idx, insert_url, records, permit, ticket });
+        let send = |ticket| {
+            self.flush_tx.send(FlushJob {
+                worker_idx,
+                insert_url,
+                records,
+                permit,
+                ticket,
+            })
+        };
         let sent = if self.ordered_batches {
-            routing.queues[worker_idx].order.dispatch(|ticket| send(Some(ticket)))
+            routing.queues[worker_idx]
+                .order
+                .dispatch(|ticket| send(Some(ticket)))
         } else {
             send(None)
         };
@@ -2016,10 +2223,12 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
     fn routing_key_hashes(&self, records: &[Arc<T>]) -> Vec<u64> {
         records
             .iter()
-            .map(|record| match self.key_builder.build_typed(&record.shard_key_values()) {
-                Ok(Some(key)) => key.routing_hash(),
-                _ => u64::MAX,
-            })
+            .map(
+                |record| match self.key_builder.build_typed(&record.shard_key_values()) {
+                    Ok(Some(key)) => key.routing_hash(),
+                    _ => u64::MAX,
+                },
+            )
             .collect()
     }
 
@@ -2057,14 +2266,19 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
     /// Whether the JSON options ask for each record to be checked.
     fn validate_json(&self) -> bool {
         matches!(self.format, RecordFormat::Json(_))
-            && self.json_options.read().is_some_and(|options| options.is_validate_json())
+            && self
+                .json_options
+                .read()
+                .is_some_and(|options| options.is_validate_json())
     }
 
     /// Checks a JSON record inserted alone.
     fn check_json_record(&self, record: &T) -> Result<(), KineticaError> {
         if let RecordFormat::Json(text) = self.format {
             if self.validate_json() && !json_utils::is_valid_json(text(record)) {
-                return Err(KineticaError::Api("String passed in is Not a valid JSON record".to_string()));
+                return Err(KineticaError::Api(
+                    "String passed in is Not a valid JSON record".to_string(),
+                ));
             }
         }
         Ok(())
@@ -2072,10 +2286,20 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
 
     /// Checks JSON records inserted together: all of them, before any is
     /// queued.
-    fn check_json_records<R: Sync>(&self, records: &[R], record: impl Fn(&R) -> &T + Sync) -> Result<(), KineticaError> {
+    fn check_json_records<R: Sync>(
+        &self,
+        records: &[R],
+        record: impl Fn(&R) -> &T + Sync,
+    ) -> Result<(), KineticaError> {
         if let RecordFormat::Json(text) = self.format {
-            if self.validate_json() && !records.par_iter().all(|r| json_utils::is_valid_json(text(record(r)))) {
-                return Err(KineticaError::Api("List passed in is not a list of valid JSON strings".to_string()));
+            if self.validate_json()
+                && !records
+                    .par_iter()
+                    .all(|r| json_utils::is_valid_json(text(record(r))))
+            {
+                return Err(KineticaError::Api(
+                    "List passed in is not a list of valid JSON strings".to_string(),
+                ));
             }
         }
         Ok(())
@@ -2110,7 +2334,10 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             stripe_guard.push(record);
 
             if stripe_guard.len() >= self.batch_size {
-                let batch = std::mem::replace(&mut *stripe_guard, pooled_vec(&self.batch_pool, self.batch_size));
+                let batch = std::mem::replace(
+                    &mut *stripe_guard,
+                    pooled_vec(&self.batch_pool, self.batch_size),
+                );
                 Some(batch)
             } else {
                 None
@@ -2155,7 +2382,10 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             stripe_guard.push(record);
 
             if stripe_guard.len() >= self.batch_size {
-                let batch = std::mem::replace(&mut *stripe_guard, pooled_vec(&self.batch_pool, self.batch_size));
+                let batch = std::mem::replace(
+                    &mut *stripe_guard,
+                    pooled_vec(&self.batch_pool, self.batch_size),
+                );
                 Some(batch)
             } else {
                 None
@@ -2165,7 +2395,11 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         if let Some(batch) = batch_to_flush {
             // Wait for a permit if at capacity (backpressure). The batch
             // carries it, and it is released when the batch finishes.
-            let permit = self.in_flight_semaphore.clone().acquire_owned().await
+            let permit = self
+                .in_flight_semaphore
+                .clone()
+                .acquire_owned()
+                .await
                 .map_err(|_| KineticaError::Internal)?;
             self.dispatch(&routing, worker_idx, batch, Some(permit))?;
         }
@@ -2227,7 +2461,10 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             return Ok(());
         }
         if let Err(error) = self.check_json_records(&records, |record| record) {
-            return Err(QueueError::new(error, records.into_iter().map(Arc::new).collect()));
+            return Err(QueueError::new(
+                error,
+                records.into_iter().map(Arc::new).collect(),
+            ));
         }
         // Don't accept new records once an error has arrived in "stop on
         // error" mode. The records are dropped without an error; the one
@@ -2281,7 +2518,10 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
 
         // The first record that cannot be routed, with every one after it
         let refused = routes.iter().position(Result::is_err).map(|first| {
-            let error = routes[first].clone().err().unwrap_or(KineticaError::Internal);
+            let error = routes[first]
+                .clone()
+                .err()
+                .unwrap_or(KineticaError::Internal);
             routes.truncate(first);
             QueueError::new(error, records.split_off(first))
         });
@@ -2300,12 +2540,17 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
     /// stripe of each destination's queue, locking each queue once, and sends
     /// a batch each time the stripe reaches the batch size: the second half of
     /// `insert_batch` and `insert_batch_arc`.
-    fn queue_routed(&self, routing: &RoutingState<T>, routed: Vec<(usize, Arc<T>)>) -> Result<(), QueueError<T>> {
+    fn queue_routed(
+        &self,
+        routing: &RoutingState<T>,
+        routed: Vec<(usize, Arc<T>)>,
+    ) -> Result<(), QueueError<T>> {
         // Taken here, on the caller's thread; the routing ran on rayon's
         let stripe_idx = current_thread_stripe(self.num_stripes);
 
         // Group the records by destination, keeping their order
-        let mut by_worker: Vec<Vec<Arc<T>>> = (0..routing.queues.len()).map(|_| Vec::new()).collect();
+        let mut by_worker: Vec<Vec<Arc<T>>> =
+            (0..routing.queues.len()).map(|_| Vec::new()).collect();
         for (worker_idx, record) in routed {
             by_worker[worker_idx].push(record);
         }
@@ -2336,10 +2581,10 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         let mut batches = batches_to_flush.into_iter();
         while let Some((worker_idx, batch)) = batches.next() {
             let permit = self.try_in_flight_permit();
-            if let Err(mut not_sent) =
-                self.dispatch(routing, worker_idx, batch, permit)
-            {
-                not_sent.records.extend(batches.flat_map(|(_, batch)| batch));
+            if let Err(mut not_sent) = self.dispatch(routing, worker_idx, batch, permit) {
+                not_sent
+                    .records
+                    .extend(batches.flat_map(|(_, batch)| batch));
                 return Err(not_sent);
             }
         }
@@ -2366,7 +2611,13 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         if self.current_head_node_url() != self.kinetica.url() {
             if let Err(e) = self.update_worker_queues(true).await {
                 let message = e.message();
-                self.notify_batch_failure(&queued_url, records.len(), &message, std::time::Duration::ZERO, 0);
+                self.notify_batch_failure(
+                    &queued_url,
+                    records.len(),
+                    &message,
+                    std::time::Duration::ZERO,
+                    0,
+                );
                 self.queue_error(&queued_url, records.len(), records, &message);
                 return Err(e);
             }
@@ -2425,11 +2676,18 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         let options = self.options.clone().unwrap_or_default();
         let kinetica = Arc::clone(&self.kinetica);
         let encoded = tokio::task::spawn_blocking(move || {
-            let body = encode_insert_records_body(&schema, &request_schema, &table_name, &options, &records)
-                .and_then(|(body, failures)| {
-                    let (body, snappy) = kinetica.compress_request_body::<RawInsertRecordsRequest>(body)?;
-                    Ok((body, snappy, failures))
-                });
+            let body = encode_insert_records_body(
+                &schema,
+                &request_schema,
+                &table_name,
+                &options,
+                &records,
+            )
+            .and_then(|(body, failures)| {
+                let (body, snappy) =
+                    kinetica.compress_request_body::<RawInsertRecordsRequest>(body)?;
+                Ok((body, snappy, failures))
+            });
             (records, body)
         })
         .await;
@@ -2453,7 +2711,13 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             Ok(body) => body,
             Err(e) => {
                 // Queue encoding error and notify listener
-                self.notify_batch_failure(&worker_url, record_count, &e.message(), encode_duration, 0);
+                self.notify_batch_failure(
+                    &worker_url,
+                    record_count,
+                    &e.message(),
+                    encode_duration,
+                    0,
+                );
                 self.queue_error(&worker_url, record_count, records, &e.message());
                 return Err(e);
             }
@@ -2463,7 +2727,11 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             worker_idx,
             worker_url,
             records,
-            BatchRequest::Avro { body, snappy, encode_failures },
+            BatchRequest::Avro {
+                body,
+                snappy,
+                encode_failures,
+            },
             (batch_start, encode_duration),
             current_cluster_switch_count,
         )
@@ -2510,7 +2778,10 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         //   at once.
         let retries = RequestRetries::new(max_retries, self.table_has_primary_key);
 
-        let failure = match self.submit_batch(&current_worker_url, &req, record_count, &retries).await {
+        let failure = match self
+            .submit_batch(&current_worker_url, &req, record_count, &retries)
+            .await
+        {
             Ok(outcome) => {
                 let network_duration = network_start.elapsed();
                 let batch_duration = batch_start.elapsed();
@@ -2531,7 +2802,11 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                     );
                 }
                 let mut json_warnings = outcome.json_warnings;
-                for warning in possibly_stored(uncertain_failure.as_deref(), &mut Vec::new(), &mut json_warnings) {
+                for warning in possibly_stored(
+                    uncertain_failure.as_deref(),
+                    &mut Vec::new(),
+                    &mut json_warnings,
+                ) {
                     warn!("{warning}");
                     self.queue_warning(warning);
                 }
@@ -2545,8 +2820,15 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
 
                 // Notify batch listener of success
                 self.notify_batch_success(
-                    &current_worker_url, record_count, inserted, updated,
-                    BatchTimings { encode: encode_duration, network: network_duration, total: batch_duration },
+                    &current_worker_url,
+                    record_count,
+                    inserted,
+                    updated,
+                    BatchTimings {
+                        encode: encode_duration,
+                        network: network_duration,
+                        total: batch_duration,
+                    },
                     retries.resends(),
                 );
 
@@ -2562,7 +2844,11 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                 // batch itself succeeded, so a failed refresh is logged and
                 // left for the next batch rather than turning a successful
                 // insert into an error.
-                if outcome.info.as_ref().is_some_and(crate::gpudb::is_data_rerouted) {
+                if outcome
+                    .info
+                    .as_ref()
+                    .is_some_and(crate::gpudb::is_data_rerouted)
+                {
                     debug!(
                         "Server reported rerouted data for table '{}'; refreshing shard mapping",
                         self.table_name
@@ -2592,7 +2878,10 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             // with its own error
             Err(e @ KineticaError::Http(_)) if self.db_ha_ring_size <= 1 => e,
             Err(e) if self.db_ha_ring_size <= 1 => {
-                warn!("Batch insert to {current_worker_url} failed after {} re-send(s): {e}", retries.resends());
+                warn!(
+                    "Batch insert to {current_worker_url} failed after {} re-send(s): {e}",
+                    retries.resends()
+                );
                 KineticaError::caused(
                     format!(
                         "Insertion failed; ran out of retries.  Original causes encountered by workers: {}",
@@ -2602,13 +2891,15 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                 )
             }
             Err(e) => {
-                warn!("Batch insert to {current_worker_url} failed after {} re-send(s): {e}", retries.resends());
+                warn!(
+                    "Batch insert to {current_worker_url} failed after {} re-send(s): {e}",
+                    retries.resends()
+                );
                 debug!("Attempting HA failover...");
-                match self.handle_connection_error(
-                    &e,
-                    &current_worker_url,
-                    current_cluster_switch_count,
-                ).await {
+                match self
+                    .handle_connection_error(&e, &current_worker_url, current_cluster_switch_count)
+                    .await
+                {
                     Ok(()) => {
                         // After a failover, rebuild the worker queues for
                         // the cluster now in use, failing the batch with
@@ -2616,7 +2907,10 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                         debug!("Before calling update_worker_queues()");
                         match self.update_worker_queues(true).await {
                             Err(rebuild_err) => {
-                                debug!("update_worker_queues() failed with error: {}", rebuild_err.message());
+                                debug!(
+                                    "update_worker_queues() failed with error: {}",
+                                    rebuild_err.message()
+                                );
                                 rebuild_err
                             }
                             // ...then re-insert the failed records, routing
@@ -2657,14 +2951,23 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         let batch_duration = batch_start.elapsed();
         let network_duration = network_start.elapsed();
         self.notify_batch_failure_with_timing(
-            &worker_url, record_count, &error_msg,
-            BatchTimings { encode: encode_duration, network: network_duration, total: batch_duration },
+            &worker_url,
+            record_count,
+            &error_msg,
+            BatchTimings {
+                encode: encode_duration,
+                network: network_duration,
+                total: batch_duration,
+            },
             attempt,
         );
 
         // The batch's records go with the error
         self.queue_error(&worker_url, record_count, records, &error_msg);
-        warn!("Batch of {record_count} records failed after {} attempt(s): {error_msg}", attempt + 1);
+        warn!(
+            "Batch of {record_count} records failed after {} attempt(s): {error_msg}",
+            attempt + 1
+        );
         Err(failure)
     }
 
@@ -2680,7 +2983,13 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             BatchRequest::Avro { body, snappy, .. } => {
                 let resp = self
                     .kinetica
-                    .submit_encoded_request_raw::<InsertRecordsResponse>(url, body.clone(), *snappy, &self.resp_schema, retries)
+                    .submit_encoded_request_raw::<InsertRecordsResponse>(
+                        url,
+                        body.clone(),
+                        *snappy,
+                        &self.resp_schema,
+                        retries,
+                    )
                     .await?;
                 Ok(BatchOutcome {
                     inserted: resp.count_inserted as i64,
@@ -2692,10 +3001,21 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             BatchRequest::Json(payload) => {
                 let response = self
                     .kinetica
-                    .insert_records_from_json_at(url, payload, &self.table_name, self.options.as_ref(), retries)
+                    .insert_records_from_json_at(
+                        url,
+                        payload,
+                        &self.table_name,
+                        self.options.as_ref(),
+                        retries,
+                    )
                     .await?;
                 let (inserted, updated) = json_insert_counts(&response, record_count)?;
-                Ok(BatchOutcome { inserted, updated, info: None, json_warnings: json_reply_warnings(&response) })
+                Ok(BatchOutcome {
+                    inserted,
+                    updated,
+                    info: None,
+                    json_warnings: json_reply_warnings(&response),
+                })
             }
         }
     }
@@ -2745,7 +3065,13 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
     /// holds every error in memory. This queue also receives whole failed
     /// batches: they are sent by background workers, with no caller to return
     /// the error to.
-    fn queue_error(&self, worker_url: &str, record_count: usize, records: Vec<Arc<T>>, message: &str) {
+    fn queue_error(
+        &self,
+        worker_url: &str,
+        record_count: usize,
+        records: Vec<Arc<T>>,
+        message: &str,
+    ) {
         self.error_queue.lock().push(InsertError {
             worker_url: worker_url.to_string(),
             url: self.kinetica.url(),
@@ -2778,7 +3104,11 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         timings: BatchTimings,
         attempt: usize,
     ) {
-        let BatchTimings { encode: encode_duration, network: network_duration, total: total_duration } = timings;
+        let BatchTimings {
+            encode: encode_duration,
+            network: network_duration,
+            total: total_duration,
+        } = timings;
         if let Some(ref listener) = self.batch_listener {
             listener.on_batch_inserted(&BatchInsertionResult {
                 worker_url: worker_url.to_string(),
@@ -2829,7 +3159,11 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         timings: BatchTimings,
         attempt: usize,
     ) {
-        let BatchTimings { encode: encode_duration, network: network_duration, total: total_duration } = timings;
+        let BatchTimings {
+            encode: encode_duration,
+            network: network_duration,
+            total: total_duration,
+        } = timings;
         if let Some(ref listener) = self.batch_listener {
             listener.on_batch_inserted(&BatchInsertionResult {
                 worker_url: worker_url.to_string(),
@@ -2968,12 +3302,17 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                     _ = tokio::time::sleep(interval) => {}
                     _ = shutdown.changed() => break,
                 }
-                let Some(inserter) = weak.upgrade() else { break };
+                let Some(inserter) = weak.upgrade() else {
+                    break;
+                };
                 if !inserter.timed_flush_running.load(Ordering::Acquire) {
                     break;
                 }
                 let started = std::time::Instant::now();
-                debug!("Timed flush started at : {}", chrono::Local::now().naive_local());
+                debug!(
+                    "Timed flush started at : {}",
+                    chrono::Local::now().naive_local()
+                );
                 let flush_when_full = inserter.flush_options.read().flush_when_full;
                 let result = if flush_when_full {
                     inserter.flush_full_queues_no_wait()
@@ -2981,7 +3320,10 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                     inserter.flush_no_wait().await
                 };
                 match result {
-                    Ok(()) => debug!("Timed flush completed in : {} seconds", started.elapsed().as_secs()),
+                    Ok(()) => debug!(
+                        "Timed flush completed in : {} seconds",
+                        started.elapsed().as_secs()
+                    ),
                     Err(e) => error!("{e}"),
                 }
             }
@@ -3282,12 +3624,21 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
 
         let error_count = self.error_count();
         if error_count > 0 {
-            debug!("BulkInserter closed: {} inserted, {} updated, {} failed ({} errors) in {:?}",
-                  self.count_inserted(), self.count_updated(),
-                  self.failed_record_count(), error_count, start.elapsed());
+            debug!(
+                "BulkInserter closed: {} inserted, {} updated, {} failed ({} errors) in {:?}",
+                self.count_inserted(),
+                self.count_updated(),
+                self.failed_record_count(),
+                error_count,
+                start.elapsed()
+            );
         } else {
-            debug!("BulkInserter closed successfully: {} inserted, {} updated in {:?}",
-                  self.count_inserted(), self.count_updated(), start.elapsed());
+            debug!(
+                "BulkInserter closed successfully: {} inserted, {} updated in {:?}",
+                self.count_inserted(),
+                self.count_updated(),
+                start.elapsed()
+            );
         }
         Ok(())
     }
@@ -3304,7 +3655,10 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
     /// # Returns
     ///
     /// Returns `Ok(())` if all batches completed, or `Err` if timeout was reached.
-    pub async fn close_with_timeout(&self, timeout: std::time::Duration) -> Result<(), KineticaError> {
+    pub async fn close_with_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<(), KineticaError> {
         debug!("Closing BulkInserter with timeout {timeout:?}");
 
         // Step 0: Stop timed flush if running
@@ -3325,11 +3679,20 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                 self.shutdown_workers();
                 let error_count = self.error_count();
                 if error_count > 0 {
-                    debug!("BulkInserter closed with {} errors: {} inserted, {} updated in {:?}",
-                          error_count, self.count_inserted(), self.count_updated(), start.elapsed());
+                    debug!(
+                        "BulkInserter closed with {} errors: {} inserted, {} updated in {:?}",
+                        error_count,
+                        self.count_inserted(),
+                        self.count_updated(),
+                        start.elapsed()
+                    );
                 } else {
-                    debug!("BulkInserter closed successfully: {} inserted, {} updated in {:?}",
-                          self.count_inserted(), self.count_updated(), start.elapsed());
+                    debug!(
+                        "BulkInserter closed successfully: {} inserted, {} updated in {:?}",
+                        self.count_inserted(),
+                        self.count_updated(),
+                        start.elapsed()
+                    );
                 }
                 return Ok(());
             }
@@ -3359,7 +3722,9 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
 
     /// Returns the names of shard key columns.
     pub fn shard_column_names(&self) -> Vec<String> {
-        self.key_builder.shard_indices.iter()
+        self.key_builder
+            .shard_indices
+            .iter()
             .map(|&i| self.kinetica_type.columns[i].name.clone())
             .collect()
     }
@@ -3399,7 +3764,6 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         *self.current_head_node_url.write() = url;
     }
 
-
     /// Asks the connection to fail over to another cluster, and records where
     /// it ended up.
     ///
@@ -3414,7 +3778,9 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         old_cluster_switch_count: usize,
     ) -> Result<(), KineticaError> {
         let _monitor = self.monitor.lock().await;
-        self.kinetica.switch_url(old_url, old_cluster_switch_count).await?;
+        self.kinetica
+            .switch_url(old_url, old_cluster_switch_count)
+            .await?;
         // Record where the connection ended up
         self.set_current_head_node_url(self.kinetica.url());
         Ok(())
@@ -3435,9 +3801,13 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
     /// across a failover. A known limitation.
     ///
     /// Returns whether the shard mapping was updated.
-    async fn update_worker_queues(&self, do_reconstruct_worker_queues: bool) -> Result<bool, KineticaError> {
+    async fn update_worker_queues(
+        &self,
+        do_reconstruct_worker_queues: bool,
+    ) -> Result<bool, KineticaError> {
         let _monitor = self.monitor.lock().await;
-        self.update_worker_queues_locked(do_reconstruct_worker_queues, true).await
+        self.update_worker_queues_locked(do_reconstruct_worker_queues, true)
+            .await
     }
 
     /// [`Self::update_worker_queues`], for a caller holding `monitor`.
@@ -3451,9 +3821,11 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         &self,
         do_reconstruct_worker_queues: bool,
         publish_shard_mapping: bool,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, KineticaError>> + Send + '_>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, KineticaError>> + Send + '_>>
+    {
         Box::pin(async move {
-            let reconstruct_worker_queues = do_reconstruct_worker_queues && !self.routing_state.load().use_head_node;
+            let reconstruct_worker_queues =
+                do_reconstruct_worker_queues && !self.routing_state.load().use_head_node;
             debug!("Reconstruct worker URLs?: {reconstruct_worker_queues}");
 
             // Get the latest shard mapping information; this request may fail over
@@ -3473,14 +3845,16 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             };
 
             let new_shard_version = shard_info.version;
-            let shard_mapping_changed = self.shard_version.load(Ordering::SeqCst) != new_shard_version;
+            let shard_mapping_changed =
+                self.shard_version.load(Ordering::SeqCst) != new_shard_version;
 
             if !shard_mapping_changed {
                 // Also check whether the connection moved to another cluster -- by
                 // failover or fail-back -- or re-probed this one, since the queues
                 // were last built.
                 let current_snapshot = self.kinetica.current_multi_head_snapshot();
-                let unchanged = same_snapshot(&current_snapshot, &self.last_multi_head_snapshot.lock());
+                let unchanged =
+                    same_snapshot(&current_snapshot, &self.last_multi_head_snapshot.lock());
                 if unchanged {
                     debug!("Same cluster and shard version");
                     if reconstruct_worker_queues {
@@ -3495,7 +3869,8 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             }
 
             // Save the new shard version and when it was updated
-            self.shard_version.store(new_shard_version, Ordering::SeqCst);
+            self.shard_version
+                .store(new_shard_version, Ordering::SeqCst);
             self.shard_update_time.store(now_millis(), Ordering::SeqCst);
 
             // Record the new shard mapping, and publish it unless the caller is
@@ -3503,7 +3878,10 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             // destinations are untouched, so the new state shares them.
             *self.pending_routing_table.lock() = Some(shard_info.rank.clone());
             if publish_shard_mapping {
-                let new_routing = self.routing_state.load().with_routing_table(shard_info.rank);
+                let new_routing = self
+                    .routing_state
+                    .load()
+                    .with_routing_table(shard_info.rank);
                 self.routing_state.store(Arc::new(new_routing));
             }
 
@@ -3511,7 +3889,8 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             self.set_current_head_node_url(self.kinetica.url());
 
             if reconstruct_worker_queues {
-                self.reconstruct_worker_queues_locked(shard_mapping_changed).await?;
+                self.reconstruct_worker_queues_locked(shard_mapping_changed)
+                    .await?;
             }
 
             debug!("Worker queues updated, new shard version: {new_shard_version}");
@@ -3531,10 +3910,18 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
     ///
     /// A cluster with no usable workers gets a single head-node queue.
     /// Returns whether the queues were rebuilt. The caller holds `monitor`.
-    async fn reconstruct_worker_queues_locked(&self, topology_may_have_moved: bool) -> Result<bool, KineticaError> {
+    async fn reconstruct_worker_queues_locked(
+        &self,
+        topology_may_have_moved: bool,
+    ) -> Result<bool, KineticaError> {
         // A caller-supplied empty list is authoritative and is never replaced:
         // it declines multi-head for the life of this inserter.
-        if self.worker_list.read().as_ref().is_some_and(|wl| wl.disables_multi_head()) {
+        if self
+            .worker_list
+            .read()
+            .as_ref()
+            .is_some_and(|wl| wl.disables_multi_head())
+        {
             debug!("Worker list declines multi-head; not rebuilding");
             return Ok(false);
         }
@@ -3542,7 +3929,10 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         // Ask the connection for the current cluster's addresses, and build from
         // that same answer, so the addresses and the snapshot recorded below
         // cannot come from different probes.
-        let snapshot = self.kinetica.acquire_multi_head_snapshot(topology_may_have_moved).await;
+        let snapshot = self
+            .kinetica
+            .acquire_multi_head_snapshot(topology_may_have_moved)
+            .await;
         let new_worker_list = WorkerList::from_snapshot(snapshot.as_deref());
 
         if self.worker_list.read().as_ref() == Some(&new_worker_list) {
@@ -3556,7 +3946,8 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         *self.last_multi_head_snapshot.lock() = snapshot;
 
         let multi_head_enabled = !new_worker_list.is_empty();
-        let use_head_node = RoutingState::<T>::use_head_node_for(multi_head_enabled, self.is_table_replicated);
+        let use_head_node =
+            RoutingState::<T>::use_head_node_for(multi_head_enabled, self.is_table_replicated);
 
         let (new_worker_urls, new_rank_to_worker_array, new_routing_table) = if !use_head_node {
             // The list keeps an empty slot for each removed rank; the rank ->
@@ -3591,8 +3982,10 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             (vec![Arc::from(head_url.as_str())], mapping, Vec::new())
         };
 
-        let new_url_cache: Vec<WorkerUrlCache> =
-            new_worker_urls.iter().map(|url| WorkerUrlCache::new(url.clone())).collect();
+        let new_url_cache: Vec<WorkerUrlCache> = new_worker_urls
+            .iter()
+            .map(|url| WorkerUrlCache::new(url.clone()))
+            .collect();
         let new_queues: Vec<Arc<WorkerQueue<T>>> = new_worker_urls
             .iter()
             .map(|_| Arc::new(WorkerQueue::new(self.num_stripes, self.batch_size)))
@@ -3655,7 +4048,12 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                                 self.table_name, not_queued
                             );
                             let count = not_queued.records.len();
-                            self.queue_error(&self.table_name.clone(), count, not_queued.records, &not_queued.error.message());
+                            self.queue_error(
+                                &self.table_name.clone(),
+                                count,
+                                not_queued.records,
+                                &not_queued.error.message(),
+                            );
                         }
                     }
                 }
@@ -3719,7 +4117,10 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             match routed {
                 Ok(worker_idx) => by_destination.entry(worker_idx).or_default().push(record),
                 Err(e) => {
-                    warn!("Could not re-route a record for table '{}' after a failover: {e}", self.table_name);
+                    warn!(
+                        "Could not re-route a record for table '{}' after a failover: {e}",
+                        self.table_name
+                    );
                     self.queue_error(&self.table_name.clone(), 1, vec![record], &e.message());
                 }
             }
@@ -3733,7 +4134,6 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             }
         }
     }
-
 }
 
 /// Dropping an inserter stops its background tasks (they hold only `Weak`
@@ -3890,9 +4290,15 @@ mod retry_policy_tests {
 
     #[test]
     fn exits_connection_failures_and_http_errors_fail_over() {
-        assert!(is_failover_trigger(&KineticaError::Exit("Kinetica is exiting".into())));
-        assert!(is_failover_trigger(&KineticaError::Connection("refused".into())));
-        assert!(is_failover_trigger(&KineticaError::Http("sent in full; no response".into())));
+        assert!(is_failover_trigger(&KineticaError::Exit(
+            "Kinetica is exiting".into()
+        )));
+        assert!(is_failover_trigger(&KineticaError::Connection(
+            "refused".into()
+        )));
+        assert!(is_failover_trigger(&KineticaError::Http(
+            "sent in full; no response".into()
+        )));
     }
 
     #[test]
@@ -3913,8 +4319,15 @@ mod retry_policy_tests {
     #[test]
     fn a_re_sent_batchs_collisions_are_possibly_stored() {
         let collision = "Primary Key already exists for record".to_string();
-        let mut errors = vec![(Some(0), collision.clone()), (Some(2), "Invalid value".into()), (None, collision.clone())];
-        let mut warnings = vec!["truncated".to_string(), "Primary Key already exists".to_string()];
+        let mut errors = vec![
+            (Some(0), collision.clone()),
+            (Some(2), "Invalid value".into()),
+            (None, collision.clone()),
+        ];
+        let mut warnings = vec![
+            "truncated".to_string(),
+            "Primary Key already exists".to_string(),
+        ];
         let stored = possibly_stored(Some("lost"), &mut errors, &mut warnings);
         assert_eq!(
             stored,
@@ -3924,7 +4337,11 @@ mod retry_policy_tests {
                  the batch, which was re-sent after: lost",
             ]
         );
-        assert_eq!(errors, [(Some(2), "Invalid value".to_string()), (None, collision)], "the record's own error stays");
+        assert_eq!(
+            errors,
+            [(Some(2), "Invalid value".to_string()), (None, collision)],
+            "the record's own error stays"
+        );
         assert_eq!(warnings, ["truncated"]);
     }
 
@@ -3941,7 +4358,9 @@ mod retry_policy_tests {
     fn a_json_replys_warnings_are_read_from_its_info() {
         let reply = serde_json::json!({"status": "OK", "data": {"info": {"warning_2": "b", "x": "c", "WARNING_1": "a"}}});
         assert_eq!(json_reply_warnings(reply.as_object().unwrap()), ["a", "b"]);
-        assert!(json_reply_warnings(serde_json::json!({"data": {}}).as_object().unwrap()).is_empty());
+        assert!(
+            json_reply_warnings(serde_json::json!({"data": {}}).as_object().unwrap()).is_empty()
+        );
     }
 }
 
@@ -3983,8 +4402,14 @@ mod flush_selection_tests {
     #[test]
     fn flush_when_full_defaults_to_true() {
         assert!(FlushOptions::default().flush_when_full);
-        assert_eq!(FlushOptions::default().flush_interval, FlushOptions::NO_PERIODIC_FLUSH);
-        assert_eq!(FlushOptions::new(false, -5).flush_interval, FlushOptions::NO_PERIODIC_FLUSH);
+        assert_eq!(
+            FlushOptions::default().flush_interval,
+            FlushOptions::NO_PERIODIC_FLUSH
+        );
+        assert_eq!(
+            FlushOptions::new(false, -5).flush_interval,
+            FlushOptions::NO_PERIODIC_FLUSH
+        );
     }
 }
 
@@ -4012,13 +4437,19 @@ mod individual_error_tests {
 
     #[test]
     fn a_partial_batch_is_not_stop_on_error() {
-        let o = opts(&[("return_individual_errors", "true"), ("allow_partial_batch", "true")]);
+        let o = opts(&[
+            ("return_individual_errors", "true"),
+            ("allow_partial_batch", "true"),
+        ]);
         assert!(!o.requires_individual_error_handling());
     }
 
     #[test]
     fn error_handling_decides_when_given() {
-        let abort = opts(&[("return_individual_errors", "true"), ("error_handling", "Abort")]);
+        let abort = opts(&[
+            ("return_individual_errors", "true"),
+            ("error_handling", "Abort"),
+        ]);
         assert!(abort.requires_individual_error_handling());
         // error_handling overrides allow_partial_batch.
         let abort_partial = opts(&[
@@ -4027,7 +4458,10 @@ mod individual_error_tests {
             ("error_handling", "abort"),
         ]);
         assert!(abort_partial.requires_individual_error_handling());
-        let skip = opts(&[("return_individual_errors", "true"), ("error_handling", "skip")]);
+        let skip = opts(&[
+            ("return_individual_errors", "true"),
+            ("error_handling", "skip"),
+        ]);
         assert!(!skip.requires_individual_error_handling());
     }
 
@@ -4046,7 +4480,13 @@ mod individual_error_tests {
         .collect();
 
         let (errors, warnings) = record_messages_from_info(&info, &[]);
-        assert_eq!(errors, vec![(Some(2), "bad two".to_string()), (Some(10), "bad ten".to_string())]);
+        assert_eq!(
+            errors,
+            vec![
+                (Some(2), "bad two".to_string()),
+                (Some(10), "bad ten".to_string())
+            ]
+        );
         assert_eq!(warnings, vec!["warn a", "warn b"]);
     }
 
@@ -4108,8 +4548,16 @@ mod timed_flush_tests {
     use std::time::Duration;
 
     /// A one-cluster server taking inserts into a table `t` of one int.
-    async fn inserter(host: &str, flush_options: FlushOptions) -> (fake_server::FakeServer, Arc<BulkInserter<GenericRecord>>, Arc<Type>) {
-        let record_type = Arc::new(Type::new("t", vec![Column::new("id", ColumnType::Integer)]).unwrap());
+    async fn inserter(
+        host: &str,
+        flush_options: FlushOptions,
+    ) -> (
+        fake_server::FakeServer,
+        Arc<BulkInserter<GenericRecord>>,
+        Arc<Type>,
+    ) {
+        let record_type =
+            Arc::new(Type::new("t", vec![Column::new("id", ColumnType::Integer)]).unwrap());
         let schema = record_type.schema_string().to_string();
         let server = fake_server::start(host).await;
         *server.behavior.properties.lock() = cluster_properties(&address(&server), &[]);
@@ -4117,7 +4565,10 @@ mod timed_flush_tests {
             let reply = match path {
                 "/has/permission" => encode(
                     &crate::generated::HAS_PERMISSION_RESPONSE_SCHEMA,
-                    &HasPermissionResponse { has_permission: true, ..Default::default() },
+                    &HasPermissionResponse {
+                        has_permission: true,
+                        ..Default::default()
+                    },
                 ),
                 "/show/table" => encode(
                     &crate::generated::SHOW_TABLE_RESPONSE_SCHEMA,
@@ -4134,21 +4585,38 @@ mod timed_flush_tests {
                 ),
                 "/insert/records" => encode(
                     &crate::generated::INSERT_RECORDS_RESPONSE_SCHEMA,
-                    &InsertRecordsResponse { count_inserted: 1, ..Default::default() },
+                    &InsertRecordsResponse {
+                        count_inserted: 1,
+                        ..Default::default()
+                    },
                 ),
                 _ => return None,
             };
             Some(Ok(reply))
         }));
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0).set_use_snappy(false);
-        let k = Arc::new(Kinetica::new(vec![server.url.to_string()], options).await.expect("client"));
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0)
+            .set_use_snappy(false);
+        let k = Arc::new(
+            Kinetica::new(vec![server.url.to_string()], options)
+                .await
+                .expect("client"),
+        );
         let mut inserter_options = BulkInserterOptions::new();
         inserter_options.set_flush_options(flush_options);
         let schema = record_type.schema_string().to_string();
-        let inserter = BulkInserter::<GenericRecord>::with_schema(k, "t".into(), 100, 1, Some(inserter_options), &schema)
-            .await
-            .expect("inserter");
+        let inserter = BulkInserter::<GenericRecord>::with_schema(
+            k,
+            "t".into(),
+            100,
+            1,
+            Some(inserter_options),
+            &schema,
+        )
+        .await
+        .expect("inserter");
         (server, inserter, record_type)
     }
 
@@ -4162,12 +4630,16 @@ mod timed_flush_tests {
     // the new options, each run reading them.
     #[tokio::test]
     async fn the_timed_flush_can_be_stopped_and_restarted() {
-        let (server, inserter, record_type) = inserter("127.0.0.111", FlushOptions::new(false, 1)).await;
+        let (server, inserter, record_type) =
+            inserter("127.0.0.111", FlushOptions::new(false, 1)).await;
         let inserts = || server.behavior.count("/insert/records");
         assert!(inserter.is_timed_flush_running());
 
         inserter.insert(record(&record_type, 1)).unwrap();
-        assert!(crate::test_wait::eventually(|| inserts() == 1).await, "the timer sent the partial batch");
+        assert!(
+            crate::test_wait::eventually(|| inserts() == 1).await,
+            "the timer sent the partial batch"
+        );
 
         inserter.set_timed_flush_options(None);
         assert!(!inserter.is_timed_flush_running());
@@ -4184,7 +4656,10 @@ mod timed_flush_tests {
         let mut options = inserter.timed_flush_options();
         options.set_flush_when_full(false);
         inserter.set_timed_flush_options(Some(options));
-        assert!(crate::test_wait::eventually(|| inserts() == 2).await, "the timer sends a partial batch again");
+        assert!(
+            crate::test_wait::eventually(|| inserts() == 2).await,
+            "the timer sends a partial batch again"
+        );
         inserter.close().await.unwrap();
     }
 }
@@ -4196,7 +4671,9 @@ mod batch_order_tests {
     use super::*;
     use crate::generic_record::{Column, ColumnType, GenericRecord, RecordValue, Type};
     use crate::gpudb::fake_server::{self, address, cluster_properties, encode};
-    use crate::{HasPermissionResponse, KineticaOptions, RawInsertRecordsRequest, ShowTableResponse};
+    use crate::{
+        HasPermissionResponse, KineticaOptions, RawInsertRecordsRequest, ShowTableResponse,
+    };
     use std::time::Duration;
 
     /// The second id of each batch, in the order the server finished them.
@@ -4218,9 +4695,23 @@ mod batch_order_tests {
         UntilAnswered(usize),
     }
 
-    async fn finished_order(host: &str, properties: Vec<String>, ids: &[i32], hold: Hold) -> Vec<i32> {
-        let record_type =
-            Arc::new(Type::new("t", vec![Column::with_properties("id", ColumnType::Integer, properties.clone())]).unwrap());
+    async fn finished_order(
+        host: &str,
+        properties: Vec<String>,
+        ids: &[i32],
+        hold: Hold,
+    ) -> Vec<i32> {
+        let record_type = Arc::new(
+            Type::new(
+                "t",
+                vec![Column::with_properties(
+                    "id",
+                    ColumnType::Integer,
+                    properties.clone(),
+                )],
+            )
+            .unwrap(),
+        );
         let schema = record_type.schema_string().to_string();
         let table_schema = schema.clone();
         let finished: Finished = Default::default();
@@ -4231,7 +4722,10 @@ mod batch_order_tests {
             let reply = match path {
                 "/has/permission" => encode(
                     &crate::generated::HAS_PERMISSION_RESPONSE_SCHEMA,
-                    &HasPermissionResponse { has_permission: true, ..Default::default() },
+                    &HasPermissionResponse {
+                        has_permission: true,
+                        ..Default::default()
+                    },
                 ),
                 "/show/table" => encode(
                     &crate::generated::SHOW_TABLE_RESPONSE_SCHEMA,
@@ -4247,8 +4741,11 @@ mod batch_order_tests {
                     },
                 ),
                 "/insert/records" => {
-                    let request: RawInsertRecordsRequest =
-                        serde_avro_fast::from_datum_slice(body, &crate::generated::INSERT_RECORDS_REQUEST_SCHEMA).unwrap();
+                    let request: RawInsertRecordsRequest = serde_avro_fast::from_datum_slice(
+                        body,
+                        &crate::generated::INSERT_RECORDS_REQUEST_SCHEMA,
+                    )
+                    .unwrap();
                     // The second id, a zig-zag varint of one byte here
                     let label = i32::from(request.list[1][0] >> 1);
                     if label == 1 {
@@ -4256,7 +4753,9 @@ mod batch_order_tests {
                             Hold::For(time) => std::thread::sleep(time),
                             Hold::UntilAnswered(count) => {
                                 let deadline = std::time::Instant::now() + Duration::from_secs(5);
-                                while log.lock().len() < count && std::time::Instant::now() < deadline {
+                                while log.lock().len() < count
+                                    && std::time::Instant::now() < deadline
+                                {
                                     std::thread::sleep(Duration::from_millis(5));
                                 }
                             }
@@ -4265,7 +4764,10 @@ mod batch_order_tests {
                     log.lock().push(label);
                     encode(
                         &crate::generated::INSERT_RECORDS_RESPONSE_SCHEMA,
-                        &InsertRecordsResponse { count_inserted: request.list.len() as i32, ..Default::default() },
+                        &InsertRecordsResponse {
+                            count_inserted: request.list.len() as i32,
+                            ..Default::default()
+                        },
                     )
                 }
                 _ => return None,
@@ -4273,15 +4775,28 @@ mod batch_order_tests {
             Some(Ok(reply))
         }));
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(2000).set_max_retries(0).set_use_snappy(false);
-        let k = Arc::new(Kinetica::new(vec![server.url.to_string()], options).await.expect("client"));
-        let inserter = BulkInserter::<GenericRecord>::with_schema(k, "t".into(), 2, 4, None, &schema).await.expect("inserter");
+        options
+            .set_server_connection_timeout(2000)
+            .set_max_retries(0)
+            .set_use_snappy(false);
+        let k = Arc::new(
+            Kinetica::new(vec![server.url.to_string()], options)
+                .await
+                .expect("client"),
+        );
+        let inserter =
+            BulkInserter::<GenericRecord>::with_schema(k, "t".into(), 2, 4, None, &schema)
+                .await
+                .expect("inserter");
         for id in ids {
             let mut record = GenericRecord::new(record_type.clone());
             record.set(0, RecordValue::Int(*id)).unwrap();
             inserter.insert(Arc::new(record)).unwrap();
         }
-        tokio::time::timeout(Duration::from_secs(10), inserter.flush()).await.expect("no batch waits forever").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), inserter.flush())
+            .await
+            .expect("no batch waits forever")
+            .unwrap();
         inserter.close().await.unwrap();
         assert_eq!(inserter.count_inserted(), ids.len() as i64);
         let order = finished.lock().clone();
@@ -4293,7 +4808,13 @@ mod batch_order_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn batches_sharing_a_primary_key_arrive_in_order() {
         let held = Hold::For(Duration::from_millis(300));
-        let order = finished_order("127.0.0.164", vec!["primary_key".into()], &[0, 1, 0, 2, 0, 3], held).await;
+        let order = finished_order(
+            "127.0.0.164",
+            vec!["primary_key".into()],
+            &[0, 1, 0, 2, 0, 3],
+            held,
+        )
+        .await;
         assert_eq!(order, [1, 2, 3]);
     }
 
@@ -4301,7 +4822,13 @@ mod batch_order_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn batches_of_distinct_keys_go_at_once() {
         let held = Hold::UntilAnswered(2);
-        let order = finished_order("127.0.0.165", vec!["primary_key".into()], &[0, 1, 2, 3, 4, 5], held).await;
+        let order = finished_order(
+            "127.0.0.165",
+            vec!["primary_key".into()],
+            &[0, 1, 2, 3, 4, 5],
+            held,
+        )
+        .await;
         assert_eq!(order.last(), Some(&1));
     }
 
@@ -4309,7 +4836,13 @@ mod batch_order_tests {
     /// once whatever they hold.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn batches_without_a_primary_key_go_at_once() {
-        let order = finished_order("127.0.0.166", Vec::new(), &[0, 1, 0, 2, 0, 3], Hold::UntilAnswered(2)).await;
+        let order = finished_order(
+            "127.0.0.166",
+            Vec::new(),
+            &[0, 1, 0, 2, 0, 3],
+            Hold::UntilAnswered(2),
+        )
+        .await;
         assert_eq!(order.last(), Some(&1));
     }
 }
@@ -4320,7 +4853,9 @@ mod batch_order_tests {
 mod json_tests {
     use super::*;
     use crate::gpudb::fake_server::{self, address, cluster_properties, encode};
-    use crate::{AdminShowShardsResponse, HasPermissionResponse, KineticaOptions, ShowTableResponse};
+    use crate::{
+        AdminShowShardsResponse, HasPermissionResponse, KineticaOptions, ShowTableResponse,
+    };
 
     /// Answers the head node's calls for a table `t` of one int, and the
     /// shard mapping `ranks`.
@@ -4330,13 +4865,21 @@ mod json_tests {
 
     /// Answers as [`head_handler`] does, for a table whose columns have
     /// `properties`.
-    fn table_handler(server: &fake_server::FakeServer, ranks: Vec<i32>, properties: HashMap<String, Vec<String>>) {
-        let schema = r#"{"type":"record","name":"t","fields":[{"name":"id","type":"int"}]}"#.to_string();
+    fn table_handler(
+        server: &fake_server::FakeServer,
+        ranks: Vec<i32>,
+        properties: HashMap<String, Vec<String>>,
+    ) {
+        let schema =
+            r#"{"type":"record","name":"t","fields":[{"name":"id","type":"int"}]}"#.to_string();
         *server.behavior.handler.lock() = Some(Arc::new(move |path: &str, _: &[u8]| {
             let reply = match path {
                 "/has/permission" => encode(
                     &crate::generated::HAS_PERMISSION_RESPONSE_SCHEMA,
-                    &HasPermissionResponse { has_permission: true, ..Default::default() },
+                    &HasPermissionResponse {
+                        has_permission: true,
+                        ..Default::default()
+                    },
                 ),
                 "/show/table" => encode(
                     &crate::generated::SHOW_TABLE_RESPONSE_SCHEMA,
@@ -4353,7 +4896,11 @@ mod json_tests {
                 ),
                 "/admin/show/shards" => encode(
                     &crate::generated::ADMIN_SHOW_SHARDS_RESPONSE_SCHEMA,
-                    &AdminShowShardsResponse { version: 1, rank: ranks.clone(), ..Default::default() },
+                    &AdminShowShardsResponse {
+                        version: 1,
+                        rank: ranks.clone(),
+                        ..Default::default()
+                    },
                 ),
                 _ => return None,
             };
@@ -4364,7 +4911,10 @@ mod json_tests {
     /// Answers each batch at `/insert/records/json` with the next of
     /// `replies`, a status line and a JSON body, and then as a success.
     /// Counts the batches.
-    fn scripted_json_handler(server: &fake_server::FakeServer, replies: Vec<(&'static str, String)>) -> Arc<std::sync::atomic::AtomicUsize> {
+    fn scripted_json_handler(
+        server: &fake_server::FakeServer,
+        replies: Vec<(&'static str, String)>,
+    ) -> Arc<std::sync::atomic::AtomicUsize> {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         let sends = Arc::new(AtomicUsize::new(0));
         let sent = sends.clone();
@@ -4375,7 +4925,8 @@ mod json_tests {
                 Some((status, json)) => (status.to_string(), json.clone()),
                 None => (
                     "200 OK".to_string(),
-                    r#"{"status":"OK","message":"","data":{"count_inserted":1,"count_updated":0}}"#.to_string(),
+                    r#"{"status":"OK","message":"","data":{"count_inserted":1,"count_updated":0}}"#
+                        .to_string(),
                 ),
             })
         }));
@@ -4390,13 +4941,144 @@ mod json_tests {
         inserter_retries: usize,
     ) -> Arc<BulkInserter<String>> {
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(connection_retries);
-        let k = Arc::new(Kinetica::new(vec![head.url.to_string()], options).await.expect("client"));
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(connection_retries);
+        let k = Arc::new(
+            Kinetica::new(vec![head.url.to_string()], options)
+                .await
+                .expect("client"),
+        );
         let mut inserter_options = BulkInserterOptions::new();
         inserter_options.set_max_retries(inserter_retries);
-        BulkInserter::with_json_options(k, "t".into(), 10, 1, Some(inserter_options), JsonOptions::default())
-            .await
-            .expect("inserter")
+        BulkInserter::with_json_options(
+            k,
+            "t".into(),
+            10,
+            1,
+            Some(inserter_options),
+            JsonOptions::default(),
+        )
+        .await
+        .expect("inserter")
+    }
+
+    // An inserter built without a worker list waits for the connection's
+    // capability check of the cluster, rather than starting on addresses
+    // nothing has reached and rebuilding on its first flush.
+    #[tokio::test]
+    async fn an_inserter_built_without_a_list_waits_for_the_clusters_check() {
+        let head = fake_server::start("127.0.0.27").await;
+        let worker = fake_server::start("127.0.0.28").await;
+        *head.behavior.properties.lock() =
+            cluster_properties(&address(&head), &[&address(&worker)]);
+        head_handler(&head, vec![1]);
+        let k = Arc::new(
+            Kinetica::new(vec![head.url.to_string()], KineticaOptions::default())
+                .await
+                .expect("client"),
+        );
+        assert!(
+            k.cluster_info().unwrap().is_probe_owed(),
+            "the arrival owes a check"
+        );
+        let reads = head.behavior.count("/show/system/properties");
+
+        let inserter = BulkInserter::with_json_options(
+            k.clone(),
+            "t".into(),
+            10,
+            1,
+            None,
+            JsonOptions::default(),
+        )
+        .await
+        .expect("inserter");
+        assert!(
+            !k.cluster_info().unwrap().is_probe_owed(),
+            "the check ran first"
+        );
+        assert_eq!(
+            head.behavior.count("/show/system/properties"),
+            reads + 1,
+            "once"
+        );
+        assert!(
+            inserter.is_multi_head_enabled(),
+            "built on the checked worker"
+        );
+        inserter.close().await.unwrap();
+    }
+
+    // A failure to describe the table is reported as what it is: an outage
+    // as the outage, and a rejection with the server's message.
+    #[tokio::test]
+    async fn a_table_that_cannot_be_described_is_reported_by_its_cause() {
+        let head = fake_server::start("127.0.0.32").await;
+        *head.behavior.properties.lock() = cluster_properties(&address(&head), &[]);
+        let mut options = KineticaOptions::default();
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0);
+        let k = Arc::new(
+            Kinetica::new(vec![head.url.to_string()], options)
+                .await
+                .expect("client"),
+        );
+
+        // Rejected
+        *head.behavior.handler.lock() = Some(Arc::new(|path: &str, _: &[u8]| match path {
+            "/has/permission" => Some(Ok(encode(
+                &crate::generated::HAS_PERMISSION_RESPONSE_SCHEMA,
+                &HasPermissionResponse {
+                    has_permission: true,
+                    ..Default::default()
+                },
+            ))),
+            "/show/table" => Some(Err("Table 't' does not exist".to_string())),
+            _ => None,
+        }));
+        let err = BulkInserter::with_json_options(
+            k.clone(),
+            "t".into(),
+            10,
+            1,
+            None,
+            JsonOptions::default(),
+        )
+        .await
+        .err()
+        .expect("not built");
+        assert_eq!(
+            err.message(),
+            "Table 't' does not exist or cannot be used: Table 't' does not exist"
+        );
+        assert!(matches!(err.root_cause(), KineticaError::Api(_)), "{err:?}");
+
+        // Offline
+        *head.behavior.json_handler.lock() = Some(Arc::new(|path: &str, _: &[u8]| {
+            path.ends_with("/show/table").then(|| {
+                (
+                    "503 Service Unavailable".to_string(),
+                    r#"{"status":"ERROR","message":"Kinetica is offline"}"#.to_string(),
+                )
+            })
+        }));
+        let err =
+            BulkInserter::with_json_options(k, "t".into(), 10, 1, None, JsonOptions::default())
+                .await
+                .err()
+                .expect("not built");
+        assert!(!err.message().contains("does not exist"), "{err}");
+        assert!(
+            matches!(
+                err.root_cause(),
+                KineticaError::Exit(_)
+                    | KineticaError::HaUnavailable(_)
+                    | KineticaError::Connection(_)
+            ),
+            "{err:?}"
+        );
     }
 
     // A batch has one budget of re-sends, the inserter's own: not the
@@ -4416,7 +5098,11 @@ mod json_tests {
         assert_eq!(sends.load(SeqCst), 3, "sent, then re-sent twice");
         let errors = inserter.drain_errors();
         assert_eq!(errors.len(), 1, "{errors:?}");
-        assert!(errors[0].message.contains("Server exit: busy"), "{}", errors[0].message);
+        assert!(
+            errors[0].message.contains("Server exit: busy"),
+            "{}",
+            errors[0].message
+        );
         inserter.close().await.unwrap();
     }
 
@@ -4428,7 +5114,8 @@ mod json_tests {
         let head = fake_server::start("127.0.0.243").await;
         *head.behavior.properties.lock() = cluster_properties(&address(&head), &[]);
         head_handler(&head, Vec::new());
-        let draining = r#"{"status":"ERROR","message":"Unavailable: Draining HA queue"}"#.to_string();
+        let draining =
+            r#"{"status":"ERROR","message":"Unavailable: Draining HA queue"}"#.to_string();
         // A 503, which its status alone would have re-sent
         let sends = scripted_json_handler(&head, vec![("503 Service Unavailable", draining)]);
         let inserter = json_inserter(&head, 3, 3).await;
@@ -4438,7 +5125,11 @@ mod json_tests {
         assert_eq!(sends.load(SeqCst), 1, "not re-sent");
         let errors = inserter.drain_errors();
         assert_eq!(errors.len(), 1, "a single cluster gives up: {errors:?}");
-        assert!(errors[0].message.contains("Draining HA queue"), "{}", errors[0].message);
+        assert!(
+            errors[0].message.contains("Draining HA queue"),
+            "{}",
+            errors[0].message
+        );
         inserter.close().await.unwrap();
     }
 
@@ -4450,15 +5141,26 @@ mod json_tests {
     #[tokio::test]
     async fn a_primary_key_batch_is_re_sent_and_its_collisions_are_possibly_stored() {
         use std::sync::atomic::Ordering::SeqCst;
-        let failed = || ("400 Bad Request", r#"{"status":"ERROR","message":"Rank 1 non-responsive"}"#.to_string());
+        let failed = || {
+            (
+                "400 Bad Request",
+                r#"{"status":"ERROR","message":"Rank 1 non-responsive"}"#.to_string(),
+            )
+        };
         let collided = r#"{"status":"OK","message":"","data":{"count_inserted":1,"count_updated":0,"info":{"warning_0":"Primary Key already exists"}}}"#;
 
         let head = fake_server::start("127.0.0.244").await;
         *head.behavior.properties.lock() = cluster_properties(&address(&head), &[]);
-        table_handler(&head, Vec::new(), HashMap::from([("id".to_string(), vec!["primary_key".to_string()])]));
+        table_handler(
+            &head,
+            Vec::new(),
+            HashMap::from([("id".to_string(), vec!["primary_key".to_string()])]),
+        );
         let sends = scripted_json_handler(&head, vec![failed(), ("200 OK", collided.to_string())]);
         let inserter = json_inserter(&head, 0, 3).await;
-        inserter.insert_batch(records(&[r#"{"id":1}"#, r#"{"id":2}"#])).unwrap();
+        inserter
+            .insert_batch(records(&[r#"{"id":1}"#, r#"{"id":2}"#]))
+            .unwrap();
         inserter.flush().await.unwrap();
         assert_eq!(sends.load(SeqCst), 2, "re-sent once");
         assert!(inserter.drain_errors().is_empty());
@@ -4489,19 +5191,25 @@ mod json_tests {
     /// The batches a server took at `/insert/records/json`, with their
     /// queries, each answered with `answer`, or with the count of its records.
     type Sent = Arc<parking_lot::Mutex<Vec<(String, String)>>>;
-    fn json_handler(server: &fake_server::FakeServer, answer: Option<(&'static str, &'static str)>) -> Sent {
+    fn json_handler(
+        server: &fake_server::FakeServer,
+        answer: Option<(&'static str, &'static str)>,
+    ) -> Sent {
         let sent: Sent = Default::default();
         let log = sent.clone();
         *server.behavior.json_handler.lock() = Some(Arc::new(move |path: &str, body: &[u8]| {
             let query = path.strip_prefix("/insert/records/json?")?;
             let body = String::from_utf8_lossy(body).into_owned();
-            let count = serde_json::from_str::<Vec<serde_json::Value>>(&body).map_or(0, |records| records.len());
+            let count = serde_json::from_str::<Vec<serde_json::Value>>(&body)
+                .map_or(0, |records| records.len());
             log.lock().push((query.to_string(), body));
             Some(match answer {
                 Some((status, json)) => (status.to_string(), json.to_string()),
                 None => (
                     "200 OK".to_string(),
-                    format!(r#"{{"status":"OK","message":"","data":{{"count_inserted":{count},"count_updated":0}}}}"#),
+                    format!(
+                        r#"{{"status":"OK","message":"","data":{{"count_inserted":{count},"count_updated":0}}}}"#
+                    ),
                 ),
             })
         }));
@@ -4510,8 +5218,14 @@ mod json_tests {
 
     async fn client(server: &fake_server::FakeServer) -> Arc<Kinetica> {
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0);
-        Arc::new(Kinetica::new(vec![server.url.to_string()], options).await.expect("client"))
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0);
+        Arc::new(
+            Kinetica::new(vec![server.url.to_string()], options)
+                .await
+                .expect("client"),
+        )
     }
 
     fn records(texts: &[&str]) -> Vec<String> {
@@ -4524,17 +5238,28 @@ mod json_tests {
     #[tokio::test]
     async fn json_records_go_to_random_shards_as_arrays() {
         let head = fake_server::start("127.0.0.121").await;
-        let (w1, w2) = (fake_server::start("127.0.0.122").await, fake_server::start("127.0.0.123").await);
-        *head.behavior.properties.lock() = cluster_properties(&address(&head), &[&address(&w1), &address(&w2)]);
+        let (w1, w2) = (
+            fake_server::start("127.0.0.122").await,
+            fake_server::start("127.0.0.123").await,
+        );
+        *head.behavior.properties.lock() =
+            cluster_properties(&address(&head), &[&address(&w1), &address(&w2)]);
         head_handler(&head, vec![1, 2, 1, 2]);
         let (sent1, sent2) = (json_handler(&w1, None), json_handler(&w2, None));
         let k = client(&head).await;
 
         let mut options = BulkInserterOptions::new();
         options.set_update_on_existing_pk(true);
-        let inserter = BulkInserter::with_json_options(k, "t".into(), 5, 1, Some(options), JsonOptions::default())
-            .await
-            .expect("inserter");
+        let inserter = BulkInserter::with_json_options(
+            k,
+            "t".into(),
+            5,
+            1,
+            Some(options),
+            JsonOptions::default(),
+        )
+        .await
+        .expect("inserter");
         assert!(inserter.is_multi_head_enabled());
         assert_eq!(inserter.json_options(), Some(JsonOptions::default()));
 
@@ -4545,12 +5270,19 @@ mod json_tests {
         assert!(inserter.drain_errors().is_empty());
 
         let (sent1, sent2) = (sent1.lock().clone(), sent2.lock().clone());
-        assert!(!sent1.is_empty() && !sent2.is_empty(), "both ranks take records");
+        assert!(
+            !sent1.is_empty() && !sent2.is_empty(),
+            "both ranks take records"
+        );
         let mut received: Vec<String> = Vec::new();
         for (query, body) in sent1.iter().chain(&sent2) {
             let mut query: Vec<&str> = query.split('&').collect();
             query.sort_unstable();
-            assert_eq!(query, ["table_name=t", "update_on_existing_pk=true"], "no request_schema_str without a type");
+            assert_eq!(
+                query,
+                ["table_name=t", "update_on_existing_pk=true"],
+                "no request_schema_str without a type"
+            );
             assert!(body.starts_with("[{") && body.ends_with("}]"));
             let batch: Vec<serde_json::Value> = serde_json::from_str(body).unwrap();
             received.extend(batch.iter().map(|r| r.to_string()));
@@ -4576,30 +5308,51 @@ mod json_tests {
         *head.behavior.json_handler.lock() = Some(Arc::new(move |path: &str, body: &[u8]| {
             path.strip_prefix("/insert/records/json?")?;
             sent.fetch_add(1, SeqCst);
-            if left.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok() {
-                let refusal = r#"{"status":"ERROR","message":"[HA] Unavailable: Consumer not created"}"#;
+            if left
+                .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                .is_ok()
+            {
+                let refusal =
+                    r#"{"status":"ERROR","message":"[HA] Unavailable: Consumer not created"}"#;
                 return Some(("400 Bad Request".to_string(), refusal.to_string()));
             }
-            let count = serde_json::from_str::<Vec<serde_json::Value>>(&String::from_utf8_lossy(body)).map_or(0, |r| r.len());
+            let count =
+                serde_json::from_str::<Vec<serde_json::Value>>(&String::from_utf8_lossy(body))
+                    .map_or(0, |r| r.len());
             Some((
                 "200 OK".to_string(),
-                format!(r#"{{"status":"OK","message":"","data":{{"count_inserted":{count},"count_updated":0}}}}"#),
+                format!(
+                    r#"{{"status":"OK","message":"","data":{{"count_inserted":{count},"count_updated":0}}}}"#
+                ),
             ))
         }));
         let k = client(&head).await;
 
         let mut options = BulkInserterOptions::new();
         options.set_max_retries(1);
-        let inserter = BulkInserter::with_json_options(k, "t".into(), 10, 1, Some(options), JsonOptions::default())
-            .await
-            .expect("inserter");
+        let inserter = BulkInserter::with_json_options(
+            k,
+            "t".into(),
+            10,
+            1,
+            Some(options),
+            JsonOptions::default(),
+        )
+        .await
+        .expect("inserter");
         let started = std::time::Instant::now();
-        inserter.insert_batch(records(&[r#"{"id":1}"#, r#"{"id":2}"#, r#"{"id":3}"#])).unwrap();
+        inserter
+            .insert_batch(records(&[r#"{"id":1}"#, r#"{"id":2}"#, r#"{"id":3}"#]))
+            .unwrap();
         inserter.flush().await.unwrap();
         assert_eq!(inserter.count_inserted(), 3);
         assert!(inserter.drain_errors().is_empty());
         assert_eq!(sends.load(SeqCst), 2, "sent, then re-sent once");
-        assert!(started.elapsed() >= std::time::Duration::from_secs(1), "waited 1 s: {:?}", started.elapsed());
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "waited 1 s: {:?}",
+            started.elapsed()
+        );
         inserter.close().await.unwrap();
     }
 
@@ -4613,19 +5366,44 @@ mod json_tests {
         let sent = json_handler(&head, None);
         let k = client(&head).await;
 
-        let inserter = BulkInserter::with_json_options(k, "t".into(), 10, 1, None, JsonOptions::new(true, true))
-            .await
-            .expect("inserter");
+        let inserter = BulkInserter::with_json_options(
+            k,
+            "t".into(),
+            10,
+            1,
+            None,
+            JsonOptions::new(true, true),
+        )
+        .await
+        .expect("inserter");
         assert!(inserter.is_using_head_node());
 
         let refused = inserter.insert(Arc::new("[1]".to_string())).unwrap_err();
-        assert_eq!(refused.to_string(), "API error: String passed in is Not a valid JSON record");
-        assert_eq!(refused.records, [Arc::new("[1]".to_string())], "the record comes back");
-        let refused = inserter.insert_batch(records(&["{a:1}", "{\"a\":1,\"a\":2}"])).unwrap_err();
-        assert_eq!(refused.to_string(), "API error: List passed in is not a list of valid JSON strings");
+        assert_eq!(
+            refused.to_string(),
+            "API error: String passed in is Not a valid JSON record"
+        );
+        assert_eq!(
+            refused.records,
+            [Arc::new("[1]".to_string())],
+            "the record comes back"
+        );
+        let refused = inserter
+            .insert_batch(records(&["{a:1}", "{\"a\":1,\"a\":2}"]))
+            .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "API error: List passed in is not a list of valid JSON strings"
+        );
         assert_eq!(refused.records.len(), 2, "the whole list comes back");
-        inserter.insert(Arc::new("{a:'lenient'}".to_string())).unwrap();
-        assert_eq!(inserter.buffered_record_count(), 1, "nothing of the refused list was queued");
+        inserter
+            .insert(Arc::new("{a:'lenient'}".to_string()))
+            .unwrap();
+        assert_eq!(
+            inserter.buffered_record_count(),
+            1,
+            "nothing of the refused list was queued"
+        );
 
         inserter.set_json_options(JsonOptions::new(false, true));
         inserter.insert(Arc::new("not json".to_string())).unwrap();
@@ -4640,17 +5418,36 @@ mod json_tests {
         let head = fake_server::start("127.0.0.125").await;
         *head.behavior.properties.lock() = cluster_properties(&address(&head), &[]);
         head_handler(&head, Vec::new());
-        json_handler(&head, Some(("400 Bad Request", r#"{"status":"ERROR","message":"bad record"}"#)));
-        let inserter = BulkInserter::new_json(client(&head).await, "t".into(), 10, 1).await.expect("inserter");
+        json_handler(
+            &head,
+            Some((
+                "400 Bad Request",
+                r#"{"status":"ERROR","message":"bad record"}"#,
+            )),
+        );
+        let inserter = BulkInserter::new_json(client(&head).await, "t".into(), 10, 1)
+            .await
+            .expect("inserter");
 
-        inserter.insert_batch(records(&[r#"{"id":1}"#, r#"{"id":2}"#])).unwrap();
+        inserter
+            .insert_batch(records(&[r#"{"id":1}"#, r#"{"id":2}"#]))
+            .unwrap();
         inserter.flush().await.unwrap();
         let errors = inserter.drain_errors();
         assert_eq!(errors.len(), 1);
-        assert_eq!(errors[0].message, "Error inserting <2> JSON objects: bad record");
+        assert_eq!(
+            errors[0].message,
+            "Error inserting <2> JSON objects: bad record"
+        );
         assert_eq!(errors[0].record_count, 2);
         assert_eq!(errors[0].url, Some(head.url.clone()), "the head node URL");
-        assert!(errors[0].worker_url.starts_with(head.url.as_str().trim_end_matches('/')), "{}", errors[0].worker_url);
+        assert!(
+            errors[0]
+                .worker_url
+                .starts_with(head.url.as_str().trim_end_matches('/')),
+            "{}",
+            errors[0].worker_url
+        );
         assert_eq!(inserter.count_inserted(), 0);
         inserter.close().await.unwrap();
     }
@@ -4668,13 +5465,21 @@ mod json_tests {
                 if seen.fetch_add(1, Ordering::SeqCst) == 0 {
                     ("503 Service Unavailable".to_string(), "{}".to_string())
                 } else {
-                    ("200 OK".to_string(), r#"{"status":"OK","data":{"count_inserted":1,"count_updated":0}}"#.to_string())
+                    (
+                        "200 OK".to_string(),
+                        r#"{"status":"OK","data":{"count_inserted":1,"count_updated":0}}"#
+                            .to_string(),
+                    )
                 }
             })
         }));
-        let inserter = BulkInserter::new_json(client(&head).await, "t".into(), 10, 1).await.expect("inserter");
+        let inserter = BulkInserter::new_json(client(&head).await, "t".into(), 10, 1)
+            .await
+            .expect("inserter");
 
-        inserter.insert(Arc::new(r#"{"id":1}"#.to_string())).unwrap();
+        inserter
+            .insert(Arc::new(r#"{"id":1}"#.to_string()))
+            .unwrap();
         inserter.flush().await.unwrap();
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         assert_eq!(inserter.count_inserted(), 1);
@@ -4684,16 +5489,29 @@ mod json_tests {
 
     #[test]
     fn json_answers_are_read_for_their_counts() {
-        let read = |json: &str| json_insert_counts(serde_json::from_str::<serde_json::Value>(json).unwrap().as_object().unwrap(), 3);
-        assert_eq!(read(r#"{"status":"ok","data":{"count_inserted":2,"count_updated":1}}"#).unwrap(), (2, 1));
+        let read = |json: &str| {
+            json_insert_counts(
+                serde_json::from_str::<serde_json::Value>(json)
+                    .unwrap()
+                    .as_object()
+                    .unwrap(),
+                3,
+            )
+        };
+        assert_eq!(
+            read(r#"{"status":"ok","data":{"count_inserted":2,"count_updated":1}}"#).unwrap(),
+            (2, 1)
+        );
         assert_eq!(
             read(r#"{"status":"ERROR"}"#).unwrap_err().to_string(),
             "API error: Error inserting <3> JSON objects: (no message)"
         );
-        assert!(read(r#"{"status":"OK","data":{"count_inserted":3000000000,"count_updated":0}}"#)
-            .unwrap_err()
-            .to_string()
-            .contains("`data.count_inserted` must be i32; found i64"));
+        assert!(
+            read(r#"{"status":"OK","data":{"count_inserted":3000000000,"count_updated":0}}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("`data.count_inserted` must be i32; found i64")
+        );
         assert!(read(r#"{"message":"x"}"#).is_err());
     }
 }
@@ -4706,7 +5524,9 @@ mod batching_tests {
     use super::*;
     use crate::generic_record::{Column, ColumnType, GenericRecord, RecordValue, Type};
     use crate::gpudb::fake_server::{self, address, cluster_properties, encode};
-    use crate::{AdminShowShardsResponse, HasPermissionResponse, KineticaOptions, ShowTableResponse};
+    use crate::{
+        AdminShowShardsResponse, HasPermissionResponse, KineticaOptions, ShowTableResponse,
+    };
 
     const BATCH_SIZE: usize = 10;
 
@@ -4722,15 +5542,28 @@ mod batching_tests {
             if path != "/insert/records" {
                 return None;
             }
-            let body = if snappy { snap::raw::Decoder::new().decompress_vec(body).unwrap() } else { body.to_vec() };
-            let request: RawInsertRecordsRequest =
-                serde_avro_fast::from_datum_slice(&body, &crate::generated::INSERT_RECORDS_REQUEST_SCHEMA).unwrap();
-            assert_eq!((request.table_name.as_str(), request.list_encoding.as_str()), ("t", "binary"));
+            let body = if snappy {
+                snap::raw::Decoder::new().decompress_vec(body).unwrap()
+            } else {
+                body.to_vec()
+            };
+            let request: RawInsertRecordsRequest = serde_avro_fast::from_datum_slice(
+                &body,
+                &crate::generated::INSERT_RECORDS_REQUEST_SCHEMA,
+            )
+            .unwrap();
+            assert_eq!(
+                (request.table_name.as_str(), request.list_encoding.as_str()),
+                ("t", "binary")
+            );
             let count = request.list.len();
             log.lock().push(count);
             Some(Ok(encode(
                 &crate::generated::INSERT_RECORDS_RESPONSE_SCHEMA,
-                &InsertRecordsResponse { count_inserted: count as i32, ..Default::default() },
+                &InsertRecordsResponse {
+                    count_inserted: count as i32,
+                    ..Default::default()
+                },
             )))
         }));
         batches
@@ -4742,19 +5575,39 @@ mod batching_tests {
     async fn cluster(
         hosts: [&str; 3],
         snappy: bool,
-    ) -> (Vec<fake_server::FakeServer>, [Batches; 2], Arc<BulkInserter<GenericRecord>>, Arc<Type>) {
+    ) -> (
+        Vec<fake_server::FakeServer>,
+        [Batches; 2],
+        Arc<BulkInserter<GenericRecord>>,
+        Arc<Type>,
+    ) {
         let record_type = Arc::new(
-            Type::new("t", vec![Column::with_properties("id", ColumnType::Integer, vec!["shard_key".into()])]).unwrap(),
+            Type::new(
+                "t",
+                vec![Column::with_properties(
+                    "id",
+                    ColumnType::Integer,
+                    vec!["shard_key".into()],
+                )],
+            )
+            .unwrap(),
         );
         let head = fake_server::start(hosts[0]).await;
-        let (w1, w2) = (fake_server::start(hosts[1]).await, fake_server::start(hosts[2]).await);
-        *head.behavior.properties.lock() = cluster_properties(&address(&head), &[&address(&w1), &address(&w2)]);
+        let (w1, w2) = (
+            fake_server::start(hosts[1]).await,
+            fake_server::start(hosts[2]).await,
+        );
+        *head.behavior.properties.lock() =
+            cluster_properties(&address(&head), &[&address(&w1), &address(&w2)]);
         let schema = record_type.schema_string().to_string();
         *head.behavior.handler.lock() = Some(Arc::new(move |path: &str, _: &[u8]| {
             let reply = match path {
                 "/has/permission" => encode(
                     &crate::generated::HAS_PERMISSION_RESPONSE_SCHEMA,
-                    &HasPermissionResponse { has_permission: true, ..Default::default() },
+                    &HasPermissionResponse {
+                        has_permission: true,
+                        ..Default::default()
+                    },
                 ),
                 "/show/table" => encode(
                     &crate::generated::SHOW_TABLE_RESPONSE_SCHEMA,
@@ -4765,13 +5618,20 @@ mod batching_tests {
                         type_ids: vec!["tid".into()],
                         type_schemas: vec![schema.clone()],
                         type_labels: vec!["t".into()],
-                        properties: vec![HashMap::from([("id".to_string(), vec!["shard_key".to_string()])])],
+                        properties: vec![HashMap::from([(
+                            "id".to_string(),
+                            vec!["shard_key".to_string()],
+                        )])],
                         ..Default::default()
                     },
                 ),
                 "/admin/show/shards" => encode(
                     &crate::generated::ADMIN_SHOW_SHARDS_RESPONSE_SCHEMA,
-                    &AdminShowShardsResponse { version: 1, rank: vec![1, 2, 1, 2, 2, 1, 2, 1], ..Default::default() },
+                    &AdminShowShardsResponse {
+                        version: 1,
+                        rank: vec![1, 2, 1, 2, 2, 1, 2, 1],
+                        ..Default::default()
+                    },
                 ),
                 _ => return None,
             };
@@ -4780,11 +5640,25 @@ mod batching_tests {
         let batches = [rank_handler(&w1, snappy), rank_handler(&w2, snappy)];
 
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0).set_use_snappy(snappy);
-        let k = Arc::new(Kinetica::new(vec![head.url.to_string()], options).await.expect("client"));
-        let inserter = BulkInserter::<GenericRecord>::with_schema(k, "t".into(), BATCH_SIZE, 2, None, record_type.schema_string())
-            .await
-            .expect("inserter");
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0)
+            .set_use_snappy(snappy);
+        let k = Arc::new(
+            Kinetica::new(vec![head.url.to_string()], options)
+                .await
+                .expect("client"),
+        );
+        let inserter = BulkInserter::<GenericRecord>::with_schema(
+            k,
+            "t".into(),
+            BATCH_SIZE,
+            2,
+            None,
+            record_type.schema_string(),
+        )
+        .await
+        .expect("inserter");
         assert_eq!(inserter.worker_count(), 2);
         assert_eq!(inserter.shard_column_names(), ["id"]);
         (vec![head, w1, w2], batches, inserter, record_type)
@@ -4805,14 +5679,21 @@ mod batching_tests {
         let sizes: Vec<Vec<usize>> = batches.iter().map(|b| b.lock().clone()).collect();
         assert_eq!(sizes.iter().flatten().sum::<usize>(), total, "{sizes:?}");
         for rank in &sizes {
-            assert!(rank.iter().all(|&n| n <= BATCH_SIZE), "no batch over the batch size: {sizes:?}");
-            assert!(rank.iter().filter(|&&n| n < BATCH_SIZE).count() <= 1, "one partial batch per rank: {sizes:?}");
+            assert!(
+                rank.iter().all(|&n| n <= BATCH_SIZE),
+                "no batch over the batch size: {sizes:?}"
+            );
+            assert!(
+                rank.iter().filter(|&&n| n < BATCH_SIZE).count() <= 1,
+                "one partial batch per rank: {sizes:?}"
+            );
         }
     }
 
     #[tokio::test]
     async fn one_producer_sends_a_rank_s_batch_once_it_holds_the_batch_size() {
-        let (_servers, batches, inserter, record_type) = cluster(["127.0.0.181", "127.0.0.182", "127.0.0.183"], false).await;
+        let (_servers, batches, inserter, record_type) =
+            cluster(["127.0.0.181", "127.0.0.182", "127.0.0.183"], false).await;
 
         for record in records(&record_type, 0..100) {
             inserter.insert(Arc::new(record)).unwrap();
@@ -4833,12 +5714,18 @@ mod batching_tests {
 
     #[tokio::test]
     async fn a_list_is_cut_into_batches_of_the_batch_size() {
-        let (_servers, batches, inserter, record_type) = cluster(["127.0.0.184", "127.0.0.185", "127.0.0.186"], false).await;
+        let (_servers, batches, inserter, record_type) =
+            cluster(["127.0.0.184", "127.0.0.185", "127.0.0.186"], false).await;
 
         inserter.insert_batch(records(&record_type, 0..95)).unwrap();
         assert!(inserter.buffered_record_count() < 2 * BATCH_SIZE);
         inserter
-            .insert_batch_arc(records(&record_type, 95..150).into_iter().map(Arc::new).collect())
+            .insert_batch_arc(
+                records(&record_type, 95..150)
+                    .into_iter()
+                    .map(Arc::new)
+                    .collect(),
+            )
             .unwrap();
         assert!(inserter.buffered_record_count() < 2 * BATCH_SIZE);
 
@@ -4854,17 +5741,32 @@ mod batching_tests {
     #[tokio::test]
     async fn an_unreachable_shard_mapping_does_not_fail_the_construction() {
         let record_type = Arc::new(
-            Type::new("t", vec![Column::with_properties("id", ColumnType::Integer, vec!["shard_key".into()])]).unwrap(),
+            Type::new(
+                "t",
+                vec![Column::with_properties(
+                    "id",
+                    ColumnType::Integer,
+                    vec!["shard_key".into()],
+                )],
+            )
+            .unwrap(),
         );
         let head = fake_server::start("127.0.0.206").await;
-        let (w1, w2) = (fake_server::start("127.0.0.207").await, fake_server::start("127.0.0.208").await);
-        *head.behavior.properties.lock() = cluster_properties(&address(&head), &[&address(&w1), &address(&w2)]);
+        let (w1, w2) = (
+            fake_server::start("127.0.0.207").await,
+            fake_server::start("127.0.0.208").await,
+        );
+        *head.behavior.properties.lock() =
+            cluster_properties(&address(&head), &[&address(&w1), &address(&w2)]);
         let schema = record_type.schema_string().to_string();
         *head.behavior.handler.lock() = Some(Arc::new(move |path: &str, _: &[u8]| {
             let reply = match path {
                 "/has/permission" => encode(
                     &crate::generated::HAS_PERMISSION_RESPONSE_SCHEMA,
-                    &HasPermissionResponse { has_permission: true, ..Default::default() },
+                    &HasPermissionResponse {
+                        has_permission: true,
+                        ..Default::default()
+                    },
                 ),
                 "/show/table" => encode(
                     &crate::generated::SHOW_TABLE_RESPONSE_SCHEMA,
@@ -4875,7 +5777,10 @@ mod batching_tests {
                         type_ids: vec!["tid".into()],
                         type_schemas: vec![schema.clone()],
                         type_labels: vec!["t".into()],
-                        properties: vec![HashMap::from([("id".to_string(), vec!["shard_key".to_string()])])],
+                        properties: vec![HashMap::from([(
+                            "id".to_string(),
+                            vec!["shard_key".to_string()],
+                        )])],
                         ..Default::default()
                     },
                 ),
@@ -4889,14 +5794,30 @@ mod batching_tests {
         rank_handler(&w2, false);
 
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0).set_use_snappy(false);
-        let k = Arc::new(Kinetica::new(vec![head.url.to_string()], options).await.expect("client"));
-        let inserter = BulkInserter::<GenericRecord>::with_schema(k, "t".into(), BATCH_SIZE, 2, None, record_type.schema_string())
-            .await
-            .expect("built without a shard mapping");
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0)
+            .set_use_snappy(false);
+        let k = Arc::new(
+            Kinetica::new(vec![head.url.to_string()], options)
+                .await
+                .expect("client"),
+        );
+        let inserter = BulkInserter::<GenericRecord>::with_schema(
+            k,
+            "t".into(),
+            BATCH_SIZE,
+            2,
+            None,
+            record_type.schema_string(),
+        )
+        .await
+        .expect("built without a shard mapping");
         assert_eq!(inserter.worker_count(), 2);
 
-        let refused = inserter.insert(Arc::new(records(&record_type, 0..1).remove(0))).unwrap_err();
+        let refused = inserter
+            .insert(Arc::new(records(&record_type, 0..1).remove(0)))
+            .unwrap_err();
         assert_eq!(
             refused.error.message(),
             "No shard mapping is available for table 't'; cannot route the record to a worker rank.  Maybe need to \
@@ -4912,7 +5833,15 @@ mod batching_tests {
     #[tokio::test]
     async fn a_removed_rank_still_counts_toward_the_single_queue_shortcut() {
         let record_type = Arc::new(
-            Type::new("t", vec![Column::with_properties("id", ColumnType::Integer, vec!["shard_key".into()])]).unwrap(),
+            Type::new(
+                "t",
+                vec![Column::with_properties(
+                    "id",
+                    ColumnType::Integer,
+                    vec!["shard_key".into()],
+                )],
+            )
+            .unwrap(),
         );
         let head = fake_server::start("127.0.0.209").await;
         let w2 = fake_server::start("127.0.0.210").await;
@@ -4922,7 +5851,10 @@ mod batching_tests {
             let reply = match path {
                 "/has/permission" => encode(
                     &crate::generated::HAS_PERMISSION_RESPONSE_SCHEMA,
-                    &HasPermissionResponse { has_permission: true, ..Default::default() },
+                    &HasPermissionResponse {
+                        has_permission: true,
+                        ..Default::default()
+                    },
                 ),
                 "/show/table" => encode(
                     &crate::generated::SHOW_TABLE_RESPONSE_SCHEMA,
@@ -4933,13 +5865,20 @@ mod batching_tests {
                         type_ids: vec!["tid".into()],
                         type_schemas: vec![schema.clone()],
                         type_labels: vec!["t".into()],
-                        properties: vec![HashMap::from([("id".to_string(), vec!["shard_key".to_string()])])],
+                        properties: vec![HashMap::from([(
+                            "id".to_string(),
+                            vec!["shard_key".to_string()],
+                        )])],
                         ..Default::default()
                     },
                 ),
                 "/admin/show/shards" => encode(
                     &crate::generated::ADMIN_SHOW_SHARDS_RESPONSE_SCHEMA,
-                    &AdminShowShardsResponse { version: 1, rank: vec![1, 2, 1, 2, 2, 1, 2, 1], ..Default::default() },
+                    &AdminShowShardsResponse {
+                        version: 1,
+                        rank: vec![1, 2, 1, 2, 2, 1, 2, 1],
+                        ..Default::default()
+                    },
                 ),
                 _ => return None,
             };
@@ -4948,12 +5887,27 @@ mod batching_tests {
         let taken = rank_handler(&w2, false);
 
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0).set_use_snappy(false);
-        let k = Arc::new(Kinetica::new(vec![head.url.to_string()], options).await.expect("client"));
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0)
+            .set_use_snappy(false);
+        let k = Arc::new(
+            Kinetica::new(vec![head.url.to_string()], options)
+                .await
+                .expect("client"),
+        );
         let mut inserter_options = BulkInserterOptions::new();
-        inserter_options.set_worker_list(Some(WorkerList::with_urls(vec![None, Some(w2.url.clone())])));
+        inserter_options.set_worker_list(Some(WorkerList::with_urls(vec![
+            None,
+            Some(w2.url.clone()),
+        ])));
         let inserter = BulkInserter::<GenericRecord>::with_schema(
-            k, "t".into(), BATCH_SIZE, 2, Some(inserter_options), record_type.schema_string(),
+            k,
+            "t".into(),
+            BATCH_SIZE,
+            2,
+            Some(inserter_options),
+            record_type.schema_string(),
         )
         .await
         .expect("inserter");
@@ -4981,29 +5935,44 @@ mod batching_tests {
     // for the caller to retry. insert gives the record back the same way.
     #[tokio::test]
     async fn a_batch_queues_up_to_the_first_record_that_cannot_be_routed() {
-        let (_servers, batches, inserter, record_type) = cluster(["127.0.0.198", "127.0.0.199", "127.0.0.200"], false).await;
+        let (_servers, batches, inserter, record_type) =
+            cluster(["127.0.0.198", "127.0.0.199", "127.0.0.200"], false).await;
         let mut list = records(&record_type, 0..6);
-        list[3].set(0, RecordValue::String("not an int".into())).unwrap();
+        list[3]
+            .set(0, RecordValue::String("not an int".into()))
+            .unwrap();
 
         let refused = inserter.insert_batch(list).unwrap_err();
         assert_eq!(
             refused.error.message(),
             "Unable to calculate shard/primary key; please check data for unshardable values"
         );
-        let ids: Vec<Option<RecordValue>> = refused.records.iter().map(|r| r.get(0).cloned()).collect();
+        let ids: Vec<Option<RecordValue>> =
+            refused.records.iter().map(|r| r.get(0).cloned()).collect();
         assert_eq!(
             ids,
-            [Some(RecordValue::String("not an int".into())), Some(RecordValue::Int(4)), Some(RecordValue::Int(5))],
+            [
+                Some(RecordValue::String("not an int".into())),
+                Some(RecordValue::Int(4)),
+                Some(RecordValue::Int(5))
+            ],
             "the record that could not be routed, and every one after it"
         );
-        assert_eq!(inserter.buffered_record_count(), 3, "the three before it are queued");
+        assert_eq!(
+            inserter.buffered_record_count(),
+            3,
+            "the three before it are queued"
+        );
 
         let mut bad = GenericRecord::new(record_type.clone());
         bad.set(0, RecordValue::String("x".into())).unwrap();
         let refused = inserter.insert(Arc::new(bad)).unwrap_err();
         assert_eq!(refused.records.len(), 1, "the record comes back");
         let as_kinetica: KineticaError = refused.into();
-        assert!(matches!(as_kinetica, KineticaError::Api(_)), "{as_kinetica:?}");
+        assert!(
+            matches!(as_kinetica, KineticaError::Api(_)),
+            "{as_kinetica:?}"
+        );
 
         inserter.flush().await.unwrap();
         assert_eq!(inserter.count_inserted(), 3);
@@ -5016,9 +5985,12 @@ mod batching_tests {
     // intact.
     #[tokio::test]
     async fn with_snappy_each_batch_arrives_compressed() {
-        let (_servers, batches, inserter, record_type) = cluster(["127.0.0.187", "127.0.0.188", "127.0.0.189"], true).await;
+        let (_servers, batches, inserter, record_type) =
+            cluster(["127.0.0.187", "127.0.0.188", "127.0.0.189"], true).await;
 
-        inserter.insert_batch(records(&record_type, 0..100)).unwrap();
+        inserter
+            .insert_batch(records(&record_type, 0..100))
+            .unwrap();
         inserter.flush().await.unwrap();
         assert_eq!(inserter.count_inserted(), 100);
         assert!(inserter.drain_errors().is_empty());
@@ -5039,7 +6011,14 @@ mod encode_failure_tests {
     #[tokio::test]
     async fn a_record_that_does_not_encode_fails_alone() {
         let record_type = Arc::new(
-            Type::new("t", vec![Column::new("id", ColumnType::Integer), Column::new("name", ColumnType::String)]).unwrap(),
+            Type::new(
+                "t",
+                vec![
+                    Column::new("id", ColumnType::Integer),
+                    Column::new("name", ColumnType::String),
+                ],
+            )
+            .unwrap(),
         );
         let schema = record_type.schema_string().to_string();
         let server = fake_server::start("127.0.0.191").await;
@@ -5048,7 +6027,10 @@ mod encode_failure_tests {
             let reply = match path {
                 "/has/permission" => encode(
                     &crate::generated::HAS_PERMISSION_RESPONSE_SCHEMA,
-                    &HasPermissionResponse { has_permission: true, ..Default::default() },
+                    &HasPermissionResponse {
+                        has_permission: true,
+                        ..Default::default()
+                    },
                 ),
                 "/show/table" => encode(
                     &crate::generated::SHOW_TABLE_RESPONSE_SCHEMA,
@@ -5066,9 +6048,18 @@ mod encode_failure_tests {
                 // As the server does with return_individual_errors: an
                 // empty record is an error of its own, the rest go in
                 "/insert/records" => {
-                    let request: RawInsertRecordsRequest =
-                        serde_avro_fast::from_datum_slice(body, &crate::generated::INSERT_RECORDS_REQUEST_SCHEMA).unwrap();
-                    assert_eq!(request.options.get("return_individual_errors").map(String::as_str), Some("true"));
+                    let request: RawInsertRecordsRequest = serde_avro_fast::from_datum_slice(
+                        body,
+                        &crate::generated::INSERT_RECORDS_REQUEST_SCHEMA,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        request
+                            .options
+                            .get("return_individual_errors")
+                            .map(String::as_str),
+                        Some("true")
+                    );
                     let info: HashMap<String, String> = request
                         .list
                         .iter()
@@ -5079,7 +6070,11 @@ mod encode_failure_tests {
                     let inserted = request.list.len() - info.len();
                     encode(
                         &crate::generated::INSERT_RECORDS_RESPONSE_SCHEMA,
-                        &InsertRecordsResponse { count_inserted: inserted as i32, info, ..Default::default() },
+                        &InsertRecordsResponse {
+                            count_inserted: inserted as i32,
+                            info,
+                            ..Default::default()
+                        },
                     )
                 }
                 _ => return None,
@@ -5087,12 +6082,24 @@ mod encode_failure_tests {
             Some(Ok(reply))
         }));
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0).set_use_snappy(false);
-        let k = Arc::new(Kinetica::new(vec![server.url.to_string()], options).await.expect("client"));
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0)
+            .set_use_snappy(false);
+        let k = Arc::new(
+            Kinetica::new(vec![server.url.to_string()], options)
+                .await
+                .expect("client"),
+        );
         let mut inserter_options = BulkInserterOptions::new();
         inserter_options.set_return_individual_errors(true);
         let inserter = BulkInserter::<GenericRecord>::with_schema(
-            k, "t".into(), 100, 1, Some(inserter_options), record_type.schema_string(),
+            k,
+            "t".into(),
+            100,
+            1,
+            Some(inserter_options),
+            record_type.schema_string(),
         )
         .await
         .expect("inserter");
@@ -5114,13 +6121,27 @@ mod encode_failure_tests {
             .unwrap();
         inserter.flush().await.unwrap();
 
-        assert_eq!(inserter.count_inserted(), 3, "the records that encoded went in");
+        assert_eq!(
+            inserter.count_inserted(),
+            3,
+            "the records that encoded went in"
+        );
         let drained = inserter.drain_errors();
         // Each error carries its record
-        let ids: Vec<Vec<RecordValue>> =
-            drained.iter().map(|e| e.records.iter().map(|r| r.get(0).cloned().unwrap()).collect()).collect();
+        let ids: Vec<Vec<RecordValue>> = drained
+            .iter()
+            .map(|e| {
+                e.records
+                    .iter()
+                    .map(|r| r.get(0).cloned().unwrap())
+                    .collect()
+            })
+            .collect();
         assert_eq!(ids, [vec![RecordValue::Int(1)], vec![RecordValue::Int(3)]]);
-        let errors: Vec<(String, usize)> = drained.into_iter().map(|e| (e.message, e.record_count)).collect();
+        let errors: Vec<(String, usize)> = drained
+            .into_iter()
+            .map(|e| (e.message, e.record_count))
+            .collect();
         assert_eq!(
             errors,
             vec![
@@ -5136,7 +6157,9 @@ mod encode_failure_tests {
 
         // As with any record error under return_individual_errors, the inserter
         // now drops what it is given
-        inserter.insert(Arc::new(record(5, RecordValue::String("f".into())))).unwrap();
+        inserter
+            .insert(Arc::new(record(5, RecordValue::String("f".into()))))
+            .unwrap();
         inserter.flush().await.unwrap();
         assert_eq!(inserter.count_inserted(), 3);
         assert_eq!(server.behavior.count("/insert/records"), 1);
@@ -5150,16 +6173,24 @@ mod batch_failure_message_tests {
     use super::*;
     use crate::generic_record::{Column, ColumnType, GenericRecord, RecordValue, Type};
     use crate::gpudb::fake_server::{self, address, cluster_properties, encode};
-    use crate::{AdminShowShardsResponse, HasPermissionResponse, KineticaOptions, ShowTableResponse};
+    use crate::{
+        AdminShowShardsResponse, HasPermissionResponse, KineticaOptions, ShowTableResponse,
+    };
 
     #[test]
     fn a_workers_failure_is_described_by_its_cause() {
         assert_eq!(
-            original_causes("http://w:9192/insert/records", &KineticaError::Exit("gone".into())),
+            original_causes(
+                "http://w:9192/insert/records",
+                &KineticaError::Exit("gone".into())
+            ),
             "[ worker URL http://w:9192/insert/records: Server exit: gone;  ]"
         );
         assert_eq!(
-            original_causes("http://w:9192/insert/records", &KineticaError::caused("wrapped", KineticaError::Exit("gone".into()))),
+            original_causes(
+                "http://w:9192/insert/records",
+                &KineticaError::caused("wrapped", KineticaError::Exit("gone".into()))
+            ),
             "[ worker URL http://w:9192/insert/records: Server exit: gone;  ]",
             "a failure with a cause is described by its cause"
         );
@@ -5169,7 +6200,8 @@ mod batch_failure_message_tests {
     // spent on a lone cluster, with the causes its worker met.
     #[tokio::test]
     async fn a_batch_out_of_retries_fails_with_its_causes() {
-        let record_type = Arc::new(Type::new("t", vec![Column::new("id", ColumnType::Integer)]).unwrap());
+        let record_type =
+            Arc::new(Type::new("t", vec![Column::new("id", ColumnType::Integer)]).unwrap());
         let schema = record_type.schema_string().to_string();
         let head = fake_server::start("127.0.0.193").await;
         *head.behavior.properties.lock() = cluster_properties(&address(&head), &[]);
@@ -5177,7 +6209,10 @@ mod batch_failure_message_tests {
             let reply = match path {
                 "/has/permission" => encode(
                     &crate::generated::HAS_PERMISSION_RESPONSE_SCHEMA,
-                    &HasPermissionResponse { has_permission: true, ..Default::default() },
+                    &HasPermissionResponse {
+                        has_permission: true,
+                        ..Default::default()
+                    },
                 ),
                 "/show/table" => encode(
                     &crate::generated::SHOW_TABLE_RESPONSE_SCHEMA,
@@ -5194,7 +6229,11 @@ mod batch_failure_message_tests {
                 ),
                 "/admin/show/shards" => encode(
                     &crate::generated::ADMIN_SHOW_SHARDS_RESPONSE_SCHEMA,
-                    &AdminShowShardsResponse { version: 1, rank: vec![1], ..Default::default() },
+                    &AdminShowShardsResponse {
+                        version: 1,
+                        rank: vec![1],
+                        ..Default::default()
+                    },
                 ),
                 _ => return None,
             };
@@ -5202,17 +6241,31 @@ mod batch_failure_message_tests {
         }));
 
         // A worker address nothing listens on
-        let closed = tokio::net::TcpListener::bind("127.0.0.194:0").await.unwrap();
+        let closed = tokio::net::TcpListener::bind("127.0.0.194:0")
+            .await
+            .unwrap();
         let worker = Url::parse(&format!("http://{}", closed.local_addr().unwrap())).unwrap();
         drop(closed);
 
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0).set_use_snappy(false);
-        let k = Arc::new(Kinetica::new(vec![head.url.to_string()], options).await.expect("client"));
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0)
+            .set_use_snappy(false);
+        let k = Arc::new(
+            Kinetica::new(vec![head.url.to_string()], options)
+                .await
+                .expect("client"),
+        );
         let mut inserter_options = BulkInserterOptions::new();
         inserter_options.set_worker_list(Some(WorkerList::with_urls(vec![Some(worker.clone())])));
         let inserter = BulkInserter::<GenericRecord>::with_schema(
-            k, "t".into(), 10, 1, Some(inserter_options), record_type.schema_string(),
+            k,
+            "t".into(),
+            10,
+            1,
+            Some(inserter_options),
+            record_type.schema_string(),
         )
         .await
         .expect("inserter");
@@ -5229,10 +6282,18 @@ mod batch_failure_message_tests {
             "Insertion failed; ran out of retries.  Original causes encountered by workers: \
              [ worker URL {insert_url}: Connection error: "
         );
-        assert!(errors[0].message.starts_with(&prefix), "{}", errors[0].message);
+        assert!(
+            errors[0].message.starts_with(&prefix),
+            "{}",
+            errors[0].message
+        );
         assert!(errors[0].message.ends_with(";  ]"), "{}", errors[0].message);
         assert_eq!(errors[0].record_count, 1);
-        assert_eq!(errors[0].records.len(), 1, "the batch's records go with the error");
+        assert_eq!(
+            errors[0].records.len(),
+            1,
+            "the batch's records go with the error"
+        );
         assert_eq!(errors[0].records[0].get(0), Some(&RecordValue::Int(1)));
         inserter.close().await.unwrap();
     }
@@ -5243,7 +6304,8 @@ mod batch_failure_message_tests {
     // the inserter fails over from A to B, whose shard mapping cannot be read.
     #[tokio::test]
     async fn a_failed_rebuild_after_a_failover_fails_the_batch_with_its_message() {
-        let record_type = Arc::new(Type::new("t", vec![Column::new("id", ColumnType::Integer)]).unwrap());
+        let record_type =
+            Arc::new(Type::new("t", vec![Column::new("id", ColumnType::Integer)]).unwrap());
         let schema = record_type.schema_string().to_string();
         let handler = |shards_fail: bool| -> fake_server::Handler {
             let schema = schema.clone();
@@ -5251,7 +6313,10 @@ mod batch_failure_message_tests {
                 let reply = match path {
                     "/has/permission" => encode(
                         &crate::generated::HAS_PERMISSION_RESPONSE_SCHEMA,
-                        &HasPermissionResponse { has_permission: true, ..Default::default() },
+                        &HasPermissionResponse {
+                            has_permission: true,
+                            ..Default::default()
+                        },
                     ),
                     "/show/table" => encode(
                         &crate::generated::SHOW_TABLE_RESPONSE_SCHEMA,
@@ -5266,10 +6331,16 @@ mod batch_failure_message_tests {
                             ..Default::default()
                         },
                     ),
-                    "/admin/show/shards" if shards_fail => return Some(Err("shards unavailable".to_string())),
+                    "/admin/show/shards" if shards_fail => {
+                        return Some(Err("shards unavailable".to_string()))
+                    }
                     "/admin/show/shards" => encode(
                         &crate::generated::ADMIN_SHOW_SHARDS_RESPONSE_SCHEMA,
-                        &AdminShowShardsResponse { version: 1, rank: vec![1], ..Default::default() },
+                        &AdminShowShardsResponse {
+                            version: 1,
+                            rank: vec![1],
+                            ..Default::default()
+                        },
                     ),
                     _ => return None,
                 };
@@ -5284,22 +6355,39 @@ mod batch_failure_message_tests {
         *b.behavior.handler.lock() = Some(handler(true));
 
         // A worker address nothing listens on
-        let closed = tokio::net::TcpListener::bind("127.0.0.197:0").await.unwrap();
+        let closed = tokio::net::TcpListener::bind("127.0.0.197:0")
+            .await
+            .unwrap();
         let worker = Url::parse(&format!("http://{}", closed.local_addr().unwrap())).unwrap();
         drop(closed);
 
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0).set_use_snappy(false);
-        let k = Arc::new(Kinetica::new(vec![a.url.to_string(), b.url.to_string()], options).await.expect("client"));
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0)
+            .set_use_snappy(false);
+        let k = Arc::new(
+            Kinetica::new(vec![a.url.to_string(), b.url.to_string()], options)
+                .await
+                .expect("client"),
+        );
         assert_eq!(k.ha_ring_size(), 2);
         let mut inserter_options = BulkInserterOptions::new();
         inserter_options.set_worker_list(Some(WorkerList::with_urls(vec![Some(worker.clone())])));
         let inserter = BulkInserter::<GenericRecord>::with_schema(
-            k.clone(), "t".into(), 10, 1, Some(inserter_options), record_type.schema_string(),
+            k.clone(),
+            "t".into(),
+            10,
+            1,
+            Some(inserter_options),
+            record_type.schema_string(),
         )
         .await
         .expect("inserter");
-        assert!(Arc::ptr_eq(inserter.kinetica(), &k), "the inserter's client");
+        assert!(
+            Arc::ptr_eq(inserter.kinetica(), &k),
+            "the inserter's client"
+        );
 
         let mut record = GenericRecord::new(record_type.clone());
         record.set(0, RecordValue::Int(1)).unwrap();
@@ -5311,7 +6399,11 @@ mod batch_failure_message_tests {
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0].message, "shards unavailable");
         assert_eq!(errors[0].record_count, 1);
-        assert_eq!(errors[0].records.len(), 1, "the batch's records go with the error");
+        assert_eq!(
+            errors[0].records.len(),
+            1,
+            "the batch's records go with the error"
+        );
         inserter.close().await.unwrap();
     }
 
@@ -5327,28 +6419,56 @@ mod batch_failure_message_tests {
             if path != "/has/permission" {
                 return None;
             }
-            let request: HasPermissionRequest =
-                serde_avro_fast::from_datum_slice(body, &crate::generated::HAS_PERMISSION_REQUEST_SCHEMA).unwrap();
+            let request: HasPermissionRequest = serde_avro_fast::from_datum_slice(
+                body,
+                &crate::generated::HAS_PERMISSION_REQUEST_SCHEMA,
+            )
+            .unwrap();
             log.lock().push(request.permission.clone());
             Some(Ok(encode(
                 &crate::generated::HAS_PERMISSION_RESPONSE_SCHEMA,
-                &HasPermissionResponse { has_permission: request.permission == "insert", ..Default::default() },
+                &HasPermissionResponse {
+                    has_permission: request.permission == "insert",
+                    ..Default::default()
+                },
             )))
         }));
 
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0).set_username("ann").set_password("p");
-        let k = Arc::new(Kinetica::new(vec![server.url.to_string()], options).await.expect("client"));
-        let record_type = Arc::new(Type::new("t", vec![Column::new("id", ColumnType::Integer)]).unwrap());
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0)
+            .set_username("ann")
+            .set_password("p");
+        let k = Arc::new(
+            Kinetica::new(vec![server.url.to_string()], options)
+                .await
+                .expect("client"),
+        );
+        let record_type =
+            Arc::new(Type::new("t", vec![Column::new("id", ColumnType::Integer)]).unwrap());
         let mut inserter_options = BulkInserterOptions::new();
         inserter_options.set_update_on_existing_pk(true);
-        let err = BulkInserter::<GenericRecord>::with_schema(k, "t".into(), 10, 1, Some(inserter_options), record_type.schema_string())
-            .await
-            .err()
-            .expect("refused");
+        let err = BulkInserter::<GenericRecord>::with_schema(
+            k,
+            "t".into(),
+            10,
+            1,
+            Some(inserter_options),
+            record_type.schema_string(),
+        )
+        .await
+        .err()
+        .expect("refused");
 
-        assert_eq!(err.message(), "User ann doesn't have requisite permissions on the table t to use BulkInserter");
-        assert!(matches!(err, KineticaError::Api(_)), "an API error: {err:?}");
+        assert_eq!(
+            err.message(),
+            "User ann doesn't have requisite permissions on the table t to use BulkInserter"
+        );
+        assert!(
+            matches!(err, KineticaError::Api(_)),
+            "an API error: {err:?}"
+        );
         assert_eq!(*asked.lock(), ["insert", "update"]);
     }
 }
@@ -5360,19 +6480,27 @@ mod rebalance_tests {
     use super::*;
     use crate::generic_record::{Column, ColumnType, GenericRecord, RecordValue, Type};
     use crate::gpudb::fake_server::{self, address, cluster_properties, encode};
-    use crate::{AdminShowShardsResponse, HasPermissionResponse, KineticaOptions, ShowTableResponse};
+    use crate::{
+        AdminShowShardsResponse, HasPermissionResponse, KineticaOptions, ShowTableResponse,
+    };
 
     /// A rank taking batches at `/insert/records`, counting the records it
     /// took, and reporting them rerouted while `rerouting` is set.
-    fn rank_handler(server: &fake_server::FakeServer, rerouting: Arc<AtomicBool>) -> Arc<AtomicUsize> {
+    fn rank_handler(
+        server: &fake_server::FakeServer,
+        rerouting: Arc<AtomicBool>,
+    ) -> Arc<AtomicUsize> {
         let taken = Arc::new(AtomicUsize::new(0));
         let count = taken.clone();
         *server.behavior.handler.lock() = Some(Arc::new(move |path: &str, body: &[u8]| {
             if path != "/insert/records" {
                 return None;
             }
-            let request: RawInsertRecordsRequest =
-                serde_avro_fast::from_datum_slice(body, &crate::generated::INSERT_RECORDS_REQUEST_SCHEMA).unwrap();
+            let request: RawInsertRecordsRequest = serde_avro_fast::from_datum_slice(
+                body,
+                &crate::generated::INSERT_RECORDS_REQUEST_SCHEMA,
+            )
+            .unwrap();
             count.fetch_add(request.list.len(), Ordering::SeqCst);
             let info = if rerouting.load(Ordering::SeqCst) {
                 HashMap::from([("data_rerouted".to_string(), "true".to_string())])
@@ -5381,7 +6509,11 @@ mod rebalance_tests {
             };
             Some(Ok(encode(
                 &crate::generated::INSERT_RECORDS_RESPONSE_SCHEMA,
-                &InsertRecordsResponse { count_inserted: request.list.len() as i32, info, ..Default::default() },
+                &InsertRecordsResponse {
+                    count_inserted: request.list.len() as i32,
+                    info,
+                    ..Default::default()
+                },
             )))
         }));
         taken
@@ -5403,13 +6535,22 @@ mod rebalance_tests {
     #[tokio::test]
     async fn rerouted_data_rebuilds_the_worker_queues() {
         let record_type = Arc::new(
-            Type::new("t", vec![Column::with_properties("id", ColumnType::Integer, vec!["shard_key".into()])]).unwrap(),
+            Type::new(
+                "t",
+                vec![Column::with_properties(
+                    "id",
+                    ColumnType::Integer,
+                    vec!["shard_key".into()],
+                )],
+            )
+            .unwrap(),
         );
         let head = fake_server::start("127.0.0.201").await;
         let w1 = fake_server::start("127.0.0.202").await;
         let w2 = fake_server::start("127.0.0.203").await;
         let w3 = fake_server::start("127.0.0.204").await;
-        *head.behavior.properties.lock() = cluster_properties(&address(&head), &[&address(&w1), &address(&w2)]);
+        *head.behavior.properties.lock() =
+            cluster_properties(&address(&head), &[&address(&w1), &address(&w2)]);
 
         let rebalanced = Arc::new(AtomicBool::new(false));
         let schema = record_type.schema_string().to_string();
@@ -5418,7 +6559,10 @@ mod rebalance_tests {
             let reply = match path {
                 "/has/permission" => encode(
                     &crate::generated::HAS_PERMISSION_RESPONSE_SCHEMA,
-                    &HasPermissionResponse { has_permission: true, ..Default::default() },
+                    &HasPermissionResponse {
+                        has_permission: true,
+                        ..Default::default()
+                    },
                 ),
                 "/show/table" => encode(
                     &crate::generated::SHOW_TABLE_RESPONSE_SCHEMA,
@@ -5429,17 +6573,31 @@ mod rebalance_tests {
                         type_ids: vec!["tid".into()],
                         type_schemas: vec![schema.clone()],
                         type_labels: vec!["t".into()],
-                        properties: vec![HashMap::from([("id".to_string(), vec!["shard_key".to_string()])])],
+                        properties: vec![HashMap::from([(
+                            "id".to_string(),
+                            vec!["shard_key".to_string()],
+                        )])],
                         ..Default::default()
                     },
                 ),
                 "/admin/show/shards" => {
                     let shards = if shards_moved.load(Ordering::SeqCst) {
-                        AdminShowShardsResponse { version: 2, rank: vec![1, 2, 3, 1, 2, 3, 1, 2, 3], ..Default::default() }
+                        AdminShowShardsResponse {
+                            version: 2,
+                            rank: vec![1, 2, 3, 1, 2, 3, 1, 2, 3],
+                            ..Default::default()
+                        }
                     } else {
-                        AdminShowShardsResponse { version: 1, rank: vec![1, 2, 1, 2, 2, 1, 2, 1], ..Default::default() }
+                        AdminShowShardsResponse {
+                            version: 1,
+                            rank: vec![1, 2, 1, 2, 2, 1, 2, 1],
+                            ..Default::default()
+                        }
                     };
-                    encode(&crate::generated::ADMIN_SHOW_SHARDS_RESPONSE_SCHEMA, &shards)
+                    encode(
+                        &crate::generated::ADMIN_SHOW_SHARDS_RESPONSE_SCHEMA,
+                        &shards,
+                    )
                 }
                 _ => return None,
             };
@@ -5449,30 +6607,59 @@ mod rebalance_tests {
         let taken = [&w1, &w2, &w3].map(|w| rank_handler(w, rerouting.clone()));
 
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0).set_use_snappy(false);
-        let k = Arc::new(Kinetica::new(vec![head.url.to_string()], options).await.expect("client"));
-        let inserter = BulkInserter::<GenericRecord>::with_schema(k, "t".into(), 10, 2, None, record_type.schema_string())
-            .await
-            .expect("inserter");
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0)
+            .set_use_snappy(false);
+        let k = Arc::new(
+            Kinetica::new(vec![head.url.to_string()], options)
+                .await
+                .expect("client"),
+        );
+        let inserter = BulkInserter::<GenericRecord>::with_schema(
+            k,
+            "t".into(),
+            10,
+            2,
+            None,
+            record_type.schema_string(),
+        )
+        .await
+        .expect("inserter");
         assert_eq!(inserter.worker_count(), 2);
 
         // The third rank joins, and the server moves shards to it
-        *head.behavior.properties.lock() =
-            cluster_properties(&address(&head), &[&address(&w1), &address(&w2), &address(&w3)]);
+        *head.behavior.properties.lock() = cluster_properties(
+            &address(&head),
+            &[&address(&w1), &address(&w2), &address(&w3)],
+        );
         rebalanced.store(true, Ordering::SeqCst);
         rerouting.store(true, Ordering::SeqCst);
 
         inserter.insert_batch(records(&record_type, 0..40)).unwrap();
         inserter.flush().await.unwrap();
         rerouting.store(false, Ordering::SeqCst);
-        assert_eq!(taken[2].load(Ordering::SeqCst), 0, "the old mapping knows no third rank");
-        assert_eq!(inserter.worker_count(), 3, "the queues were rebuilt for the new rank");
+        assert_eq!(
+            taken[2].load(Ordering::SeqCst),
+            0,
+            "the old mapping knows no third rank"
+        );
+        assert_eq!(
+            inserter.worker_count(),
+            3,
+            "the queues were rebuilt for the new rank"
+        );
 
-        inserter.insert_batch(records(&record_type, 40..140)).unwrap();
+        inserter
+            .insert_batch(records(&record_type, 40..140))
+            .unwrap();
         inserter.flush().await.unwrap();
         assert!(inserter.drain_errors().is_empty());
         assert_eq!(inserter.count_inserted(), 140);
-        assert!(taken[2].load(Ordering::SeqCst) > 0, "the new rank takes its share");
+        assert!(
+            taken[2].load(Ordering::SeqCst) > 0,
+            "the new rank takes its share"
+        );
         inserter.close().await.unwrap();
     }
 }

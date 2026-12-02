@@ -3,17 +3,20 @@
 //! This module provides the main `Kinetica` struct which handles
 //! communication with the Kinetica database server.
 
-use crate::{KineticaError, KineticaRecord, hyper_client::{HttpClientConfig, HyperClient}};
-use log::{debug, error, warn, trace};
+use crate::{
+    hyper_client::{HttpClientConfig, HyperClient},
+    KineticaError, KineticaRecord,
+};
+use log::{debug, error, trace, warn};
+use parking_lot::RwLock;
+use rand::seq::SliceRandom;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_avro_fast::Schema as FastSchema;
-use std::str::FromStr;
-use parking_lot::RwLock;
-use std::sync::{Arc, OnceLock};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::str::FromStr;
+use std::sync::{Arc, OnceLock};
 use url::Url;
-use rand::seq::SliceRandom;
 
 // Global cached wrapper schema to avoid parsing on every request
 static WRAPPER_SCHEMA: OnceLock<FastSchema> = OnceLock::new();
@@ -58,7 +61,6 @@ const DEFAULT_SERVER_CONNECTION_TIMEOUT: u64 = 5000;
 
 /// Limit on a liveness ping.
 const DEFAULT_INITIAL_CONNECTION_ATTEMPT_TIMEOUT_MS: u64 = 0;
-
 
 /// High availability failover order options.
 ///
@@ -141,9 +143,8 @@ impl HaSynchronicityMode {
     /// wire (`REPL_SYNC`) as well as the constant name (`SYNCHRONOUS`), in
     /// any case. A value that names no mode fails.
     fn from_header(value: &str) -> Result<Self, KineticaError> {
-        Self::from_value(value).ok_or_else(|| {
-            KineticaError::Config(format!("Unknown HA synchronicity mode: {value}"))
-        })
+        Self::from_value(value)
+            .ok_or_else(|| KineticaError::Config(format!("Unknown HA synchronicity mode: {value}")))
     }
 }
 
@@ -163,8 +164,13 @@ const HEADER_CONTENT_TYPE: &str = "Content-type";
 /// to the server; see [`build_client_header`].
 const HEADER_CLIENT: &str = "X-Kinetica-Client";
 const HEADER_SESSION: &str = "X-Kinetica-Session";
-const PROTECTED_HEADERS: [&str; 5] =
-    [HEADER_HA_SYNC_MODE, HEADER_AUTHORIZATION, HEADER_CONTENT_TYPE, HEADER_CLIENT, HEADER_SESSION];
+const PROTECTED_HEADERS: [&str; 5] = [
+    HEADER_HA_SYNC_MODE,
+    HEADER_AUTHORIZATION,
+    HEADER_CONTENT_TYPE,
+    HEADER_CLIENT,
+    HEADER_SESSION,
+];
 
 /// The key in a response's `info` map that the server sets to `"true"` once
 /// this connection's session owns objects (SQL `#name` temp tables) that
@@ -187,7 +193,13 @@ fn sanitize_client_token(value: &str) -> String {
     }
     value
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || "!#$%&'*+.^_`|~-".contains(c) { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "!#$%&'*+.^_`|~-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -245,10 +257,14 @@ fn credentials_from_http_headers(
     username: &str,
     password: &str,
 ) -> Result<(String, String), KineticaError> {
-    if let Some(header) = headers.get(HEADER_AUTHORIZATION).filter(|h| h.starts_with("Basic")) {
+    if let Some(header) = headers
+        .get(HEADER_AUTHORIZATION)
+        .filter(|h| h.starts_with("Basic"))
+    {
         let splits = split_dropping_trailing_empty(header, " ");
         if splits.len() == 2 && !splits[1].is_empty() {
-            let decoded = crate::hyper_client::base64::decode_mime(splits[1]).map_err(KineticaError::Config)?;
+            let decoded = crate::hyper_client::base64::decode_mime(splits[1])
+                .map_err(KineticaError::Config)?;
             let credentials = String::from_utf8_lossy(&decoded).into_owned();
             let user_password = split_dropping_trailing_empty(&credentials, ":");
             let Some(password) = user_password.get(1) else {
@@ -428,7 +444,11 @@ impl std::fmt::Debug for KineticaOptions {
         struct Masked<'a>(&'a str);
         impl std::fmt::Debug for Masked<'_> {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str(if self.0.is_empty() { "\"\"" } else { "<********>" })
+                f.write_str(if self.0.is_empty() {
+                    "\"\""
+                } else {
+                    "<********>"
+                })
             }
         }
 
@@ -456,7 +476,10 @@ impl std::fmt::Debug for KineticaOptions {
             .field("tcp_keep_count", &self.tcp_keep_count)
             .field("server_connection_timeout", &self.server_connection_timeout)
             .field("host_manager_port", &self.host_manager_port)
-            .field("initial_connection_attempt_timeout", &self.initial_connection_attempt_timeout)
+            .field(
+                "initial_connection_attempt_timeout",
+                &self.initial_connection_attempt_timeout,
+            )
             .field("max_total_connections", &self.max_total_connections)
             .field("max_connections_per_host", &self.max_connections_per_host)
             .field("max_retries", &self.max_retries)
@@ -540,7 +563,11 @@ impl KineticaOptions {
     /// Adds an HTTP header sent with each request, replacing one of the same
     /// name; see [`KineticaOptions::http_headers`]. Returns self for method
     /// chaining.
-    pub fn add_http_header(&mut self, header: impl Into<String>, value: impl Into<String>) -> &mut Self {
+    pub fn add_http_header(
+        &mut self,
+        header: impl Into<String>,
+        value: impl Into<String>,
+    ) -> &mut Self {
         self.http_headers.insert(header.into(), value.into());
         self
     }
@@ -548,7 +575,11 @@ impl KineticaOptions {
     /// Sets the client program's name and version, reported first in the
     /// `X-Kinetica-Client` header. A `None` name clears both. Returns self for method
     /// chaining.
-    pub fn set_client_info(&mut self, client_name: Option<&str>, client_version: Option<&str>) -> &mut Self {
+    pub fn set_client_info(
+        &mut self,
+        client_name: Option<&str>,
+        client_version: Option<&str>,
+    ) -> &mut Self {
         match client_name {
             Some(name) => {
                 self.client_name = Some(name.to_string());
@@ -742,8 +773,20 @@ impl KineticaVersion {
     }
 
     /// A version with the given build.
-    pub const fn with_build(major: i32, minor: i32, revision: i32, abi_version: i32, build: i64) -> Self {
-        Self { major, minor, revision, abi_version, build }
+    pub const fn with_build(
+        major: i32,
+        minor: i32,
+        revision: i32,
+        abi_version: i32,
+        build: i64,
+    ) -> Self {
+        Self {
+            major,
+            minor,
+            revision,
+            abi_version,
+            build,
+        }
     }
 
     pub fn major(&self) -> i32 {
@@ -768,7 +811,10 @@ impl KineticaVersion {
 
     /// `major.minor.revision.abi_version`.
     pub fn version(&self) -> String {
-        format!("{}.{}.{}.{}", self.major, self.minor, self.revision, self.abi_version)
+        format!(
+            "{}.{}.{}.{}",
+            self.major, self.minor, self.revision, self.abi_version
+        )
     }
 
     /// The version followed by the build.
@@ -807,7 +853,10 @@ fn parse_server_version(
                  least four components): {version}"
             ));
         }
-        let int = |s: &str| s.parse::<i32>().map_err(|_| format!("'{s}' is not an i32 version component"));
+        let int = |s: &str| {
+            s.parse::<i32>()
+                .map_err(|_| format!("'{s}' is not an i32 version component"))
+        };
         let major = int(components[0])?;
         let minor = int(components[1])?;
         let revision = int(components[2])?;
@@ -818,7 +867,13 @@ fn parse_server_version(
                 .map_err(|_| format!("'{build_text}' is not an i64 build number"))?,
             None => 0,
         };
-        Ok(KineticaVersion::with_build(major, minor, revision, abi_version, build))
+        Ok(KineticaVersion::with_build(
+            major,
+            minor,
+            revision,
+            abi_version,
+            build,
+        ))
     };
 
     parse().map_err(|e| KineticaError::Api(format!("Could not parse server version; error: {e}")))
@@ -867,7 +922,10 @@ pub(crate) struct MultiHeadSnapshot {
 
 impl MultiHeadSnapshot {
     pub(crate) fn new(worker_rank_urls: Vec<Option<Url>>, multi_head_available: bool) -> Self {
-        Self { worker_rank_urls, multi_head_available }
+        Self {
+            worker_rank_urls,
+            multi_head_available,
+        }
     }
 
     pub(crate) fn worker_rank_urls(&self) -> &[Option<Url>] {
@@ -970,7 +1028,9 @@ impl ClusterAddressInfo {
             // The host manager URL shouldn't use any path and use the host manager port
             host_manager_url
                 .set_port(Some(host_manager_port))
-                .map_err(|_| KineticaError::Api("Error creating the host manager URL".to_string()))?;
+                .map_err(|_| {
+                    KineticaError::Api("Error creating the host manager URL".to_string())
+                })?;
             host_manager_url.set_path("");
         }
         host_manager_url.set_query(None);
@@ -1289,14 +1349,23 @@ const DB_EOF_FROM_SERVER_ERROR_MESSAGE: &str = "Unexpected end of file from serv
 ///   `502`, `503` or `504`; otherwise an API error, unless it says the
 ///   server sent no response, which is an exit.
 /// - A body that is not a valid response is a submit failure.
-fn interpret_response(url: &str, resp: &crate::hyper_client::RawResponse) -> Result<WrapperResponse, KineticaError> {
+fn interpret_response(
+    url: &str,
+    resp: &crate::hyper_client::RawResponse,
+) -> Result<WrapperResponse, KineticaError> {
     let (status, reason) = (resp.status, resp.reason.as_str());
 
     if status == 401 || status == 403 {
-        return Err(KineticaError::Unauthorized(format!("Server response status: {status} : {reason}")));
+        return Err(KineticaError::Unauthorized(format!(
+            "Server response status: {status} : {reason}"
+        )));
     }
 
-    if resp.content_type.as_deref().is_some_and(|ct| ct.starts_with("text")) {
+    if resp
+        .content_type
+        .as_deref()
+        .is_some_and(|ct| ct.starts_with("text"))
+    {
         let text = crate::retry_rules::text_reply_message(&resp.body);
         return Err(crate::retry_rules::reply_failure(
             url,
@@ -1322,15 +1391,24 @@ fn interpret_response(url: &str, resp: &crate::hyper_client::RawResponse) -> Res
         let message = wrapper.message.as_str();
         // A gateway or server that could not take the request at the time
         let unavailable = matches!(status, 502 | 503)
-            && crate::retry_rules::of_reply(status, reason, Some(message)) == crate::retry_rules::Reply::Resend;
-        let description =
-            if unavailable { format!("Cluster may be stopped or suspended: {message}") } else { message.to_string() };
-        return Err(match crate::retry_rules::reply_failure(url, status, reason, Some(message), description) {
-            // A legitimate error, unless it says the server did not send a
-            // response, which is an exit and fails over.
-            KineticaError::Api(m) if m.contains(DB_EOF_FROM_SERVER_ERROR_MESSAGE) => KineticaError::Exit(m),
-            error => error,
-        });
+            && crate::retry_rules::of_reply(status, reason, Some(message))
+                == crate::retry_rules::Reply::Resend;
+        let description = if unavailable {
+            format!("Cluster may be stopped or suspended: {message}")
+        } else {
+            message.to_string()
+        };
+        return Err(
+            match crate::retry_rules::reply_failure(url, status, reason, Some(message), description)
+            {
+                // A legitimate error, unless it says the server did not send a
+                // response, which is an exit and fails over.
+                KineticaError::Api(m) if m.contains(DB_EOF_FROM_SERVER_ERROR_MESSAGE) => {
+                    KineticaError::Exit(m)
+                }
+                error => error,
+            },
+        );
     }
 
     Ok(wrapper)
@@ -1339,14 +1417,21 @@ fn interpret_response(url: &str, resp: &crate::hyper_client::RawResponse) -> Res
 /// The index into `host_addresses` of the cluster at position `pointer` of
 /// the failover order `indices`, or `None` where there is none: a ring of one
 /// cluster is always at 0.
-pub(crate) fn cluster_slot(host_addresses: &[ClusterAddressInfo], indices: &[usize], pointer: usize) -> Option<usize> {
+pub(crate) fn cluster_slot(
+    host_addresses: &[ClusterAddressInfo],
+    indices: &[usize],
+    pointer: usize,
+) -> Option<usize> {
     if host_addresses.is_empty() {
         return None;
     }
     if host_addresses.len() == 1 {
         return Some(0);
     }
-    indices.get(pointer).copied().filter(|&i| i < host_addresses.len())
+    indices
+        .get(pointer)
+        .copied()
+        .filter(|&i| i < host_addresses.len())
 }
 
 /// Parses `spec` as an absolute `http` or `https` URL. Fails for text with
@@ -1356,7 +1441,10 @@ pub(crate) fn cluster_slot(host_addresses: &[ClusterAddressInfo], indices: &[usi
 pub(crate) fn parse_absolute_url(spec: &str) -> Result<Url, String> {
     match Url::parse(spec) {
         Ok(url) if matches!(url.scheme(), "http" | "https") => Ok(url),
-        Ok(url) => Err(format!("unsupported URL scheme '{}'; use http or https", url.scheme())),
+        Ok(url) => Err(format!(
+            "unsupported URL scheme '{}'; use http or https",
+            url.scheme()
+        )),
         Err(url::ParseError::RelativeUrlWithoutBase) => Err(format!("'{spec}' has no URL scheme")),
         Err(e) => Err(e.to_string()),
     }
@@ -1416,7 +1504,12 @@ impl HeaderState {
     pub(crate) fn request_headers(&self) -> crate::hyper_client::RequestHeaders {
         let mode = *self.ha_sync_mode.read();
         crate::hyper_client::RequestHeaders {
-            user: self.http_headers.read().iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            user: self
+                .http_headers
+                .read()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             session: self.session_id.clone(),
             ha_sync_mode: (mode != HaSynchronicityMode::Default).then(|| mode.mode().to_string()),
             authorization: self.authorization.clone(),
@@ -1455,8 +1548,16 @@ impl Session {
     fn new(id: Option<&str>) -> Self {
         let armed = parking_lot::Mutex::new(None);
         match id.filter(|id| !id.is_empty()) {
-            Some(id) => Self { id: id.to_string(), owned: false, armed },
-            None => Self { id: uuid::Uuid::new_v4().to_string(), owned: true, armed },
+            Some(id) => Self {
+                id: id.to_string(),
+                owned: false,
+                armed,
+            },
+            None => Self {
+                id: uuid::Uuid::new_v4().to_string(),
+                owned: true,
+                armed,
+            },
         }
     }
 
@@ -1494,7 +1595,9 @@ fn reports_session_used(data: &[u8], resp_schema: &FastSchema) -> bool {
     serde_avro_fast::from_datum_slice::<InfoOnly>(data, resp_schema)
         .ok()
         .and_then(|response| response.info)
-        .is_some_and(|info| info.get(RESPONSE_INFO_SESSION_ID_USED).map(String::as_str) == Some("true"))
+        .is_some_and(|info| {
+            info.get(RESPONSE_INFO_SESSION_ID_USED).map(String::as_str) == Some("true")
+        })
 }
 
 /// What `url` answers a GET with, or an empty string if it does not answer,
@@ -1502,7 +1605,12 @@ fn reports_session_used(data: &[u8], resp_schema: &FastSchema) -> bool {
 ///
 /// The ping goes through the connection's own client, with its trust store
 /// or certificate bypass.
-pub(crate) async fn ping_url(client: &HyperClient, headers: &HeaderState, url: &Url, timeout_ms: u64) -> String {
+pub(crate) async fn ping_url(
+    client: &HyperClient,
+    headers: &HeaderState,
+    url: &Url,
+    timeout_ms: u64,
+) -> String {
     debug!("Pinging URL: {url}");
     let limit = (timeout_ms > 0).then(|| std::time::Duration::from_millis(timeout_ms));
     client
@@ -1517,7 +1625,11 @@ const RUNNING_CHECK_TIMEOUT_MS: u64 = 5000;
 /// Whether Kinetica answers at `url`, without failing over. Shared by
 /// [`Kinetica::is_kinetica_running`] and the fail-back poller, which pings
 /// with the connection's headers.
-pub(crate) async fn is_kinetica_running_at(client: &HyperClient, headers: &HeaderState, url: &Url) -> bool {
+pub(crate) async fn is_kinetica_running_at(
+    client: &HyperClient,
+    headers: &HeaderState,
+    url: &Url,
+) -> bool {
     let response = ping_url(client, headers, url, RUNNING_CHECK_TIMEOUT_MS).await;
     debug!("HTTP server @ {url} responded with: '{response}'");
     response == "Kinetica is running!"
@@ -1732,7 +1844,10 @@ impl Kinetica {
             }
             Err(e) => {
                 let url = self.url().map(|u| u.to_string()).unwrap_or_default();
-                Err(KineticaError::caused(format!("Connectivity check for <{url}> failed: {e}"), e))
+                Err(KineticaError::caused(
+                    format!("Connectivity check for <{url}> failed: {e}"),
+                    e,
+                ))
             }
         }
     }
@@ -1785,7 +1900,10 @@ impl Kinetica {
         if self.primary_url_hostname.read().is_empty() {
             return None;
         }
-        self.host_addresses.read().first().map(|c| c.active_head_node_url().clone())
+        self.host_addresses
+            .read()
+            .first()
+            .map(|c| c.active_head_node_url().clone())
     }
 
     /// The host name or IP address of the primary cluster, or an empty
@@ -1796,7 +1914,9 @@ impl Kinetica {
 
     /// The system properties of the cluster in use.
     pub fn system_properties(&self) -> HashMap<String, String> {
-        self.cluster_info().map(|c| c.system_properties().clone()).unwrap_or_default()
+        self.cluster_info()
+            .map(|c| c.system_properties().clone())
+            .unwrap_or_default()
     }
 
     /// This client's version, the crate's SemVer version (`7.2.3`):
@@ -1823,7 +1943,10 @@ impl Kinetica {
             error!("{message}");
             return Err(KineticaError::Api(message));
         }
-        self.headers.http_headers.write().insert(header.to_string(), value.to_string());
+        self.headers
+            .http_headers
+            .write()
+            .insert(header.to_string(), value.to_string());
         Ok(())
     }
 
@@ -1848,7 +1971,10 @@ impl Kinetica {
     /// The value by which this client identifies itself to the server. It is
     /// sent in the `X-Kinetica-Client` header, not in `User-Agent`; use
     /// [`Self::client_header`].
-    #[deprecated(since = "7.2.4", note = "use `Kinetica::client_header()`; the value is sent in `X-Kinetica-Client`")]
+    #[deprecated(
+        since = "7.2.4",
+        note = "use `Kinetica::client_header()`; the value is sent in `X-Kinetica-Client`"
+    )]
     pub fn user_agent(&self) -> Option<String> {
         self.client_header()
     }
@@ -1901,25 +2027,41 @@ impl Kinetica {
     /// tried, the failure is a connection error with the last attempt's
     /// message.
     pub async fn ping_with_failover(&self) -> Result<(), KineticaError> {
-        let mut url = self.url().ok_or_else(|| KineticaError::Connection("No URL available".to_string()))?;
+        let mut url = self
+            .url()
+            .ok_or_else(|| KineticaError::Connection("No URL available".to_string()))?;
         let original_url = url.clone();
-        let limit = (self.options.timeout > 0).then(|| std::time::Duration::from_millis(self.options.timeout));
+        let limit = (self.options.timeout > 0)
+            .then(|| std::time::Duration::from_millis(self.options.timeout));
 
         loop {
             debug!("Pinging URL: {url}");
-            let failure = match self.hyper_client.ping_answer(url.as_str(), &self.headers.request_headers(), limit).await {
+            let failure = match self
+                .hyper_client
+                .ping_answer(url.as_str(), &self.headers.request_headers(), limit)
+                .await
+            {
                 Ok((status, reason, body)) if status >= 400 && body.is_empty() => {
                     KineticaError::Connection(format!("Server returned HTTP {status} ({reason})."))
                 }
                 Ok((_, _, body)) if body == "Kinetica is running!" => return Ok(()),
-                Ok((_, _, body)) => return Err(KineticaError::Api(format!("Server returned invalid response: {body}"))),
+                Ok((_, _, body)) => {
+                    return Err(KineticaError::Api(format!(
+                        "Server returned invalid response: {body}"
+                    )))
+                }
                 Err(e) => e,
             };
-            url = match self.switch_url(&original_url, self.num_cluster_switches()).await {
+            url = match self
+                .switch_url(&original_url, self.num_cluster_switches())
+                .await
+            {
                 Ok(next) => next,
                 // Every cluster has been tried, and circled back. Failover
                 // switched off fails as such: only the HA failure is replaced.
-                Err(KineticaError::HaUnavailable(_)) => return Err(KineticaError::Connection(failure.message())),
+                Err(KineticaError::HaUnavailable(_)) => {
+                    return Err(KineticaError::Connection(failure.message()))
+                }
                 Err(other) => return Err(other),
             };
         }
@@ -1934,7 +2076,10 @@ impl Kinetica {
 
     /// Builds the client and processes its URLs, without the connectivity
     /// check that [`Kinetica::new`] then runs.
-    pub(crate) async fn connect(urls: Vec<String>, options: KineticaOptions) -> Result<Self, KineticaError> {
+    pub(crate) async fn connect(
+        urls: Vec<String>,
+        options: KineticaOptions,
+    ) -> Result<Self, KineticaError> {
         debug!(
             // The version with the build number as SemVer build metadata
             "Initializing Kinetica client {}+{} with {} URL(s)",
@@ -1952,10 +2097,14 @@ impl Kinetica {
 
         // The options' fields are public, so these values are checked when used.
         if options.max_total_connections < 1 {
-            return Err(KineticaError::Config("max_total_connections must be greater than zero.".to_string()));
+            return Err(KineticaError::Config(
+                "max_total_connections must be greater than zero.".to_string(),
+            ));
         }
         if options.max_connections_per_host < 1 {
-            return Err(KineticaError::Config("max_connections_per_host must be greater than zero.".to_string()));
+            return Err(KineticaError::Config(
+                "max_connections_per_host must be greater than zero.".to_string(),
+            ));
         }
         if options.initial_connection_attempt_timeout > MAX_INITIAL_CONNECTION_ATTEMPT_TIMEOUT_MS {
             return Err(KineticaError::Config(format!(
@@ -1965,7 +2114,8 @@ impl Kinetica {
         }
 
         // Parse URLs, each a comma-separated list
-        let parsed_urls: Result<Vec<Url>, _> = urls.iter()
+        let parsed_urls: Result<Vec<Url>, _> = urls
+            .iter()
             .flat_map(|list| split_dropping_trailing_empty(list, ","))
             .map(|u| parse_absolute_url(u).map_err(KineticaError::Api))
             .collect();
@@ -2006,10 +2156,13 @@ impl Kinetica {
         let disable_failover = options.disable_failover;
         let disable_auto_discovery = options.disable_auto_discovery;
         let host_manager_port = options.host_manager_port;
-        let initial_connection_attempt_timeout_ns = options.initial_connection_attempt_timeout * 1_000_000;
+        let initial_connection_attempt_timeout_ns =
+            options.initial_connection_attempt_timeout * 1_000_000;
         let ha_failover_order = options.ha_failover_order;
         let primary_url = options.primary_url.clone();
-        let hostname_regex = options.hostname_regex.as_deref()
+        let hostname_regex = options
+            .hostname_regex
+            .as_deref()
             .map(HostnameRegex::compile)
             .transpose()?
             .flatten();
@@ -2023,7 +2176,7 @@ impl Kinetica {
 
         let mut kinetica = Self {
             url: base_url,
-            options,  // Store the original KineticaOptions for public API access
+            options, // Store the original KineticaOptions for public API access
             hyper_client,
             host_addresses: Arc::new(RwLock::new(Vec::new())),
             primary_url_hostname: RwLock::new(primary_url),
@@ -2064,7 +2217,10 @@ impl Kinetica {
         // Drop the session even if this connection is never closed
         kinetica.session_cleanup_registered = true;
 
-        debug!("Kinetica client initialized successfully, connected to {}", kinetica.url);
+        debug!(
+            "Kinetica client initialized successfully, connected to {}",
+            kinetica.url
+        );
 
         // Log discovered cluster information
         let host_addresses = kinetica.host_addresses();
@@ -2099,16 +2255,31 @@ impl Kinetica {
 
         let mut keep_trying = true;
         while keep_trying {
-            debug!("Attempting to parse the user-given URLs: {}", url_list(&urls));
-            match self.process_cluster_information_for_all_urls(urls.clone()).await {
+            debug!(
+                "Attempting to parse the user-given URLs: {}",
+                url_list(&urls)
+            );
+            match self
+                .process_cluster_information_for_all_urls(urls.clone())
+                .await
+            {
                 Ok(()) => {
-                    debug!("Processed the cluster URLs successfully: {:?}", self.host_addresses());
+                    debug!(
+                        "Processed the cluster URLs successfully: {:?}",
+                        self.host_addresses()
+                    );
                     return Ok(()); // one successful attempt is all we need
                 }
                 Err(KineticaError::HostnameRegexFailure(message)) => {
-                    let accepted_urls =
-                        resolution::urls_accepted_by_hostname_regex(&urls, self.hostname_regex.as_ref());
-                    let pattern = self.hostname_regex.as_ref().map(|r| r.pattern().to_string()).unwrap_or_default();
+                    let accepted_urls = resolution::urls_accepted_by_hostname_regex(
+                        &urls,
+                        self.hostname_regex.as_ref(),
+                    );
+                    let pattern = self
+                        .hostname_regex
+                        .as_ref()
+                        .map(|r| r.pattern().to_string())
+                        .unwrap_or_default();
 
                     if accepted_urls.is_empty() {
                         return Err(KineticaError::Api(format!(
@@ -2128,7 +2299,9 @@ impl Kinetica {
                         url_list(&accepted_urls)
                     );
                     *self.disable_auto_discovery.get_mut() = true;
-                    return self.process_cluster_information_for_all_urls(accepted_urls).await;
+                    return self
+                        .process_cluster_information_for_all_urls(accepted_urls)
+                        .await;
                 }
                 Err(e) => {
                     if let KineticaError::Unauthorized(_) = e {
@@ -2151,7 +2324,8 @@ impl Kinetica {
                         // The check comes before the sleep, and the sleep is not capped
                         // at the time left, so the first wait alone is a minute and the
                         // last can run past the timeout.
-                        keep_trying = start_time.elapsed().as_nanos() as u64 <= self.initial_connection_attempt_timeout_ns;
+                        keep_trying = start_time.elapsed().as_nanos() as u64
+                            <= self.initial_connection_attempt_timeout_ns;
                         debug!("Keep trying to parse URLs?: {keep_trying}");
                         if keep_trying {
                             let minutes = reattempt_wait_interval.as_secs() / 60;
@@ -2191,7 +2365,10 @@ impl Kinetica {
     /// address the cluster advertises, searched across every candidate for it,
     /// or, if none answers, at the given URL, with no multi-head. The HA ring
     /// head nodes each cluster advertises are added to the URLs to process.
-    async fn process_cluster_information_for_all_urls(&mut self, urls: Vec<Url>) -> Result<(), KineticaError> {
+    async fn process_cluster_information_for_all_urls(
+        &mut self,
+        urls: Vec<Url>,
+    ) -> Result<(), KineticaError> {
         self.host_addresses.write().clear();
 
         // De-duplicate the URLs, keeping their order, into a queue that the HA
@@ -2214,7 +2391,8 @@ impl Kinetica {
                     debug!("Primary URL not in user-given URLs; adding it");
                     url_queue.push_back(primary_url.clone());
                 }
-                *self.primary_url_hostname.get_mut() = primary_url.host_str().unwrap_or("").to_string();
+                *self.primary_url_hostname.get_mut() =
+                    primary_url.host_str().unwrap_or("").to_string();
             }
         }
 
@@ -2242,7 +2420,11 @@ impl Kinetica {
 
             debug!(
                 "Processing {} URL: {url}; remaining {} URL(s): {}",
-                if is_user_given_url { "user-given" } else { "server-known" },
+                if is_user_given_url {
+                    "user-given"
+                } else {
+                    "server-known"
+                },
                 url_queue.len(),
                 url_list(url_queue.make_contiguous())
             );
@@ -2274,7 +2456,8 @@ impl Kinetica {
                 } else {
                     debug!("Skipping connect verification of server-known URL {url} (auto-discovery disabled)");
                 }
-                let cluster_info = ClusterAddressInfo::with_host_manager_port(url, self.host_manager_port)?;
+                let cluster_info =
+                    ClusterAddressInfo::with_host_manager_port(url, self.host_manager_port)?;
                 debug!("Added cluster: {cluster_info}");
                 self.host_addresses.write().push(cluster_info);
                 continue;
@@ -2284,12 +2467,19 @@ impl Kinetica {
             // status; whether it could come up later is not known.
             let (is_running, ha_status) = self.get_system_running_status(&url, false).await?;
             if !is_running {
-                let mut cluster_info = ClusterAddressInfo::with_host_manager_port(url.clone(), self.host_manager_port)?;
+                let mut cluster_info = ClusterAddressInfo::with_host_manager_port(
+                    url.clone(),
+                    self.host_manager_port,
+                )?;
                 cluster_info.set_ha_status(ha_status.clone());
                 self.host_addresses.write().push(cluster_info);
                 debug!(
                     "Added non-running cluster with {} URL: {url} (ha_status={ha_status:?})",
-                    if is_user_given_url { "user-given" } else { "server-known" }
+                    if is_user_given_url {
+                        "user-given"
+                    } else {
+                        "server-known"
+                    }
                 );
                 continue;
             }
@@ -2302,7 +2492,10 @@ impl Kinetica {
                     if is_user_given_url {
                         debug!("Skipping failed system properties lookup user-given URL: {url}");
                     } else {
-                        let cluster_info = ClusterAddressInfo::with_host_manager_port(url, self.host_manager_port)?;
+                        let cluster_info = ClusterAddressInfo::with_host_manager_port(
+                            url,
+                            self.host_manager_port,
+                        )?;
                         debug!("Added failed system properties lookup cluster with server-known URL: {cluster_info}");
                         self.host_addresses.write().push(cluster_info);
                     }
@@ -2311,7 +2504,9 @@ impl Kinetica {
             };
 
             // This could fail on a hostname regex mismatch
-            let mut cluster_info = self.create_cluster_address_info(&url, system_properties.clone()).await?;
+            let mut cluster_info = self
+                .create_cluster_address_info(&url, system_properties.clone())
+                .await?;
             cluster_info.set_ha_status(ha_status.clone());
 
             // For a user-given URL, verify connectivity to its cluster at that
@@ -2322,9 +2517,14 @@ impl Kinetica {
                 if url != cluster_head_node_url {
                     // Try every server-advertised address for the head rank; if
                     // none answers, use the given URL head-node-only.
-                    let server_is_local = resolution::is_local_address(url.host_str().unwrap_or("")).await;
+                    let server_is_local =
+                        resolution::is_local_address(url.host_str().unwrap_or("")).await;
                     let reachable = self
-                        .resolve_reachable_head_node_url(&system_properties, &cluster_head_node_url, server_is_local)
+                        .resolve_reachable_head_node_url(
+                            &system_properties,
+                            &cluster_head_node_url,
+                            server_is_local,
+                        )
                         .await;
                     let host_manager_url = self.build_host_manager_url(
                         &url,
@@ -2388,7 +2588,10 @@ impl Kinetica {
                         cluster_info.set_active_head_node_url(url.clone());
                         cluster_info.set_host_manager_url(host_manager_url);
                         cluster_info.set_host_names(host_names);
-                        cluster_info.set_multi_head_snapshot(Arc::new(MultiHeadSnapshot::new(Vec::new(), false)));
+                        cluster_info.set_multi_head_snapshot(Arc::new(MultiHeadSnapshot::new(
+                            Vec::new(),
+                            false,
+                        )));
                     }
                 }
 
@@ -2416,7 +2619,8 @@ impl Kinetica {
             let mut host_addresses = self.host_addresses.write();
             host_addresses[0].set_primary_cluster(true);
             let new_primary_url = host_addresses[0].active_head_node_url().clone();
-            *self.primary_url_hostname.get_mut() = new_primary_url.host_str().unwrap_or("").to_string();
+            *self.primary_url_hostname.get_mut() =
+                new_primary_url.host_str().unwrap_or("").to_string();
             debug!(
                 "Updated primary URL {} -> {new_primary_url} for single-cluster connection",
                 self.options.primary_url
@@ -2425,11 +2629,15 @@ impl Kinetica {
         } else if self.primary_url_hostname.get_mut().is_empty() {
             // With no primary given, if all the user-given URLs belong to a
             // single cluster, that is the primary
-            let distinct: HashSet<usize> = cluster_indices_of_user_given_urls.iter().copied().collect();
+            let distinct: HashSet<usize> =
+                cluster_indices_of_user_given_urls.iter().copied().collect();
             if distinct.len() == 1 {
                 let primary_index = cluster_indices_of_user_given_urls[0];
-                let new_primary_url = self.host_addresses.write()[primary_index].active_head_node_url().clone();
-                *self.primary_url_hostname.get_mut() = new_primary_url.host_str().unwrap_or("").to_string();
+                let new_primary_url = self.host_addresses.write()[primary_index]
+                    .active_head_node_url()
+                    .clone();
+                *self.primary_url_hostname.get_mut() =
+                    new_primary_url.host_str().unwrap_or("").to_string();
                 debug!(
                     "Updated primary host name {} -> {new_primary_url} for multi-cluster connection",
                     self.options.primary_url
@@ -2446,7 +2654,10 @@ impl Kinetica {
         // Flag the primary cluster as such and ensure it is the first one
         let primary_hostname = self.primary_url_hostname.get_mut().clone();
         if !primary_hostname.is_empty() {
-            let primary_index = Self::index_of_cluster_containing_node(&self.host_addresses.read(), &primary_hostname);
+            let primary_index = Self::index_of_cluster_containing_node(
+                &self.host_addresses.read(),
+                &primary_hostname,
+            );
             debug!("Checking if the primary cluster is in the ring; index: {primary_index:?}");
             match primary_index {
                 Some(primary_index) => {
@@ -2470,9 +2681,14 @@ impl Kinetica {
         // we are actually going to talk to; a failover onto one is announced
         // when it happens. The reprocessing after auto-discovery is disabled
         // builds every cluster bare, which this check stays silent on, so it
-        // does not double up with what process_urls() reports.
+        // does not double up with what process_urls() reports. A user who
+        // disabled auto-discovery chose the head node, and is not told that
+        // the cluster's workers are unreachable.
         if let Some(active_cluster) = self.cluster_info() {
-            if !active_cluster.is_probe_owed() && !active_cluster.is_multi_head_available() {
+            if !*self.disable_auto_discovery.read()
+                && !active_cluster.is_probe_owed()
+                && !active_cluster.is_multi_head_available()
+            {
                 warn!(
                     "Multi-head operations unavailable for the cluster being connected to <{}>: \
                      its worker addresses are not reachable from this client. \
@@ -2486,7 +2702,7 @@ impl Kinetica {
     }
 
     /// Appends the HA ring head nodes from the given system properties map
-	/// to the given queue.
+    /// to the given queue.
     ///
     /// Fails on a URL that does not match the hostname regex.
     fn queue_ha_ring_head_nodes(
@@ -2496,10 +2712,15 @@ impl Kinetica {
     ) -> Result<(), KineticaError> {
         let ha_ring_head_node_urls =
             resolution::ha_ring_head_node_urls(system_properties, self.hostname_regex.as_ref())?;
-        debug!("Got HA ring head node URLs: {}", url_list(&ha_ring_head_node_urls));
+        debug!(
+            "Got HA ring head node URLs: {}",
+            url_list(&ha_ring_head_node_urls)
+        );
         for ha_url in ha_ring_head_node_urls {
-            let known =
-                Self::index_of_cluster_containing_node(&self.host_addresses.read(), ha_url.host_str().unwrap_or(""));
+            let known = Self::index_of_cluster_containing_node(
+                &self.host_addresses.read(),
+                ha_url.host_str().unwrap_or(""),
+            );
             if known.is_some() {
                 debug!("HA ring head node URL {ha_url} found in known clusters; skipping");
             } else if !url_queue.contains(&ha_url) {
@@ -2511,8 +2732,13 @@ impl Kinetica {
     }
 
     /// Finds the index of the cluster containing the given hostname.
-    fn index_of_cluster_containing_node(host_addresses: &[ClusterAddressInfo], hostname: &str) -> Option<usize> {
-        host_addresses.iter().position(|info| info.does_cluster_contain_node(hostname))
+    fn index_of_cluster_containing_node(
+        host_addresses: &[ClusterAddressInfo],
+        hostname: &str,
+    ) -> Option<usize> {
+        host_addresses
+            .iter()
+            .position(|info| info.does_cluster_contain_node(hostname))
     }
 
     // ==================== System Status and Properties Methods ====================
@@ -2605,7 +2831,11 @@ impl Kinetica {
 
     /// Gets the `status_map` of `/show/system/status` at the given URL, through
     /// the fast client for a quick check.
-    async fn get_system_status_at_url(&self, url: &Url, quick_check: bool) -> Result<HashMap<String, String>, KineticaError> {
+    async fn get_system_status_at_url(
+        &self,
+        url: &Url,
+        quick_check: bool,
+    ) -> Result<HashMap<String, String>, KineticaError> {
         use crate::{ShowSystemStatusRequest, ShowSystemStatusResponse};
         use std::sync::OnceLock;
 
@@ -2624,10 +2854,15 @@ impl Kinetica {
         debug!("Getting system status for URL: {url}");
         let endpoint = append_path_to_url(url, "/show/system/status").to_string();
         let request = ShowSystemStatusRequest::default();
-        let response: ShowSystemStatusResponse =
-            self.submit_request_to_url(&endpoint, req_schema, resp_schema, &request, quick_check).await?;
+        let response: ShowSystemStatusResponse = self
+            .submit_request_to_url(&endpoint, req_schema, resp_schema, &request, quick_check)
+            .await?;
 
-        trace!("System status response from {}: {:?}", url, response.status_map);
+        trace!(
+            "System status response from {}: {:?}",
+            url,
+            response.status_map
+        );
         Ok(response.status_map)
     }
 
@@ -2643,7 +2878,10 @@ impl Kinetica {
     /// # Returns
     ///
     /// Returns a map of system properties or an error.
-    async fn get_system_properties_at_url(&self, url: &Url) -> Result<HashMap<String, String>, KineticaError> {
+    async fn get_system_properties_at_url(
+        &self,
+        url: &Url,
+    ) -> Result<HashMap<String, String>, KineticaError> {
         use crate::{ShowSystemPropertiesRequest, ShowSystemPropertiesResponse};
         use std::sync::OnceLock;
 
@@ -2661,8 +2899,9 @@ impl Kinetica {
 
         let endpoint = append_path_to_url(url, "/show/system/properties").to_string();
         let request = ShowSystemPropertiesRequest::default();
-        let response: ShowSystemPropertiesResponse =
-            self.submit_request_to_url(&endpoint, req_schema, resp_schema, &request, false).await?;
+        let response: ShowSystemPropertiesResponse = self
+            .submit_request_to_url(&endpoint, req_schema, resp_schema, &request, false)
+            .await?;
 
         Ok(response.property_map)
     }
@@ -2682,7 +2921,7 @@ impl Kinetica {
     ) -> Result<Resp, KineticaError>
     where
         Req: KineticaRecord + Serialize,
-        Resp: DeserializeOwned
+        Resp: DeserializeOwned,
     {
         // Encode request to Avro using serde_avro_fast
         let mut config = serde_avro_fast::ser::SerializerConfig::new(req_schema);
@@ -2691,9 +2930,13 @@ impl Kinetica {
 
         // Send request, uncompressed
         let resp = if fast {
-            self.hyper_client.post_binary_raw_fast(url, req_bytes, &self.request_headers()).await?
+            self.hyper_client
+                .post_binary_raw_fast(url, req_bytes, &self.request_headers())
+                .await?
         } else {
-            self.hyper_client.post_binary_raw(url, req_bytes, &self.request_headers(), false).await?
+            self.hyper_client
+                .post_binary_raw(url, req_bytes, &self.request_headers(), false)
+                .await?
         };
 
         // Interpreted as any other response: only a 401 or 403 is an
@@ -2736,7 +2979,9 @@ impl Kinetica {
         is_httpd_enabled: bool,
         system_properties: &HashMap<String, String>,
     ) -> Result<Url, KineticaError> {
-        if let Some(published) = resolution::published_host_manager_url(system_properties, head_node_url) {
+        if let Some(published) =
+            resolution::published_host_manager_url(system_properties, head_node_url)
+        {
             debug!("Using the published host manager URL: {published}");
             return Ok(published);
         }
@@ -2747,7 +2992,10 @@ impl Kinetica {
             host_manager_url.set_path(&resolution::host_manager_path_for(head_node_url));
         } else {
             let port = if self.host_manager_port == DEFAULT_HOST_MANAGER_PORT {
-                resolution::published_host_manager_port(system_properties, i32::from(self.host_manager_port))
+                resolution::published_host_manager_port(
+                    system_properties,
+                    i32::from(self.host_manager_port),
+                )
             } else {
                 i32::from(self.host_manager_port)
             };
@@ -2763,9 +3011,9 @@ impl Kinetica {
                     )));
                 }
             };
-            host_manager_url
-                .set_port(port)
-                .map_err(|_| KineticaError::Api("Error creating the host manager URL".to_string()))?;
+            host_manager_url.set_port(port).map_err(|_| {
+                KineticaError::Api("Error creating the host manager URL".to_string())
+            })?;
             host_manager_url.set_path("");
         }
         host_manager_url.set_query(None);
@@ -2808,7 +3056,10 @@ impl Kinetica {
         )
         .await;
         let active_head_node_url = if !rank_urls.is_empty() {
-            debug!("Assigning head rank URL {:?} from server-known rank URLs: {rank_urls:?}", rank_urls[0]);
+            debug!(
+                "Assigning head rank URL {:?} from server-known rank URLs: {rank_urls:?}",
+                rank_urls[0]
+            );
             // Rank 0 cannot be removed from a cluster, but do not hand out a
             // missing head URL should the server ever report a blank slot.
             rank_urls.remove(0).unwrap_or_else(|| url.clone())
@@ -2817,10 +3068,16 @@ impl Kinetica {
             url.clone()
         };
 
-        let host_names =
-            resolution::host_names_from_system_properties(&system_properties, self.hostname_regex.as_ref())?;
+        let host_names = resolution::host_names_from_system_properties(
+            &system_properties,
+            self.hostname_regex.as_ref(),
+        )?;
 
-        let host_manager_url = self.build_host_manager_url(&active_head_node_url, is_httpd_enabled, &system_properties)?;
+        let host_manager_url = self.build_host_manager_url(
+            &active_head_node_url,
+            is_httpd_enabled,
+            &system_properties,
+        )?;
 
         let mut cluster_info = ClusterAddressInfo::new(
             active_head_node_url,
@@ -2832,7 +3089,8 @@ impl Kinetica {
 
         // Check if this is the primary cluster
         let primary_hostname = self.primary_url_hostname.read();
-        if !primary_hostname.is_empty() && cluster_info.does_cluster_contain_node(&primary_hostname) {
+        if !primary_hostname.is_empty() && cluster_info.does_cluster_contain_node(&primary_hostname)
+        {
             cluster_info.set_primary_cluster(true);
             debug!("Marked this cluster as primary");
         }
@@ -2870,7 +3128,8 @@ impl Kinetica {
 
     /// Gets the list of URLs of the active head ranks of all clusters.
     pub fn urls(&self) -> Vec<Url> {
-        self.host_addresses.read()
+        self.host_addresses
+            .read()
             .iter()
             .map(|info| info.active_head_node_url().clone())
             .collect()
@@ -2880,7 +3139,8 @@ impl Kinetica {
     pub fn failover_urls(&self) -> Vec<Url> {
         let host_addresses = self.host_addresses.read();
         let indices = self.ha_url_indices.read();
-        indices.iter()
+        indices
+            .iter()
             .filter_map(|&i| host_addresses.get(i))
             .map(|info| info.active_head_node_url().clone())
             .collect()
@@ -2888,7 +3148,8 @@ impl Kinetica {
 
     /// Gets the list of host manager URLs.
     pub fn hm_urls(&self) -> Vec<Url> {
-        self.host_addresses.read()
+        self.host_addresses
+            .read()
             .iter()
             .map(|info| info.host_manager_url().clone())
             .collect()
@@ -2896,7 +3157,8 @@ impl Kinetica {
 
     /// Gets the URL of the host manager of the cluster in use.
     pub fn hm_url(&self) -> Option<Url> {
-        self.cluster_info().map(|info| info.host_manager_url().clone())
+        self.cluster_info()
+            .map(|info| info.host_manager_url().clone())
     }
 
     /// Gets the active cluster's information.
@@ -2921,7 +3183,8 @@ impl Kinetica {
 
     /// Gets the current active URL.
     pub fn url(&self) -> Option<Url> {
-        self.cluster_info().map(|info| info.active_head_node_url().clone())
+        self.cluster_info()
+            .map(|info| info.active_head_node_url().clone())
     }
 
     /// Gets a copy of the list of ClusterAddressInfo objects (HA ring info).
@@ -2991,6 +3254,19 @@ impl Kinetica {
             return false;
         };
 
+        // Auto-discovery off is a connection-wide choice -- the user's, or
+        // this connection's own on finding it could not discover -- that
+        // multi-head is not used anywhere on the ring. The cluster record then
+        // holds no rank addresses, and acquiring some here would turn
+        // multi-head on against that choice; the probe is owed nothing beyond
+        // that answer.
+        if *self.disable_auto_discovery.read() {
+            if let Some(cluster) = self.host_addresses.write().get_mut(slot) {
+                cluster.set_probe_owed(false);
+            }
+            return false;
+        }
+
         // Take what the probe needs out from under the lock; everything below
         // awaits, and the lock must not be held across an await point.
         let (was_available, head_node_url, held_worker_urls) = {
@@ -3019,14 +3295,21 @@ impl Kinetica {
             let rank_host = resolution::extract_rank_host_mapping(&properties, retained.len());
             // A server on this machine is told apart from a second instance
             // on another port by its own report
-            let reference = if resolution::is_local_address(head_node_url.host_str().unwrap_or("")).await {
-                Some(resolution::cluster_identity_signature(&properties))
-            } else {
-                None
-            };
+            let reference =
+                if resolution::is_local_address(head_node_url.host_str().unwrap_or("")).await {
+                    Some(resolution::cluster_identity_signature(&properties))
+                } else {
+                    None
+                };
             Ok::<_, KineticaError>((
                 server_multi_head_enabled,
-                self.probe_rank_candidate_urls(&retained, &rank_host, &head_node_url, reference.as_deref()).await,
+                self.probe_rank_candidate_urls(
+                    &retained,
+                    &rank_host,
+                    &head_node_url,
+                    reference.as_deref(),
+                )
+                .await,
             ))
         }
         .await;
@@ -3066,7 +3349,10 @@ impl Kinetica {
             // that sees it clear sees the snapshot that goes with it.
             let mut host_addresses = self.host_addresses.write();
             if let Some(cluster) = host_addresses.get_mut(slot) {
-                cluster.set_multi_head_snapshot(Arc::new(MultiHeadSnapshot::new(worker_urls, available)));
+                cluster.set_multi_head_snapshot(Arc::new(MultiHeadSnapshot::new(
+                    worker_urls,
+                    available,
+                )));
                 cluster.set_probe_owed(false);
             }
         }
@@ -3118,7 +3404,9 @@ impl Kinetica {
         // An address naming more than one host cannot stand for any of them
         let non_identifying = resolution::non_identifying_hosts(candidate_urls, rank_host);
 
-        if let (Some(Some(head_host)), Some(head_name)) = (rank_host.first(), head_node_url.host_str()) {
+        if let (Some(Some(head_host)), Some(head_name)) =
+            (rank_host.first(), head_node_url.host_str())
+        {
             if !non_identifying.contains(head_name) {
                 preferred_host_by_host.insert(*head_host, head_name.to_string());
             }
@@ -3139,7 +3427,10 @@ impl Kinetica {
 
             let answered = self
                 .get_running_rank_url(
-                    &resolution::order_urls_by_preferred_host_first(candidates, preferred_host.as_deref()),
+                    &resolution::order_urls_by_preferred_host_first(
+                        candidates,
+                        preferred_host.as_deref(),
+                    ),
                     Some(&mut answered_by_address),
                     &resolution::rank_label(rank),
                     reference_signature,
@@ -3151,7 +3442,10 @@ impl Kinetica {
                 // Keep the first so the published addresses still describe what
                 // would be used, and report the addresses tried.
                 let tried: Vec<&str> = candidates.iter().map(Url::as_str).collect();
-                debug!("{} answered on none of {tried:?}", resolution::rank_label(rank));
+                debug!(
+                    "{} answered on none of {tried:?}",
+                    resolution::rank_label(rank)
+                );
                 selected.push(candidates.first().cloned());
                 all_reachable = false;
                 continue;
@@ -3196,7 +3490,9 @@ impl Kinetica {
     ) -> Option<Url> {
         for candidate in candidates {
             let address = candidate.to_string();
-            let known = answered_by_address.as_ref().and_then(|memo| memo.get(&address).copied());
+            let known = answered_by_address
+                .as_ref()
+                .and_then(|memo| memo.get(&address).copied());
             let answered = match known {
                 Some(answered) => answered,
                 None => {
@@ -3211,7 +3507,10 @@ impl Kinetica {
                 // The only check that reaches two clusters on one machine,
                 // where no address is remote and the locality filter abstains
                 if let Some(reference) = reference_signature {
-                    if self.is_different_cluster(candidate, reference, different_cluster_by_address).await {
+                    if self
+                        .is_different_cluster(candidate, reference, different_cluster_by_address)
+                        .await
+                    {
                         continue;
                     }
                 }
@@ -3237,7 +3536,12 @@ impl Kinetica {
     /// fetched here, a round trip the first time an address is judged. `seen`
     /// holds the verdicts by full address text rather than by host, since two
     /// clusters on one machine differ only by port.
-    async fn is_different_cluster(&self, candidate: &Url, reference: &str, seen: &mut HashMap<String, bool>) -> bool {
+    async fn is_different_cluster(
+        &self,
+        candidate: &Url,
+        reference: &str,
+        seen: &mut HashMap<String, bool>,
+    ) -> bool {
         if reference.is_empty() {
             return false; // nothing to compare against
         }
@@ -3311,7 +3615,12 @@ impl Kinetica {
                 let mut credible = Vec::with_capacity(retained.len());
                 for candidates in retained {
                     credible.push(
-                        resolution::retain_credible_urls(candidates, server_is_local, "head rank candidate").await,
+                        resolution::retain_credible_urls(
+                            candidates,
+                            server_is_local,
+                            "head rank candidate",
+                        )
+                        .await,
                     );
                 }
                 Ok(credible)
@@ -3320,7 +3629,8 @@ impl Kinetica {
         };
         let candidates = match retained {
             Ok(retained) => retained.first().cloned().flatten().map(|head_candidates| {
-                let rank_host = resolution::extract_rank_host_mapping(system_properties, retained.len());
+                let rank_host =
+                    resolution::extract_rank_host_mapping(system_properties, retained.len());
                 resolution::order_urls_by_unique_hosts_first(
                     head_candidates,
                     &resolution::non_identifying_hosts(&retained, &rank_host),
@@ -3335,14 +3645,23 @@ impl Kinetica {
             }
         };
 
-        let candidates = candidates.filter(|c| !c.is_empty()).unwrap_or_else(|| vec![selected.clone()]);
+        let candidates = candidates
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| vec![selected.clone()]);
 
         // The identity comparison is spent only where the locality filter
         // abstains: where the server is elsewhere, an address naming this
         // machine has already been removed.
-        let reference = server_is_local.then(|| resolution::cluster_identity_signature(system_properties));
-        self.get_running_rank_url(&candidates, None, "Head rank", reference.as_deref(), &mut HashMap::new())
-            .await
+        let reference =
+            server_is_local.then(|| resolution::cluster_identity_signature(system_properties));
+        self.get_running_rank_url(
+            &candidates,
+            None,
+            "Head rank",
+            reference.as_deref(),
+            &mut HashMap::new(),
+        )
+        .await
     }
 
     /// The current cluster's multi-head snapshot, or `None` where there is no
@@ -3350,7 +3669,8 @@ impl Kinetica {
     /// and compare by pointer; a new one means the cluster's answer was
     /// replaced.
     pub(crate) fn current_multi_head_snapshot(&self) -> Option<Arc<MultiHeadSnapshot>> {
-        self.cluster_info().map(|cluster| cluster.multi_head_snapshot().clone())
+        self.cluster_info()
+            .map(|cluster| cluster.multi_head_snapshot().clone())
     }
 
     /// Records that the cluster now current has been newly arrived on and so
@@ -3374,7 +3694,10 @@ impl Kinetica {
     /// answering. Otherwise the answer is what the connection holds, once this
     /// arrival's own probe has run: a cluster is probed once per arrival, not
     /// once per object.
-    pub(crate) async fn acquire_multi_head_snapshot(&self, topology_may_have_moved: bool) -> Option<Arc<MultiHeadSnapshot>> {
+    pub(crate) async fn acquire_multi_head_snapshot(
+        &self,
+        topology_may_have_moved: bool,
+    ) -> Option<Arc<MultiHeadSnapshot>> {
         if topology_may_have_moved {
             self.probe_current_cluster_multi_head().await;
         } else {
@@ -3388,11 +3711,17 @@ impl Kinetica {
     /// caller has already probed; otherwise this waits out its probe, or
     /// performs the one the arrival owes.
     async fn await_arrival_probe(&self) {
-        if !self.cluster_info().is_some_and(|cluster| cluster.is_probe_owed()) {
+        if !self
+            .cluster_info()
+            .is_some_and(|cluster| cluster.is_probe_owed())
+        {
             return;
         }
         let _probing = self.probe_lock.lock().await;
-        if self.cluster_info().is_some_and(|cluster| cluster.is_probe_owed()) {
+        if self
+            .cluster_info()
+            .is_some_and(|cluster| cluster.is_probe_owed())
+        {
             self.probe_current_cluster_multi_head_locked().await;
         }
     }
@@ -3423,7 +3752,10 @@ impl Kinetica {
     /// The protocol scheme of the current URL (e.g., "http" or "https").
     pub fn url_protocol(&self) -> &str {
         // The cluster in use now, not `self.url`, which a failover leaves as is.
-        let current = self.url().map(|u| u.scheme().to_string()).unwrap_or_else(|| self.url.clone());
+        let current = self
+            .url()
+            .map(|u| u.scheme().to_string())
+            .unwrap_or_else(|| self.url.clone());
         if current.starts_with("https") {
             "https"
         } else {
@@ -3489,9 +3821,13 @@ impl Kinetica {
         //
         // Skipped while the cluster still owes a probe: "not available" is then
         // only "not yet established", and a ring walk would otherwise warn about
-        // every cluster it passed through.
+        // every cluster it passed through. And not at all for a user who
+        // disabled auto-discovery, who chose the head node.
         if let Some(new_cluster) = self.cluster_info() {
-            if !new_cluster.is_probe_owed() && !new_cluster.is_multi_head_available() {
+            if !*self.disable_auto_discovery.read()
+                && !new_cluster.is_probe_owed()
+                && !new_cluster.is_multi_head_available()
+            {
                 warn!(
                     "Failed over to a cluster with no multi-head available <{}>: \
                      its worker addresses are not reachable from this client. \
@@ -3518,7 +3854,12 @@ impl Kinetica {
             return;
         }
         // The primary is kept at index 0 of the ring (see randomize_urls).
-        let Some(primary) = self.host_addresses.read().first().map(|c| c.active_head_node_url().clone()) else {
+        let Some(primary) = self
+            .host_addresses
+            .read()
+            .first()
+            .map(|c| c.active_head_node_url().clone())
+        else {
             return;
         };
 
@@ -3531,6 +3872,7 @@ impl Kinetica {
             headers: self.headers.clone(),
             username: self.username.clone(),
             password: self.password.clone(),
+            oauth_token: self.options.oauth_token.clone(),
             bypass_ssl_cert_check: self.options.bypass_ssl_cert_check,
             trust_store_file_path: self.options.trust_store_file_path.clone(),
             trust_store_password: self.options.trust_store_password.clone(),
@@ -3579,7 +3921,9 @@ impl Kinetica {
 
         if self.disable_failover {
             debug!("Failover is disabled; returning the error");
-            return Err(KineticaError::FailoverDisabled("Failover is disabled!".to_string()));
+            return Err(KineticaError::FailoverDisabled(
+                "Failover is disabled!".to_string(),
+            ));
         }
 
         // Everything from here to the choice of cluster runs under one lock, so
@@ -3602,8 +3946,9 @@ impl Kinetica {
         // count = 0             -> the calling thread is the first to get here; switch to the next cluster
         // 0 < count < ring size -> another thread is either in the process of switching or has switched
         // count >= ring size    -> another thread has already tried all failover clusters; throw exception
-        let count_switches_since_invocation =
-            self.num_cluster_switches().saturating_sub(old_num_cluster_switches);
+        let count_switches_since_invocation = self
+            .num_cluster_switches()
+            .saturating_sub(old_num_cluster_switches);
 
         debug!(
             "Cluster fail-over attempts across all threads vs. total clusters in ring: {count_switches_since_invocation} vs. {ring_size}"
@@ -3717,9 +4062,9 @@ impl Kinetica {
         Resp: DeserializeOwned,
     {
         // Get the current URL to send the request to
-        let mut url = self.url().ok_or_else(|| {
-            KineticaError::Connection("No URL available".to_string())
-        })?;
+        let mut url = self
+            .url()
+            .ok_or_else(|| KineticaError::Connection("No URL available".to_string()))?;
         let original_url = url.clone();
 
         loop {
@@ -3730,7 +4075,10 @@ impl Kinetica {
             let full_url = append_path_to_url(&url, endpoint).to_string();
 
             // Attempt the request
-            match self.submit_request_raw(&full_url, req_schema, resp_schema, request).await {
+            match self
+                .submit_request_raw(&full_url, req_schema, resp_schema, request)
+                .await
+            {
                 Ok(response) => return Ok(response),
 
                 Err(KineticaError::Api(msg)) => {
@@ -3745,18 +4093,32 @@ impl Kinetica {
                 // applied the request (the body failed to arrive, say), so a
                 // non-idempotent request such as /insert/records may be applied
                 // twice, once on each cluster.
-                Err(error @ (KineticaError::Exit(_) | KineticaError::Connection(_) | KineticaError::Http(_))) => {
-                    let kind = if matches!(error, KineticaError::Http(_)) { "an HTTP" } else { "an exit" };
+                Err(
+                    error @ (KineticaError::Exit(_)
+                    | KineticaError::Connection(_)
+                    | KineticaError::Http(_)),
+                ) => {
+                    let kind = if matches!(error, KineticaError::Http(_)) {
+                        "an HTTP"
+                    } else {
+                        "an exit"
+                    };
                     warn!(
                         "Got {kind} error when trying endpoint {endpoint} at {url}: {}; switch URL...",
                         error.message()
                     );
-                    match self.switch_url(&original_url, current_cluster_switch_count).await {
+                    match self
+                        .switch_url(&original_url, current_cluster_switch_count)
+                        .await
+                    {
                         Ok(new_url) => {
                             debug!("Switched to {new_url}");
                             url = new_url;
                         }
-                        Err(KineticaError::HaUnavailable(ha_msg) | KineticaError::FailoverDisabled(ha_msg)) => {
+                        Err(
+                            KineticaError::HaUnavailable(ha_msg)
+                            | KineticaError::FailoverDisabled(ha_msg),
+                        ) => {
                             return Err(failover_exhausted(&error, &ha_msg));
                         }
                         Err(e) => return Err(e),
@@ -3827,8 +4189,14 @@ impl Kinetica {
         resp_schema: &FastSchema,
         retries: &crate::retry_rules::RequestRetries,
     ) -> Result<Resp, KineticaError> {
-        trace!("Submitting request to {url}; payload size: {} bytes (snappy={snappy})", body.len());
-        let resp = self.hyper_client.post_encoded_raw(url, body, snappy, &self.request_headers(), retries).await?;
+        trace!(
+            "Submitting request to {url}; payload size: {} bytes (snappy={snappy})",
+            body.len()
+        );
+        let resp = self
+            .hyper_client
+            .post_encoded_raw(url, body, snappy, &self.request_headers(), retries)
+            .await?;
         self.read_response(url, &resp, resp_schema)
     }
 
@@ -3851,11 +4219,12 @@ impl Kinetica {
         Req: KineticaRecord,
         Resp: DeserializeOwned,
     {
-        let hm_url = self.hm_url().ok_or_else(|| {
-            KineticaError::Connection("No URL available".to_string())
-        })?;
+        let hm_url = self
+            .hm_url()
+            .ok_or_else(|| KineticaError::Connection("No URL available".to_string()))?;
         let full_url = append_path_to_url(&hm_url, endpoint).to_string();
-        self.submit_request_raw(&full_url, req_schema, resp_schema, request).await
+        self.submit_request_raw(&full_url, req_schema, resp_schema, request)
+            .await
     }
 
     /// Submits a request directly to a specific URL without HA failover.
@@ -3889,9 +4258,12 @@ impl Kinetica {
         url: &str,
         req_schema: &FastSchema,
         resp_schema: &FastSchema,
-        request: &Req
+        request: &Req,
     ) -> Result<Resp, KineticaError>
-    where Req: KineticaRecord + Serialize, Resp: DeserializeOwned {
+    where
+        Req: KineticaRecord + Serialize,
+        Resp: DeserializeOwned,
+    {
         trace!("Submitting request to {url}");
 
         // Encode request to Avro using serde_avro_fast
@@ -3906,15 +4278,17 @@ impl Kinetica {
             && self.use_snappy
             && self.is_snappy_compressible(req_bytes.len());
 
-        trace!("Request payload size: {} bytes (snappy={})", req_bytes.len(), use_snappy);
+        trace!(
+            "Request payload size: {} bytes (snappy={})",
+            req_bytes.len(),
+            use_snappy
+        );
 
         // Use hyper client to POST (with optional Snappy compression)
-        let resp = self.hyper_client.post_binary_raw(
-            url,
-            req_bytes,
-            &self.request_headers(),
-            use_snappy,
-        ).await?;
+        let resp = self
+            .hyper_client
+            .post_binary_raw(url, req_bytes, &self.request_headers(), use_snappy)
+            .await?;
 
         self.read_response(url, &resp, resp_schema)
     }
@@ -3948,14 +4322,23 @@ impl Kinetica {
     /// with the headers of the moment, the session's among them. A session the
     /// caller gave is never armed, as it is the caller's to drop.
     fn note_session_used(&self, data: &[u8], resp_schema: &FastSchema) {
-        if !self.session.owned || self.session.is_armed() || !reports_session_used(data, resp_schema) {
+        if !self.session.owned
+            || self.session.is_armed()
+            || !reports_session_used(data, resp_schema)
+        {
             return;
         }
 
         let prepared = (|| {
-            let url = self.url().ok_or_else(|| KineticaError::Connection("No URL available".to_string()))?;
-            let request = crate::DropSessionRequest { options: HashMap::new() };
-            let mut config = serde_avro_fast::ser::SerializerConfig::new(&crate::generated::DROP_SESSION_REQUEST_SCHEMA);
+            let url = self
+                .url()
+                .ok_or_else(|| KineticaError::Connection("No URL available".to_string()))?;
+            let request = crate::DropSessionRequest {
+                options: HashMap::new(),
+            };
+            let mut config = serde_avro_fast::ser::SerializerConfig::new(
+                &crate::generated::DROP_SESSION_REQUEST_SCHEMA,
+            );
             let body = serde_avro_fast::to_datum(&request, Vec::new(), &mut config)
                 .map_err(|e| KineticaError::Avro(format!("Request encode failed: {e}")))?;
             Ok::<_, KineticaError>(ArmedDrop {
@@ -3967,7 +4350,11 @@ impl Kinetica {
 
         match prepared {
             Ok(drop) => self.session.arm(drop),
-            Err(e) => warn!("Unable to prepare the drop of session <{}>: {}", self.session.id, e.message()),
+            Err(e) => warn!(
+                "Unable to prepare the drop of session <{}>: {}",
+                self.session.id,
+                e.message()
+            ),
         }
     }
 
@@ -3994,7 +4381,11 @@ impl Kinetica {
 
         if self.session.is_armed() {
             if let Err(e) = self.drop_session().await {
-                warn!("Unable to drop session <{}>: {}", self.session.id, e.message());
+                warn!(
+                    "Unable to drop session <{}>: {}",
+                    self.session.id,
+                    e.message()
+                );
             }
         }
         self.session.disarm();
@@ -4031,8 +4422,19 @@ impl Drop for Kinetica {
         match tokio::runtime::Handle::try_current() {
             Ok(runtime) => {
                 runtime.spawn(async move {
-                    if let Err(e) = client.post_encoded_once(&drop.url, drop.body, &drop.headers, SESSION_DROP_TIMEOUT).await {
-                        debug!("Unable to drop session <{id}> at collection: {}", e.message());
+                    if let Err(e) = client
+                        .post_encoded_once(
+                            &drop.url,
+                            drop.body,
+                            &drop.headers,
+                            SESSION_DROP_TIMEOUT,
+                        )
+                        .await
+                    {
+                        debug!(
+                            "Unable to drop session <{id}> at collection: {}",
+                            e.message()
+                        );
                     }
                 });
             }
@@ -4137,7 +4539,11 @@ mod multi_head_availability_tests {
     // multi-head until a probe says otherwise.
     #[test]
     fn a_bare_cluster_claims_no_multi_head_until_probed() {
-        let bare = ClusterAddressInfo::with_host_manager_port(Url::parse("http://head:9191").unwrap(), 9300).unwrap();
+        let bare = ClusterAddressInfo::with_host_manager_port(
+            Url::parse("http://head:9191").unwrap(),
+            9300,
+        )
+        .unwrap();
         assert!(!bare.is_multi_head_available());
         assert!(bare.is_probe_owed());
     }
@@ -4149,7 +4555,10 @@ mod multi_head_availability_tests {
         info.set_multi_head_available(false);
         assert!(!Arc::ptr_eq(&before, info.multi_head_snapshot()));
         let clone = info.clone();
-        assert!(Arc::ptr_eq(clone.multi_head_snapshot(), info.multi_head_snapshot()), "a copy is the same answer");
+        assert!(
+            Arc::ptr_eq(clone.multi_head_snapshot(), info.multi_head_snapshot()),
+            "a copy is the same answer"
+        );
     }
 
     #[test]
@@ -4207,20 +4616,33 @@ mod response_classification_tests {
 
     fn avro(status: &str, message: &str) -> Bytes {
         let mut config = serde_avro_fast::ser::SerializerConfig::new(wrapper_schema());
-        let w = Wrapper { status, message, schema: "", data: Vec::new() };
+        let w = Wrapper {
+            status,
+            message,
+            schema: "",
+            data: Vec::new(),
+        };
         Bytes::from(serde_avro_fast::to_datum(&w, Vec::new(), &mut config).unwrap())
     }
 
     fn response(status: u16, content_type: Option<&str>, body: Bytes) -> RawResponse {
         RawResponse {
             status,
-            reason: hyper::StatusCode::from_u16(status).unwrap().canonical_reason().unwrap_or("").to_string(),
+            reason: hyper::StatusCode::from_u16(status)
+                .unwrap()
+                .canonical_reason()
+                .unwrap_or("")
+                .to_string(),
             content_type: content_type.map(str::to_string),
             body,
         }
     }
 
-    fn classify(status: u16, content_type: Option<&str>, body: Bytes) -> Result<WrapperResponse, KineticaError> {
+    fn classify(
+        status: u16,
+        content_type: Option<&str>,
+        body: Bytes,
+    ) -> Result<WrapperResponse, KineticaError> {
         interpret_response("http://h:9191/x", &response(status, content_type, body))
     }
 
@@ -4236,7 +4658,10 @@ mod response_classification_tests {
     fn unauthorized_and_forbidden_do_not_fail_over() {
         for status in [401, 403] {
             let err = classify(status, OCTET, avro("ERROR", "nope")).unwrap_err();
-            assert!(matches!(err, KineticaError::Unauthorized(_)), "{status}: {err:?}");
+            assert!(
+                matches!(err, KineticaError::Unauthorized(_)),
+                "{status}: {err:?}"
+            );
         }
     }
 
@@ -4245,7 +4670,10 @@ mod response_classification_tests {
         // Including one sent with a 4xx status: before, any non-2xx failed over.
         for status in [200, 400, 404] {
             let err = classify(status, OCTET, avro("ERROR", "Table does not exist")).unwrap_err();
-            assert!(matches!(err, KineticaError::Api(ref m) if m == "Table does not exist"), "{status}: {err:?}");
+            assert!(
+                matches!(err, KineticaError::Api(ref m) if m == "Table does not exist"),
+                "{status}: {err:?}"
+            );
         }
     }
 
@@ -4256,7 +4684,10 @@ mod response_classification_tests {
         for status in [200, 400] {
             let message = "Error on worker: Unexpected end of file from server";
             let err = classify(status, OCTET, avro("ERROR", message)).unwrap_err();
-            assert!(matches!(err, KineticaError::Exit(ref m) if m == message), "{status}: {err:?}");
+            assert!(
+                matches!(err, KineticaError::Exit(ref m) if m == message),
+                "{status}: {err:?}"
+            );
         }
     }
 
@@ -4282,7 +4713,10 @@ mod response_classification_tests {
     fn server_and_gateway_error_statuses_are_exits() {
         for status in [500, 504] {
             let err = classify(status, OCTET, avro("ERROR", "boom")).unwrap_err();
-            assert!(matches!(err, KineticaError::Exit(ref m) if m == "boom"), "{status}: {err:?}");
+            assert!(
+                matches!(err, KineticaError::Exit(ref m) if m == "boom"),
+                "{status}: {err:?}"
+            );
         }
         for status in [502, 503] {
             let err = classify(status, OCTET, avro("ERROR", "boom")).unwrap_err();
@@ -4307,12 +4741,18 @@ mod response_classification_tests {
         ] {
             for status in [200, 400] {
                 let err = classify(status, OCTET, avro("ERROR", message)).unwrap_err();
-                assert!(matches!(err, KineticaError::Exit(ref m) if m == message), "{status} {message}: {err:?}");
+                assert!(
+                    matches!(err, KineticaError::Exit(ref m) if m == message),
+                    "{status} {message}: {err:?}"
+                );
             }
         }
         // A 503 for a server state is not "stopped or suspended"
         let err = classify(503, OCTET, avro("ERROR", "Kinetica is offline")).unwrap_err();
-        assert!(matches!(err, KineticaError::Exit(ref m) if m == "Kinetica is offline"), "{err:?}");
+        assert!(
+            matches!(err, KineticaError::Exit(ref m) if m == "Kinetica is offline"),
+            "{err:?}"
+        );
     }
 
     // A rank whose HA client is not ready, or one that failed while handling
@@ -4328,7 +4768,10 @@ mod response_classification_tests {
         ] {
             for status in [200, 400, 500] {
                 let err = classify(status, OCTET, avro("ERROR", message)).unwrap_err();
-                assert!(matches!(err, KineticaError::Exit(ref m) if m == message), "{status}: {err:?}");
+                assert!(
+                    matches!(err, KineticaError::Exit(ref m) if m == message),
+                    "{status}: {err:?}"
+                );
             }
         }
     }
@@ -4338,7 +4781,12 @@ mod response_classification_tests {
     #[test]
     fn a_head_host_manager_only_reply_is_reported() {
         for status in [400, 500, 503] {
-            let err = classify(status, OCTET, avro("ERROR", "only accessible from head host manager")).unwrap_err();
+            let err = classify(
+                status,
+                OCTET,
+                avro("ERROR", "only accessible from head host manager"),
+            )
+            .unwrap_err();
             assert!(matches!(err, KineticaError::Api(_)), "{status}: {err:?}");
         }
     }
@@ -4352,9 +4800,17 @@ mod response_classification_tests {
         }
         // Reported: another attempt or cluster gives the same answer
         let err = classify(404, Some("text/html"), html).unwrap_err();
-        assert!(matches!(err, KineticaError::Api(ref m) if m.contains("status code: 404")), "{err:?}");
+        assert!(
+            matches!(err, KineticaError::Api(ref m) if m.contains("status code: 404")),
+            "{err:?}"
+        );
         // Unless its text reports the server's state
-        let err = classify(200, Some("text/plain"), Bytes::from_static(b"Kinetica is offline")).unwrap_err();
+        let err = classify(
+            200,
+            Some("text/plain"),
+            Bytes::from_static(b"Kinetica is offline"),
+        )
+        .unwrap_err();
         assert!(matches!(err, KineticaError::Exit(_)), "{err:?}");
     }
 
@@ -4392,7 +4848,12 @@ mod failback_tests {
                 (socket, format!("http://{address}"))
             })
             .unzip();
-        (Kinetica::connect(urls, KineticaOptions::default()).await.expect("client"), held)
+        (
+            Kinetica::connect(urls, KineticaOptions::default())
+                .await
+                .expect("client"),
+            held,
+        )
     }
 
     #[tokio::test]
@@ -4402,13 +4863,21 @@ mod failback_tests {
         let (k, _held) = unreachable_client(1).await;
         // A host manager that reads the request line and hangs up.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let hm_url = Url::parse(&format!("http://{}/gpudb-host-manager", listener.local_addr().unwrap())).unwrap();
+        let hm_url = Url::parse(&format!(
+            "http://{}/gpudb-host-manager",
+            listener.local_addr().unwrap()
+        ))
+        .unwrap();
         k.host_addresses.write()[0].set_host_manager_url(hm_url.clone());
         let request_line = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buf = vec![0u8; 4096];
             let n = socket.read(&mut buf).await.unwrap();
-            String::from_utf8_lossy(&buf[..n]).lines().next().unwrap_or_default().to_string()
+            String::from_utf8_lossy(&buf[..n])
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string()
         });
 
         let switches = k.num_cluster_switches();
@@ -4419,27 +4888,45 @@ mod failback_tests {
             .await
             .expect("the request never reached the host manager")
             .unwrap();
-        assert_eq!(request_line, "POST /gpudb-host-manager/admin/show/alerts HTTP/1.1");
+        assert_eq!(
+            request_line,
+            "POST /gpudb-host-manager/admin/show/alerts HTTP/1.1"
+        );
         assert!(result.is_err(), "the host manager hung up");
-        assert_eq!(k.num_cluster_switches(), switches, "no fail-over was attempted");
+        assert_eq!(
+            k.num_cluster_switches(),
+            switches,
+            "no fail-over was attempted"
+        );
     }
 
     #[tokio::test]
     async fn a_payload_over_the_snappy_limit_is_warned_about_once() {
         let (k, _held) = unreachable_client(1).await;
         assert!(k.is_snappy_compressible(MAX_SNAPPY_COMPRESSION_SIZE));
-        assert!(!k.did_snappy_compression_size_warning.load(Ordering::Relaxed));
+        assert!(!k
+            .did_snappy_compression_size_warning
+            .load(Ordering::Relaxed));
 
         assert!(!k.is_snappy_compressible(MAX_SNAPPY_COMPRESSION_SIZE + 1));
-        assert!(k.did_snappy_compression_size_warning.load(Ordering::Relaxed), "warned");
+        assert!(
+            k.did_snappy_compression_size_warning
+                .load(Ordering::Relaxed),
+            "warned"
+        );
         // Later ones go to debug; the flag stays set.
         assert!(!k.is_snappy_compressible(MAX_SNAPPY_COMPRESSION_SIZE + 1));
-        assert!(k.did_snappy_compression_size_warning.load(Ordering::Relaxed));
+        assert!(k
+            .did_snappy_compression_size_warning
+            .load(Ordering::Relaxed));
     }
 
     #[test]
     fn clusters_are_tried_in_order_by_default() {
-        assert_eq!(KineticaOptions::default().ha_failover_order, HaFailoverOrder::Sequential);
+        assert_eq!(
+            KineticaOptions::default().ha_failover_order,
+            HaFailoverOrder::Sequential
+        );
     }
 
     /// The first cluster of each of `trials` random orders of a four-cluster ring.
@@ -4464,7 +4951,10 @@ mod failback_tests {
 
     #[tokio::test]
     async fn a_random_order_keeps_a_given_primary_first() {
-        assert_eq!(first_clusters_tried("127.0.0.1", 50).await, HashSet::from([0]));
+        assert_eq!(
+            first_clusters_tried("127.0.0.1", 50).await,
+            HashSet::from([0])
+        );
     }
 
     #[tokio::test]
@@ -4482,10 +4972,15 @@ mod failback_tests {
         // Clusters are told apart by host, so each has an address of its own
         let mut options = KineticaOptions::default();
         options.set_server_connection_timeout(200);
-        let urls = vec!["http://127.0.0.236:1".to_string(), "http://127.0.0.237:1".to_string()];
+        let urls = vec![
+            "http://127.0.0.236:1".to_string(),
+            "http://127.0.0.237:1".to_string(),
+        ];
         let k = Kinetica::connect(urls, options).await.expect("client");
         k.set_curr_cluster_index_pointer(1);
-        let primary = k.host_addresses.read()[k.ha_url_indices.read()[0]].active_head_node_url().clone();
+        let primary = k.host_addresses.read()[k.ha_url_indices.read()[0]]
+            .active_head_node_url()
+            .clone();
         assert_ne!(k.url(), Some(primary.clone()));
         let switches = k.num_cluster_switches();
 
@@ -4497,13 +4992,24 @@ mod failback_tests {
         };
         target.fail_back().await;
 
-        assert_eq!(k.curr_cluster_index_pointer(), 0, "the primary is at index 0");
+        assert_eq!(
+            k.curr_cluster_index_pointer(),
+            0,
+            "the primary is at index 0"
+        );
         assert_eq!(k.url(), Some(primary));
-        assert!(k.cluster_info().unwrap().is_probe_owed(), "an arrival owes a probe");
+        assert!(
+            k.cluster_info().unwrap().is_probe_owed(),
+            "an arrival owes a probe"
+        );
         // A fail-back moves the pointer without spending anyone's attempt, so
         // an in-flight failover cannot be told the ring is exhausted when it is
         // not.
-        assert_eq!(k.num_cluster_switches(), switches, "a fail-back leaves the counter alone");
+        assert_eq!(
+            k.num_cluster_switches(),
+            switches,
+            "a fail-back leaves the counter alone"
+        );
     }
 
     #[test]
@@ -4522,7 +5028,9 @@ mod switch_tests {
     /// address, not just its own port. Built without the connectivity check,
     /// which nothing listening would fail.
     async fn unreachable_ring(clusters: u8) -> Kinetica {
-        let urls = (0..clusters).map(|i| format!("http://127.0.0.{}:1", i + 2)).collect();
+        let urls = (0..clusters)
+            .map(|i| format!("http://127.0.0.{}:1", i + 2))
+            .collect();
         let mut options = KineticaOptions::default();
         options.set_server_connection_timeout(200);
         Kinetica::connect(urls, options).await.expect("client")
@@ -4531,13 +5039,18 @@ mod switch_tests {
     #[tokio::test]
     async fn a_client_cannot_be_built_against_an_unreachable_server() {
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(200).set_max_retries(0);
+        options
+            .set_server_connection_timeout(200)
+            .set_max_retries(0);
         let err = Kinetica::new(vec!["http://127.0.0.2:1".to_string()], options)
             .await
             .err()
             .expect("the constructor fails its connectivity check here");
         let text = err.to_string();
-        assert!(text.starts_with("Connectivity check for <http://127.0.0.2:1/> failed: "), "{text}");
+        assert!(
+            text.starts_with("Connectivity check for <http://127.0.0.2:1/> failed: "),
+            "{text}"
+        );
     }
 
     #[tokio::test]
@@ -4553,10 +5066,17 @@ mod switch_tests {
         assert_eq!(k.ha_ring_size(), 3);
         let url = k.url().unwrap();
 
-        let err = k.switch_url(&url, k.num_cluster_switches()).await.unwrap_err();
+        let err = k
+            .switch_url(&url, k.num_cluster_switches())
+            .await
+            .unwrap_err();
 
         assert!(matches!(err, KineticaError::HaUnavailable(_)), "{err:?}");
-        assert_eq!(k.curr_cluster_index_pointer(), 0, "the walk resets to the primary");
+        assert_eq!(
+            k.curr_cluster_index_pointer(),
+            0,
+            "the walk resets to the primary"
+        );
     }
 
     #[tokio::test]
@@ -4572,7 +5092,11 @@ mod switch_tests {
         assert!(matches!(a, Err(KineticaError::HaUnavailable(_))), "{a:?}");
         assert!(matches!(b, Err(KineticaError::HaUnavailable(_))), "{b:?}");
         assert_eq!(k.curr_cluster_index_pointer(), 0);
-        assert_eq!(k.num_cluster_switches(), switches + 3, "the ring was walked once, not twice");
+        assert_eq!(
+            k.num_cluster_switches(),
+            switches + 3,
+            "the ring was walked once, not twice"
+        );
     }
 
     #[test]
@@ -4601,7 +5125,16 @@ mod server_version_tests {
     #[test]
     fn the_version_is_read_from_the_system_properties() {
         let v = parsed("7.2.3.27.20261002123456").unwrap();
-        assert_eq!((v.major(), v.minor(), v.revision(), v.abi_version(), v.build()), (7, 2, 3, 27, 20261002123456));
+        assert_eq!(
+            (
+                v.major(),
+                v.minor(),
+                v.revision(),
+                v.abi_version(),
+                v.build()
+            ),
+            (7, 2, 3, 27, 20261002123456)
+        );
         assert_eq!(v.to_string(), "7.2.3.27");
         assert_eq!(v.full_version(), "7.2.3.27.20261002123456");
     }
@@ -4648,7 +5181,10 @@ mod server_version_tests {
         assert_ne!(a, b, "equality takes the build");
         assert_eq!(a, KineticaVersion::with_build(7, 2, 3, 27, 1));
         assert!(a < b);
-        assert!(KineticaVersion::new(7, 2, 3, 28) > b, "the build comes last");
+        assert!(
+            KineticaVersion::new(7, 2, 3, 28) > b,
+            "the build comes last"
+        );
         assert!(KineticaVersion::with_build(7, 2, 3, 27, 99) < KineticaVersion::new(7, 2, 4, 0));
     }
 }
@@ -4659,19 +5195,21 @@ mod server_version_tests {
 #[cfg(test)]
 pub(crate) mod fake_server {
     use super::*;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Answers a request the server does not answer itself, given its path
     /// and body: `Some(Ok(payload))` replies with an encoded response,
     /// `Some(Err(message))` with an error, and `None` with a 404.
-    pub(crate) type Handler = Arc<dyn Fn(&str, &[u8]) -> Option<Result<Vec<u8>, String>> + Send + Sync>;
+    pub(crate) type Handler =
+        Arc<dyn Fn(&str, &[u8]) -> Option<Result<Vec<u8>, String>> + Send + Sync>;
 
     /// Answers a request with a status line and a JSON body sent as they
     /// are, given its path (query included) and body; `None` leaves it to the
     /// other handlers.
-    pub(crate) type JsonHandler = Arc<dyn Fn(&str, &[u8]) -> Option<(String, String)> + Send + Sync>;
+    pub(crate) type JsonHandler =
+        Arc<dyn Fn(&str, &[u8]) -> Option<(String, String)> + Send + Sync>;
 
     /// What a fake server answers, and what it has been asked.
     #[derive(Default)]
@@ -4725,8 +5263,18 @@ pub(crate) mod fake_server {
             data: Vec<u8>,
         }
         let wrapper = match &reply {
-            Ok(payload) => Wrapper { status: "OK", message: "", schema: "", data: payload.clone() },
-            Err(message) => Wrapper { status: "ERROR", message, schema: "", data: Vec::new() },
+            Ok(payload) => Wrapper {
+                status: "OK",
+                message: "",
+                schema: "",
+                data: payload.clone(),
+            },
+            Err(message) => Wrapper {
+                status: "ERROR",
+                message,
+                schema: "",
+                data: Vec::new(),
+            },
         };
         encode(wrapper_schema(), &wrapper)
     }
@@ -4741,7 +5289,9 @@ pub(crate) mod fake_server {
     /// another thread meanwhile: the task it woke last waits in a slot no
     /// other worker takes from, and would otherwise wait out the handler.
     fn blocking<R>(handle: impl FnOnce() -> R) -> R {
-        if tokio::runtime::Handle::current().runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+        if tokio::runtime::Handle::current().runtime_flavor()
+            == tokio::runtime::RuntimeFlavor::MultiThread
+        {
             tokio::task::block_in_place(handle)
         } else {
             handle()
@@ -4750,7 +5300,9 @@ pub(crate) mod fake_server {
 
     /// Starts a server on `host` (a loopback address such as `127.0.0.2`).
     pub(crate) async fn start(host: &str) -> FakeServer {
-        let listener = tokio::net::TcpListener::bind(format!("{host}:0")).await.unwrap();
+        let listener = tokio::net::TcpListener::bind(format!("{host}:0"))
+            .await
+            .unwrap();
         let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
         let behavior = Arc::new(Behavior::default());
         let served = behavior.clone();
@@ -4772,7 +5324,11 @@ pub(crate) mod fake_server {
                         let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
                         let length = head
                             .lines()
-                            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().to_string()))
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().to_string())
+                            })
                             .and_then(|v| v.parse::<usize>().ok())
                             .unwrap_or(0);
                         let mut body = vec![0u8; length];
@@ -4785,7 +5341,9 @@ pub(crate) mod fake_server {
                         behavior.total.fetch_add(1, Ordering::SeqCst);
 
                         let json_handler = behavior.json_handler.lock().clone();
-                        if let Some((status_line, json)) = json_handler.and_then(|handle| blocking(|| handle(&path, &body))) {
+                        if let Some((status_line, json)) =
+                            json_handler.and_then(|handle| blocking(|| handle(&path, &body)))
+                        {
                             let reply = format!(
                                 "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
                                 json.len()
@@ -4806,7 +5364,13 @@ pub(crate) mod fake_server {
                                 status_map: HashMap<String, String>,
                                 info: HashMap<String, String>,
                             }
-                            Ok(encode(&maps_schema("status_map"), &R { status_map: status, info: HashMap::new() }))
+                            Ok(encode(
+                                &maps_schema("status_map"),
+                                &R {
+                                    status_map: status,
+                                    info: HashMap::new(),
+                                },
+                            ))
                         } else if path.ends_with("/show/system/properties") {
                             #[derive(serde::Serialize)]
                             struct R {
@@ -4814,7 +5378,13 @@ pub(crate) mod fake_server {
                                 info: HashMap<String, String>,
                             }
                             let properties = behavior.properties.lock().clone();
-                            Ok(encode(&maps_schema("property_map"), &R { property_map: properties, info: HashMap::new() }))
+                            Ok(encode(
+                                &maps_schema("property_map"),
+                                &R {
+                                    property_map: properties,
+                                    info: HashMap::new(),
+                                },
+                            ))
                         } else {
                             let reply = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
                             if stream.write_all(reply).await.is_err() {
@@ -4827,7 +5397,9 @@ pub(crate) mod fake_server {
                             "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
                             body.len()
                         );
-                        if stream.write_all(reply_head.as_bytes()).await.is_err() || stream.write_all(&body).await.is_err() {
+                        if stream.write_all(reply_head.as_bytes()).await.is_err()
+                            || stream.write_all(&body).await.is_err()
+                        {
                             return;
                         }
                     }
@@ -4848,11 +5420,17 @@ pub(crate) mod fake_server {
         let mut ranks = vec![head.to_string()];
         ranks.extend(workers.iter().map(|w| w.to_string()));
         HashMap::from([
-            ("conf.enable_worker_http_servers".to_string(), "TRUE".to_string()),
+            (
+                "conf.enable_worker_http_servers".to_string(),
+                "TRUE".to_string(),
+            ),
             ("conf.worker_http_server_urls".to_string(), ranks.join(";")),
             ("conf.number_of_hosts".to_string(), "1".to_string()),
             ("conf.host0_public_urls".to_string(), head.to_string()),
-            ("version.gpudb_core_version".to_string(), "7.2.3.27.20261002000000".to_string()),
+            (
+                "version.gpudb_core_version".to_string(),
+                "7.2.3.27.20261002000000".to_string(),
+            ),
         ])
     }
 }
@@ -4867,7 +5445,8 @@ mod header_tests {
     fn header(head: &str, name: &str) -> Option<String> {
         head.lines().find_map(|line| {
             let (key, value) = line.split_once(':')?;
-            key.eq_ignore_ascii_case(name).then(|| value.trim().to_string())
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
         })
     }
 
@@ -4875,18 +5454,28 @@ mod header_tests {
     // connection, the fail-back poller's probes included.
     #[test]
     fn a_connection_logs_nothing_at_info() {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let (connected, records) = crate::test_log::capture(|| {
             runtime.block_on(async {
                 let server = fake_server::start("127.0.0.160").await;
                 *server.behavior.properties.lock() = cluster_properties(&address(&server), &[]);
                 let mut options = KineticaOptions::default();
-                options.set_server_connection_timeout(500).set_max_retries(0);
-                Kinetica::new(vec![server.url.to_string()], options).await.is_ok()
+                options
+                    .set_server_connection_timeout(500)
+                    .set_max_retries(0);
+                Kinetica::new(vec![server.url.to_string()], options)
+                    .await
+                    .is_ok()
             })
         });
         assert!(connected);
-        let info: Vec<_> = records.iter().filter(|(level, _)| *level == log::Level::Info).collect();
+        let info: Vec<_> = records
+            .iter()
+            .filter(|(level, _)| *level == log::Level::Info)
+            .collect();
         assert!(info.is_empty(), "{info:?}");
         let initializing = format!(
             "Initializing Kinetica client {}+{} with 1 URL(s)",
@@ -4910,11 +5499,19 @@ mod header_tests {
         let server = fake_server::start("127.0.0.167").await;
         *server.behavior.properties.lock() = cluster_properties(&address(&server), &[]);
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0).add_http_header("X-Kinetica-Group", "REPL_SYNC");
-        let k = Kinetica::new(vec![server.url.to_string()], options).await.expect("client");
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0)
+            .add_http_header("X-Kinetica-Group", "REPL_SYNC");
+        let k = Kinetica::new(vec![server.url.to_string()], options)
+            .await
+            .expect("client");
         assert_eq!(k.ha_sync_mode(), HaSynchronicityMode::Synchronous);
         let head = server.behavior.heads.lock()["/show/system/properties"].clone();
-        assert_eq!(header(&head, "X-Kinetica-Group").as_deref(), Some("REPL_SYNC"));
+        assert_eq!(
+            header(&head, "X-Kinetica-Group").as_deref(),
+            Some("REPL_SYNC")
+        );
     }
 
     #[tokio::test]
@@ -4934,35 +5531,82 @@ mod header_tests {
             .add_http_header("X-Kinetica-Client", "fake")
             .add_http_header("Content-type", "text/plain");
 
-        let k = Kinetica::new(vec![server.url.to_string()], options).await.expect("client");
+        let k = Kinetica::new(vec![server.url.to_string()], options)
+            .await
+            .expect("client");
         let head = server.behavior.heads.lock()["/show/system/properties"].clone();
 
         assert_eq!(header(&head, "X-Custom").as_deref(), Some("1"));
-        assert_eq!(header(&head, "Authorization").as_deref(), Some("Basic dXNlcjpwYXNz"), "the header's credentials");
-        assert_eq!(header(&head, "X-Kinetica-Group").as_deref(), Some("REPL_SYNC"));
-        assert_eq!(header(&head, "Content-type").as_deref(), Some("application/octet-stream"));
-        assert_eq!(header(&head, "User-Agent").as_deref(), Some("MyApp/1.0"), "the caller's, as given");
+        assert_eq!(
+            header(&head, "Authorization").as_deref(),
+            Some("Basic dXNlcjpwYXNz"),
+            "the header's credentials"
+        );
+        assert_eq!(
+            header(&head, "X-Kinetica-Group").as_deref(),
+            Some("REPL_SYNC")
+        );
+        assert_eq!(
+            header(&head, "Content-type").as_deref(),
+            Some("application/octet-stream")
+        );
+        assert_eq!(
+            header(&head, "User-Agent").as_deref(),
+            Some("MyApp/1.0"),
+            "the caller's, as given"
+        );
         let client = header(&head, "X-Kinetica-Client").unwrap();
-        let expected = format!("My_App/1.0 kinetica-api-rust/{} (Rust/", env!("GPUDB_API_VERSION"));
+        let expected = format!(
+            "My_App/1.0 kinetica-api-rust/{} (Rust/",
+            env!("GPUDB_API_VERSION")
+        );
         assert!(client.starts_with(&expected), "{client}");
         assert_eq!(k.client_header().as_deref(), Some(client.as_str()));
         #[allow(deprecated)]
         let user_agent = k.user_agent();
-        assert_eq!(user_agent, k.client_header(), "the deprecated name answers with the new header's value");
+        assert_eq!(
+            user_agent,
+            k.client_header(),
+            "the deprecated name answers with the new header's value"
+        );
         assert_eq!(k.client_name(), Some("My App"));
         assert_eq!(k.ha_sync_mode(), HaSynchronicityMode::Synchronous);
 
-        assert_eq!((k.username(), k.password()), ("user", "pass"), "the header's credentials");
-        assert_eq!(k.primary_url(), Some(server.url.clone()), "a lone cluster is the primary");
+        assert_eq!(
+            (k.username(), k.password()),
+            ("user", "pass"),
+            "the header's credentials"
+        );
+        assert_eq!(
+            k.primary_url(),
+            Some(server.url.clone()),
+            "a lone cluster is the primary"
+        );
         assert_eq!(k.primary_hostname(), "127.0.0.95");
-        assert_eq!(k.system_properties().get("conf.number_of_hosts").map(String::as_str), Some("1"));
+        assert_eq!(
+            k.system_properties()
+                .get("conf.number_of_hosts")
+                .map(String::as_str),
+            Some("1")
+        );
         // The crate's SemVer version, with no build number, and the same in
         // the X-Kinetica-Client; the build number is the time of the build
         assert_eq!(Kinetica::api_version(), env!("CARGO_PKG_VERSION"));
-        assert!(Kinetica::api_version().split('.').count() == 3, "MAJOR.MINOR.PATCH: {}", Kinetica::api_version());
-        assert_eq!(env!("GPUDB_API_VERSION"), env!("CARGO_PKG_VERSION"), "the X-Kinetica-Client's version");
+        assert!(
+            Kinetica::api_version().split('.').count() == 3,
+            "MAJOR.MINOR.PATCH: {}",
+            Kinetica::api_version()
+        );
+        assert_eq!(
+            env!("GPUDB_API_VERSION"),
+            env!("CARGO_PKG_VERSION"),
+            "the X-Kinetica-Client's version"
+        );
         let build = env!("GPUDB_API_BUILD_NUMBER");
-        assert!(build.len() == 14 && build.bytes().all(|b| b.is_ascii_digit()), "%Y%m%d%H%M%S: {build}");
+        assert!(
+            build.len() == 14 && build.bytes().all(|b| b.is_ascii_digit()),
+            "%Y%m%d%H%M%S: {build}"
+        );
 
         let headers = k.http_headers();
         let mut names: Vec<&str> = headers.keys().map(String::as_str).collect();
@@ -4971,18 +5615,24 @@ mod header_tests {
 
         // Changing headers at run time, except for the protected ones
         assert_eq!(
-            k.add_http_header("X-Kinetica-Client", "x").unwrap_err().to_string(),
+            k.add_http_header("X-Kinetica-Client", "x")
+                .unwrap_err()
+                .to_string(),
             "API error: Not allowed to change protected header: X-Kinetica-Client"
         );
         assert_eq!(
-            k.remove_http_header("X-Kinetica-Client").unwrap_err().to_string(),
+            k.remove_http_header("X-Kinetica-Client")
+                .unwrap_err()
+                .to_string(),
             "API error: Not allowed to remove protected header: X-Kinetica-Client"
         );
         k.add_http_header("User-Agent", "Other/2").unwrap();
         assert_eq!(k.http_headers()["User-Agent"], "Other/2");
         k.remove_http_header("User-Agent").unwrap();
         assert_eq!(
-            k.remove_http_header("Authorization").unwrap_err().to_string(),
+            k.remove_http_header("Authorization")
+                .unwrap_err()
+                .to_string(),
             "API error: Not allowed to remove protected header: Authorization"
         );
         k.remove_http_header("X-Custom").unwrap();
@@ -4992,15 +5642,23 @@ mod header_tests {
         let head = server.behavior.heads.lock()["/show/system/properties"].clone();
         assert_eq!(header(&head, "X-Custom"), None);
         assert_eq!(header(&head, "X-Other").as_deref(), Some("2"));
-        assert_eq!(header(&head, "X-Kinetica-Group"), None, "the default mode is not sent");
+        assert_eq!(
+            header(&head, "X-Kinetica-Group"),
+            None,
+            "the default mode is not sent"
+        );
     }
 
     #[test]
     fn credentials_are_read_from_a_basic_header() {
-        let headers = |value: &str| HashMap::from([("Authorization".to_string(), value.to_string())]);
+        let headers =
+            |value: &str| HashMap::from([("Authorization".to_string(), value.to_string())]);
         let read = |value: &str| credentials_from_http_headers(&headers(value), "u", "p");
 
-        assert_eq!(read("Basic dXNlcjpwYXNz").unwrap(), ("user".into(), "pass".into()));
+        assert_eq!(
+            read("Basic dXNlcjpwYXNz").unwrap(),
+            ("user".into(), "pass".into())
+        );
         // "a:b:c" keeps only "b" as the password
         assert_eq!(read("Basic YTpiOmM=").unwrap(), ("a".into(), "b".into()));
         // A bearer token, or a header that is not two words, leaves the options'
@@ -5008,22 +5666,48 @@ mod header_tests {
         assert_eq!(read("Basic a b").unwrap(), ("u".into(), "p".into()));
         // "user:" splits to one field, so reading the password fails
         assert_eq!(read("Basic dXNlcjo=").unwrap_err().to_string(), "Configuration error: The Basic authorization header's credentials have no ':' between user name and password");
-        assert_eq!(credentials_from_http_headers(&HashMap::new(), "u", "p").unwrap(), ("u".into(), "p".into()));
+        assert_eq!(
+            credentials_from_http_headers(&HashMap::new(), "u", "p").unwrap(),
+            ("u".into(), "p".into())
+        );
     }
 
     #[test]
     fn sync_modes_are_named_by_their_wire_values() {
-        assert_eq!(HaSynchronicityMode::from_value("repl_async"), Some(HaSynchronicityMode::Asynchronous));
-        assert_eq!(HaSynchronicityMode::from_value("sync"), Some(HaSynchronicityMode::Synchronous));
-        assert_eq!(HaSynchronicityMode::from_value("Synchronous_Parallel"), Some(HaSynchronicityMode::SynchronousParallel));
-        assert_eq!(HaSynchronicityMode::from_value("default"), Some(HaSynchronicityMode::Default));
+        assert_eq!(
+            HaSynchronicityMode::from_value("repl_async"),
+            Some(HaSynchronicityMode::Asynchronous)
+        );
+        assert_eq!(
+            HaSynchronicityMode::from_value("sync"),
+            Some(HaSynchronicityMode::Synchronous)
+        );
+        assert_eq!(
+            HaSynchronicityMode::from_value("Synchronous_Parallel"),
+            Some(HaSynchronicityMode::SynchronousParallel)
+        );
+        assert_eq!(
+            HaSynchronicityMode::from_value("default"),
+            Some(HaSynchronicityMode::Default)
+        );
         assert_eq!(HaSynchronicityMode::from_value("nope"), None);
         // The options' header takes the wire value as well as the constant name
-        assert_eq!(HaSynchronicityMode::from_header("SYNCHRONOUS").unwrap(), HaSynchronicityMode::Synchronous);
-        assert_eq!(HaSynchronicityMode::from_header("REPL_SYNC").unwrap(), HaSynchronicityMode::Synchronous);
-        assert_eq!(HaSynchronicityMode::from_header("NONE").unwrap(), HaSynchronicityMode::None);
         assert_eq!(
-            HaSynchronicityMode::from_header("REPL_NOPE").unwrap_err().to_string(),
+            HaSynchronicityMode::from_header("SYNCHRONOUS").unwrap(),
+            HaSynchronicityMode::Synchronous
+        );
+        assert_eq!(
+            HaSynchronicityMode::from_header("REPL_SYNC").unwrap(),
+            HaSynchronicityMode::Synchronous
+        );
+        assert_eq!(
+            HaSynchronicityMode::from_header("NONE").unwrap(),
+            HaSynchronicityMode::None
+        );
+        assert_eq!(
+            HaSynchronicityMode::from_header("REPL_NOPE")
+                .unwrap_err()
+                .to_string(),
             "Configuration error: Unknown HA synchronicity mode: REPL_NOPE"
         );
         assert_eq!(HaSynchronicityMode::ALL[1].mode(), "REPL_NONE");
@@ -5034,10 +5718,16 @@ mod header_tests {
         assert_eq!(sanitize_client_token("My App/1.0"), "My_App_1.0");
         assert_eq!(sanitize_client_token(""), "unknown");
         let client = build_client_header(Some("app"), None);
-        let expected = format!("app {USER_AGENT_PROGRAM_NAME}/{} (Rust/", env!("GPUDB_API_VERSION"));
+        let expected = format!(
+            "app {USER_AGENT_PROGRAM_NAME}/{} (Rust/",
+            env!("GPUDB_API_VERSION")
+        );
         assert!(client.starts_with(&expected), "{client}");
         assert!(client.ends_with(')'));
-        assert!(build_client_header(Some(""), Some("1")).starts_with(USER_AGENT_PROGRAM_NAME), "an empty name is no name");
+        assert!(
+            build_client_header(Some(""), Some("1")).starts_with(USER_AGENT_PROGRAM_NAME),
+            "an empty name is no name"
+        );
     }
 }
 
@@ -5050,7 +5740,9 @@ mod connection_tests {
 
     fn options() -> KineticaOptions {
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0);
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0);
         options
     }
 
@@ -5060,7 +5752,9 @@ mod connection_tests {
         *server.behavior.properties.lock() = cluster_properties(&address(&server), &[]);
         let mut options = options();
         options.set_max_retries(max_retries);
-        let k = Kinetica::new(vec![server.url.to_string()], options).await.expect("client");
+        let k = Kinetica::new(vec![server.url.to_string()], options)
+            .await
+            .expect("client");
         (server, k)
     }
 
@@ -5070,7 +5764,10 @@ mod connection_tests {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         let left = Arc::new(AtomicUsize::new(refusals));
         *server.behavior.handler.lock() = Some(Arc::new(move |path: &str, _: &[u8]| {
-            let refuse = path.ends_with("/show/system/status") && left.fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1)).is_ok();
+            let refuse = path.ends_with("/show/system/status")
+                && left
+                    .fetch_update(SeqCst, SeqCst, |n| n.checked_sub(1))
+                    .is_ok();
             refuse.then(|| Err(message.to_string()))
         }));
     }
@@ -5083,9 +5780,19 @@ mod connection_tests {
         refusing_status(&server, "[HA] Unavailable: Producer not available", 2);
         let before = server.behavior.count("/show/system/status");
         let started = std::time::Instant::now();
-        k.show_system_status().await.expect("answered once the rank is ready");
-        assert_eq!(server.behavior.count("/show/system/status") - before, 3, "sent, then re-sent twice");
-        assert!(started.elapsed() >= std::time::Duration::from_secs(3), "waited 1 s, then 2 s: {:?}", started.elapsed());
+        k.show_system_status()
+            .await
+            .expect("answered once the rank is ready");
+        assert_eq!(
+            server.behavior.count("/show/system/status") - before,
+            3,
+            "sent, then re-sent twice"
+        );
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(3),
+            "waited 1 s, then 2 s: {:?}",
+            started.elapsed()
+        );
     }
 
     // A rank still not ready once the request's re-sends are spent fails it
@@ -5094,10 +5801,18 @@ mod connection_tests {
     #[tokio::test]
     async fn a_rank_still_not_ready_after_the_retries_fails_over() {
         let (server, k) = one_cluster("127.0.0.234", 1).await;
-        refusing_status(&server, "[HA] Unavailable: Consumer not created", usize::MAX);
+        refusing_status(
+            &server,
+            "[HA] Unavailable: Consumer not created",
+            usize::MAX,
+        );
         let before = server.behavior.count("/show/system/status");
         let err = k.show_system_status().await.unwrap_err();
-        assert_eq!(server.behavior.count("/show/system/status") - before, 2, "sent, then re-sent once");
+        assert_eq!(
+            server.behavior.count("/show/system/status") - before,
+            2,
+            "sent, then re-sent once"
+        );
         assert!(err.to_string().contains("Consumer not created"), "{err}");
     }
 
@@ -5109,19 +5824,39 @@ mod connection_tests {
         refusing_status(&server, "[HA] Unavailable: Draining HA queue", usize::MAX);
         let before = server.behavior.count("/show/system/status");
         k.show_system_status().await.unwrap_err();
-        assert_eq!(server.behavior.count("/show/system/status") - before, 1, "sent once");
+        assert_eq!(
+            server.behavior.count("/show/system/status") - before,
+            1,
+            "sent once"
+        );
     }
 
     // The scheme, host, port and path, with one slash between path and
     // endpoint.
     #[test]
     fn an_endpoint_is_appended_with_one_slash() {
-        let append = |url: &str, path: &str| append_path_to_url(&Url::parse(url).unwrap(), path).to_string();
-        assert_eq!(append("http://h:9191", "/show/table"), "http://h:9191/show/table");
-        assert_eq!(append("http://h:8082/gpudb-0", "/show/table"), "http://h:8082/gpudb-0/show/table");
-        assert_eq!(append("http://h:8082/gpudb-0/", "/show/table"), "http://h:8082/gpudb-0/show/table");
-        assert_eq!(append("http://u:p@h:9191/x?q=1#f", "/show/table"), "http://h:9191/x/show/table");
-        assert_eq!(append("http://h:9191/?q=1", "/get/records/json?a=1&b=2"), "http://h:9191/get/records/json?a=1&b=2");
+        let append =
+            |url: &str, path: &str| append_path_to_url(&Url::parse(url).unwrap(), path).to_string();
+        assert_eq!(
+            append("http://h:9191", "/show/table"),
+            "http://h:9191/show/table"
+        );
+        assert_eq!(
+            append("http://h:8082/gpudb-0", "/show/table"),
+            "http://h:8082/gpudb-0/show/table"
+        );
+        assert_eq!(
+            append("http://h:8082/gpudb-0/", "/show/table"),
+            "http://h:8082/gpudb-0/show/table"
+        );
+        assert_eq!(
+            append("http://u:p@h:9191/x?q=1#f", "/show/table"),
+            "http://h:9191/x/show/table"
+        );
+        assert_eq!(
+            append("http://h:9191/?q=1", "/get/records/json?a=1&b=2"),
+            "http://h:9191/get/records/json?a=1&b=2"
+        );
     }
 
     #[test]
@@ -5134,7 +5869,10 @@ mod connection_tests {
                 format!("unsupported URL scheme '{refused}'; use http or https")
             );
         }
-        assert_eq!(parse_absolute_url("myhost").unwrap_err(), "'myhost' has no URL scheme");
+        assert_eq!(
+            parse_absolute_url("myhost").unwrap_err(),
+            "'myhost' has no URL scheme"
+        );
     }
 
     // A primary URL that cannot be read as one, such as host:port, is taken
@@ -5145,11 +5883,19 @@ mod connection_tests {
         *server.behavior.properties.lock() = cluster_properties(&address(&server), &[]);
         let mut options = options();
         options.set_primary_url(format!("localhost:{}", server.url.port().unwrap()));
-        let k = Kinetica::new(vec![server.url.to_string()], options).await.expect("client");
+        let k = Kinetica::new(vec![server.url.to_string()], options)
+            .await
+            .expect("client");
         assert_eq!(k.ha_ring_size(), 1);
 
-        let err = Kinetica::new(vec!["localhost:9191".to_string()], self::options()).await.err().expect("refused");
-        assert_eq!(err.to_string(), "API error: unsupported URL scheme 'localhost'; use http or https");
+        let err = Kinetica::new(vec!["localhost:9191".to_string()], self::options())
+            .await
+            .err()
+            .expect("refused");
+        assert_eq!(
+            err.to_string(),
+            "API error: unsupported URL scheme 'localhost'; use http or https"
+        );
     }
 
     // The cluster in use must answer exactly "Kinetica is running!"; another
@@ -5158,14 +5904,17 @@ mod connection_tests {
     #[tokio::test]
     async fn a_ping_checks_the_answer_and_fails_over_when_there_is_none() {
         let answering = |server: &fake_server::FakeServer, answer: &'static str| {
-            *server.behavior.json_handler.lock() =
-                Some(Arc::new(move |path: &str, _: &[u8]| (path == "/").then(|| ("200 OK".to_string(), answer.to_string()))));
+            *server.behavior.json_handler.lock() = Some(Arc::new(move |path: &str, _: &[u8]| {
+                (path == "/").then(|| ("200 OK".to_string(), answer.to_string()))
+            }));
         };
         let a = fake_server::start("127.0.0.219").await;
         let b = fake_server::start("127.0.0.220").await;
         *a.behavior.properties.lock() = cluster_properties(&address(&a), &[]);
         *b.behavior.properties.lock() = cluster_properties(&address(&b), &[]);
-        let k = Kinetica::new(vec![a.url.to_string(), b.url.to_string()], options()).await.expect("client");
+        let k = Kinetica::new(vec![a.url.to_string(), b.url.to_string()], options())
+            .await
+            .expect("client");
 
         answering(&a, "Kinetica is running!");
         k.ping_with_failover().await.unwrap();
@@ -5186,7 +5935,10 @@ mod connection_tests {
         // Neither answers: the last attempt's failure, as a connection error
         *b.behavior.json_handler.lock() = None;
         let err = k.ping_with_failover().await.unwrap_err();
-        assert_eq!(err.to_string(), "Connection error: Server returned HTTP 404 (Not Found).");
+        assert_eq!(
+            err.to_string(),
+            "Connection error: Server returned HTTP 404 (Not Found)."
+        );
     }
 
     // Invalid option values are refused when the options are used, before
@@ -5196,14 +5948,24 @@ mod connection_tests {
         let refused = |change: fn(&mut KineticaOptions)| async move {
             let mut options = options();
             change(&mut options);
-            Kinetica::new(vec!["http://127.0.0.1:1".to_string()], options).await.err().expect("refused").to_string()
+            Kinetica::new(vec!["http://127.0.0.1:1".to_string()], options)
+                .await
+                .err()
+                .expect("refused")
+                .to_string()
         };
         assert_eq!(
-            refused(|o| { o.set_max_total_connections(0); }).await,
+            refused(|o| {
+                o.set_max_total_connections(0);
+            })
+            .await,
             "Configuration error: max_total_connections must be greater than zero."
         );
         assert_eq!(
-            refused(|o| { o.set_max_connections_per_host(0); }).await,
+            refused(|o| {
+                o.set_max_connections_per_host(0);
+            })
+            .await,
             "Configuration error: max_connections_per_host must be greater than zero."
         );
         assert_eq!(
@@ -5221,13 +5983,22 @@ mod connection_tests {
         *first.behavior.properties.lock() = cluster_properties(&address(&first), &[]);
         *second.behavior.properties.lock() = cluster_properties(&address(&second), &[]);
 
-        let k = Kinetica::new(vec![format!("{},{}", address(&first), address(&second))], options())
-            .await
-            .expect("client");
+        let k = Kinetica::new(
+            vec![format!("{},{}", address(&first), address(&second))],
+            options(),
+        )
+        .await
+        .expect("client");
         assert_eq!(k.ha_ring_size(), 2);
 
-        let err = Kinetica::connect(Vec::new(), options()).await.err().expect("refused");
-        assert_eq!(err.to_string(), "API error: Must provide at least one URL; gave none!");
+        let err = Kinetica::connect(Vec::new(), options())
+            .await
+            .err()
+            .expect("refused");
+        assert_eq!(
+            err.to_string(),
+            "API error: Must provide at least one URL; gave none!"
+        );
     }
 
     #[tokio::test]
@@ -5235,11 +6006,20 @@ mod connection_tests {
         let head = fake_server::start("127.0.0.11").await;
         *head.behavior.properties.lock() = cluster_properties(&address(&head), &[]);
 
-        let k = Kinetica::new(vec![head.url.to_string()], options()).await.expect("client");
+        let k = Kinetica::new(vec![head.url.to_string()], options())
+            .await
+            .expect("client");
 
-        assert_eq!(k.server_version(), Some(&KineticaVersion::with_build(7, 2, 3, 27, 20261002000000)));
+        assert_eq!(
+            k.server_version(),
+            Some(&KineticaVersion::with_build(7, 2, 3, 27, 20261002000000))
+        );
         assert_eq!(k.ha_ring_size(), 1);
-        assert_eq!(k.options.primary_url, head.url.to_string(), "the primary is saved in the options");
+        assert_eq!(
+            k.options.primary_url,
+            head.url.to_string(),
+            "the primary is saved in the options"
+        );
         assert!(k.ha_ring_info()[0].is_primary_cluster());
     }
 
@@ -5251,15 +6031,27 @@ mod connection_tests {
         let given = fake_server::start("127.0.0.211").await;
         let other = fake_server::start("127.0.0.212").await;
         let mut properties = cluster_properties("http://127.0.0.13:1", &[]);
-        properties.insert("conf.worker_http_server_urls_private".to_string(), address(&other));
+        properties.insert(
+            "conf.worker_http_server_urls_private".to_string(),
+            address(&other),
+        );
         *given.behavior.properties.lock() = properties;
 
-        let k = Kinetica::new(vec![given.url.to_string()], options()).await.expect("client");
+        let k = Kinetica::new(vec![given.url.to_string()], options())
+            .await
+            .expect("client");
 
-        assert_eq!(other.behavior.count("/show/system/status"), 1, "the later address was probed and answered");
+        assert_eq!(
+            other.behavior.count("/show/system/status"),
+            1,
+            "the later address was probed and answered"
+        );
         assert_eq!(k.url(), Some(given.url.clone()), "the given URL is kept");
         let hm = k.hm_url().unwrap();
-        assert_eq!((hm.host_str(), hm.port()), (Some("127.0.0.211"), Some(DEFAULT_HOST_MANAGER_PORT)));
+        assert_eq!(
+            (hm.host_str(), hm.port()),
+            (Some("127.0.0.211"), Some(DEFAULT_HOST_MANAGER_PORT))
+        );
         assert!(k.ha_ring_info()[0].is_multi_head_available());
         assert_eq!(k.options.primary_url, given.url.to_string());
     }
@@ -5278,9 +6070,15 @@ mod connection_tests {
         other_properties.insert("conf.ring_name".to_string(), "ring-b".to_string());
         *other.behavior.properties.lock() = other_properties;
 
-        let k = Kinetica::new(vec![given.url.to_string()], options()).await.expect("client");
+        let k = Kinetica::new(vec![given.url.to_string()], options())
+            .await
+            .expect("client");
 
-        assert_eq!(other.behavior.count("/show/system/properties"), 1, "its identity was read");
+        assert_eq!(
+            other.behavior.count("/show/system/properties"),
+            1,
+            "its identity was read"
+        );
         assert_eq!(k.url(), Some(given.url.clone()));
         assert!(!k.ha_ring_info()[0].is_multi_head_available());
     }
@@ -5298,7 +6096,9 @@ mod connection_tests {
         other_properties.insert("conf.ring_name".to_string(), "ring-b".to_string());
         *other.behavior.properties.lock() = other_properties;
 
-        let k = Kinetica::new(vec![head.url.to_string()], options()).await.expect("client");
+        let k = Kinetica::new(vec![head.url.to_string()], options())
+            .await
+            .expect("client");
         assert!(!k.probe_current_cluster_multi_head().await);
 
         // The same worker reporting the head's cluster answers
@@ -5311,7 +6111,10 @@ mod connection_tests {
     /// at the server, or multi-head off at the server.
     #[test]
     fn losing_multi_head_logs_why() {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let (causes, records) = crate::test_log::capture(|| {
             runtime.block_on(async {
                 let head = fake_server::start("127.0.0.246").await;
@@ -5320,7 +6123,9 @@ mod connection_tests {
                 available.insert("conf.ring_name".into(), "ring-a".into());
                 *head.behavior.properties.lock() = available.clone();
                 *worker.behavior.properties.lock() = available.clone();
-                let k = Kinetica::new(vec![head.url.to_string()], options()).await.expect("client");
+                let k = Kinetica::new(vec![head.url.to_string()], options())
+                    .await
+                    .expect("client");
 
                 // The worker answers for another cluster
                 let mut elsewhere = available.clone();
@@ -5331,12 +6136,17 @@ mod connection_tests {
                 off.insert("conf.enable_worker_http_servers".into(), "FALSE".into());
 
                 let mut causes = Vec::new();
-                for (head_lost, worker_lost) in
-                    [(available.clone(), elsewhere), (none_advertised, available.clone()), (off, available.clone())]
-                {
+                for (head_lost, worker_lost) in [
+                    (available.clone(), elsewhere),
+                    (none_advertised, available.clone()),
+                    (off, available.clone()),
+                ] {
                     *head.behavior.properties.lock() = available.clone();
                     *worker.behavior.properties.lock() = available.clone();
-                    assert!(k.probe_current_cluster_multi_head().await, "available again");
+                    assert!(
+                        k.probe_current_cluster_multi_head().await,
+                        "available again"
+                    );
                     *head.behavior.properties.lock() = head_lost;
                     *worker.behavior.properties.lock() = worker_lost;
                     causes.push(k.probe_current_cluster_multi_head().await);
@@ -5345,11 +6155,21 @@ mod connection_tests {
             })
         });
         assert_eq!(causes, [false, false, false]);
-        let warnings: Vec<&String> =
-            records.iter().filter(|(level, _)| *level == log::Level::Warn).map(|(_, message)| message).collect();
-        let lost: Vec<&&String> = warnings.iter().filter(|w| w.starts_with("Multi-head operations are not available")).collect();
+        let warnings: Vec<&String> = records
+            .iter()
+            .filter(|(level, _)| *level == log::Level::Warn)
+            .map(|(_, message)| message)
+            .collect();
+        let lost: Vec<&&String> = warnings
+            .iter()
+            .filter(|w| w.starts_with("Multi-head operations are not available"))
+            .collect();
         assert_eq!(lost.len(), 3, "{warnings:?}");
-        assert!(lost[0].contains(": its worker addresses are not reachable from this client.  "), "{}", lost[0]);
+        assert!(
+            lost[0].contains(": its worker addresses are not reachable from this client.  "),
+            "{}",
+            lost[0]
+        );
         assert!(
             lost[1].contains(
                 ": it advertises no worker rank addresses although multi-head is enabled at the server \
@@ -5358,7 +6178,11 @@ mod connection_tests {
             "{}",
             lost[1]
         );
-        assert!(lost[2].contains(": multi-head is off at the server.  "), "{}", lost[2]);
+        assert!(
+            lost[2].contains(": multi-head is off at the server.  "),
+            "{}",
+            lost[2]
+        );
     }
 
     /// The host manager address an operator published for the head's host is
@@ -5368,21 +6192,41 @@ mod connection_tests {
     async fn the_host_manager_url_is_the_published_one_or_on_the_reported_port() {
         let head = fake_server::start("127.0.0.217").await;
         let mut properties = cluster_properties(&address(&head), &[]);
-        properties.insert("conf.host0_host_manager_public_url".to_string(), "http://127.0.0.217:9400/hm".to_string());
+        properties.insert(
+            "conf.host0_host_manager_public_url".to_string(),
+            "http://127.0.0.217:9400/hm".to_string(),
+        );
         *head.behavior.properties.lock() = properties.clone();
-        let k = Kinetica::new(vec![head.url.to_string()], options()).await.expect("client");
-        assert_eq!(k.hm_url(), Some(Url::parse("http://127.0.0.217:9400/hm").unwrap()));
+        let k = Kinetica::new(vec![head.url.to_string()], options())
+            .await
+            .expect("client");
+        assert_eq!(
+            k.hm_url(),
+            Some(Url::parse("http://127.0.0.217:9400/hm").unwrap())
+        );
 
         properties.remove("conf.host0_host_manager_public_url");
         properties.insert("conf.hm_http_port".to_string(), "9555".to_string());
         *head.behavior.properties.lock() = properties;
-        let k = Kinetica::new(vec![head.url.to_string()], options()).await.expect("client");
-        assert_eq!(k.hm_url().unwrap().port(), Some(9555), "the server's port, the caller's being the default");
+        let k = Kinetica::new(vec![head.url.to_string()], options())
+            .await
+            .expect("client");
+        assert_eq!(
+            k.hm_url().unwrap().port(),
+            Some(9555),
+            "the server's port, the caller's being the default"
+        );
 
         let mut chosen = options();
         chosen.set_host_manager_port(9301);
-        let k = Kinetica::new(vec![head.url.to_string()], chosen).await.expect("client");
-        assert_eq!(k.hm_url().unwrap().port(), Some(9301), "the caller's port, chosen");
+        let k = Kinetica::new(vec![head.url.to_string()], chosen)
+            .await
+            .expect("client");
+        assert_eq!(
+            k.hm_url().unwrap().port(),
+            Some(9301),
+            "the caller's port, chosen"
+        );
     }
 
     /// The properties of a cluster in an HA ring, whose head rank advertises
@@ -5410,22 +6254,50 @@ mod connection_tests {
         *a.behavior.properties.lock() = ring_properties(a_advertised, &ring);
         *b.behavior.properties.lock() = ring_properties(&address(&b), &ring);
 
-        let k = Kinetica::new(vec![a.url.to_string()], options()).await.expect("client");
+        let k = Kinetica::new(vec![a.url.to_string()], options())
+            .await
+            .expect("client");
 
         let clusters = k.host_addresses();
-        assert_eq!(clusters.len(), 2, "A and its peer B, and no third: {clusters:?}");
+        assert_eq!(
+            clusters.len(),
+            2,
+            "A and its peer B, and no third: {clusters:?}"
+        );
         let (a_record, b_record) = (&clusters[0], &clusters[1]);
-        assert_eq!(a_record.active_head_node_url(), &a.url, "A is used through the given URL");
-        assert!(!a_record.is_multi_head_available(), "A is limited to its head node");
-        assert!(a_record.does_cluster_contain_node("127.0.0.242"), "A's advertised address is recorded");
-        assert!(a_record.does_cluster_contain_node("127.0.0.240"), "so is the address it was reached at");
-        assert!(b_record.does_cluster_contain_node("127.0.0.241"), "B is the peer: {b_record:?}");
+        assert_eq!(
+            a_record.active_head_node_url(),
+            &a.url,
+            "A is used through the given URL"
+        );
+        assert!(
+            !a_record.is_multi_head_available(),
+            "A is limited to its head node"
+        );
+        assert!(
+            a_record.does_cluster_contain_node("127.0.0.242"),
+            "A's advertised address is recorded"
+        );
+        assert!(
+            a_record.does_cluster_contain_node("127.0.0.240"),
+            "so is the address it was reached at"
+        );
+        assert!(
+            b_record.does_cluster_contain_node("127.0.0.241"),
+            "B is the peer: {b_record:?}"
+        );
         assert_eq!(k.url(), Some(a.url.clone()));
 
         // Given both, B's ring still names A by its advertised address
-        let k = Kinetica::new(vec![a.url.to_string(), b.url.to_string()], options()).await.expect("client");
+        let k = Kinetica::new(vec![a.url.to_string(), b.url.to_string()], options())
+            .await
+            .expect("client");
         let clusters = k.host_addresses();
-        assert_eq!(clusters.len(), 2, "given both, still no third: {clusters:?}");
+        assert_eq!(
+            clusters.len(),
+            2,
+            "given both, still no third: {clusters:?}"
+        );
     }
 
     #[tokio::test]
@@ -5435,9 +6307,14 @@ mod connection_tests {
 
         let mut options = options();
         options.set_hostname_regex(Some(r"127\.0\.0\.".to_string()));
-        let k = Kinetica::new(vec![given.url.to_string()], options).await.expect("client");
+        let k = Kinetica::new(vec![given.url.to_string()], options)
+            .await
+            .expect("client");
 
-        assert!(!k.is_auto_discovery_enabled(), "used directly, without discovery");
+        assert!(
+            !k.is_auto_discovery_enabled(),
+            "used directly, without discovery"
+        );
         assert_eq!(k.url(), Some(given.url.clone()));
     }
 
@@ -5448,7 +6325,10 @@ mod connection_tests {
 
         let mut options = options();
         options.set_hostname_regex(Some(r"192\.168\.".to_string()));
-        let err = Kinetica::new(vec![given.url.to_string()], options).await.err().expect("refused");
+        let err = Kinetica::new(vec![given.url.to_string()], options)
+            .await
+            .err()
+            .expect("refused");
 
         assert_eq!(
             err.to_string(),
@@ -5472,8 +6352,13 @@ mod connection_tests {
         );
         *head.behavior.properties.lock() = properties;
 
-        let k = Kinetica::new(vec![head.url.to_string()], options()).await.expect("client");
-        assert!(k.probe_current_cluster_multi_head().await, "every worker answered somewhere");
+        let k = Kinetica::new(vec![head.url.to_string()], options())
+            .await
+            .expect("client");
+        assert!(
+            k.probe_current_cluster_multi_head().await,
+            "every worker answered somewhere"
+        );
 
         let cluster = k.cluster_info().unwrap();
         assert_eq!(cluster.worker_rank_urls(), [Some(worker.url.clone())]);
@@ -5485,7 +6370,9 @@ mod connection_tests {
     #[tokio::test]
     async fn a_hung_worker_is_given_up_on_by_the_quick_check() {
         let head = fake_server::start("127.0.0.231").await;
-        let hung = tokio::net::TcpListener::bind("127.0.0.232:0").await.unwrap();
+        let hung = tokio::net::TcpListener::bind("127.0.0.232:0")
+            .await
+            .unwrap();
         let hung_url = format!("http://{}", hung.local_addr().unwrap());
         tokio::spawn(async move {
             let mut held = Vec::new();
@@ -5495,24 +6382,37 @@ mod connection_tests {
         });
         *head.behavior.properties.lock() = cluster_properties(&address(&head), &[&hung_url]);
 
-        let k = Kinetica::new(vec![head.url.to_string()], options()).await.expect("client");
-        assert_eq!(k.options.timeout, 0, "no request timeout");
-        let probed = tokio::time::timeout(std::time::Duration::from_secs(10), k.probe_current_cluster_multi_head())
+        let k = Kinetica::new(vec![head.url.to_string()], options())
             .await
-            .expect("the probe gave up on the hung worker");
+            .expect("client");
+        assert_eq!(k.options.timeout, 0, "no request timeout");
+        let probed = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            k.probe_current_cluster_multi_head(),
+        )
+        .await
+        .expect("the probe gave up on the hung worker");
         assert!(!probed);
     }
 
     #[tokio::test]
     async fn a_worker_answering_nowhere_keeps_its_first_address_and_costs_multi_head() {
         let head = fake_server::start("127.0.0.19").await;
-        *head.behavior.properties.lock() = cluster_properties(&address(&head), &["http://127.0.0.20:1,http://127.0.0.21:1"]);
+        *head.behavior.properties.lock() = cluster_properties(
+            &address(&head),
+            &["http://127.0.0.20:1,http://127.0.0.21:1"],
+        );
 
-        let k = Kinetica::new(vec![head.url.to_string()], options()).await.expect("client");
+        let k = Kinetica::new(vec![head.url.to_string()], options())
+            .await
+            .expect("client");
         assert!(!k.probe_current_cluster_multi_head().await);
 
         let cluster = k.cluster_info().unwrap();
-        assert_eq!(cluster.worker_rank_urls(), [Some(Url::parse("http://127.0.0.20:1").unwrap())]);
+        assert_eq!(
+            cluster.worker_rank_urls(),
+            [Some(Url::parse("http://127.0.0.20:1").unwrap())]
+        );
         assert!(!cluster.is_multi_head_available());
     }
 
@@ -5523,50 +6423,123 @@ mod connection_tests {
     async fn a_server_error_about_authentication_is_not_unauthorized() {
         let server = fake_server::start("127.0.0.233").await;
         *server.behavior.properties.lock() = cluster_properties(&address(&server), &[]);
-        let k = Kinetica::new(vec![server.url.to_string()], options()).await.expect("client");
+        let k = Kinetica::new(vec![server.url.to_string()], options())
+            .await
+            .expect("client");
 
         *server.behavior.handler.lock() = Some(Arc::new(|path: &str, _: &[u8]| {
-            path.ends_with("/show/system/status").then(|| Err("Authentication token expired (unauthorized)".to_string()))
+            path.ends_with("/show/system/status")
+                .then(|| Err("Authentication token expired (unauthorized)".to_string()))
         }));
-        assert_eq!(k.get_system_running_status(&server.url, false).await.unwrap(), (false, None));
+        assert_eq!(
+            k.get_system_running_status(&server.url, false)
+                .await
+                .unwrap(),
+            (false, None)
+        );
     }
 
     #[tokio::test]
     async fn a_system_is_running_only_when_its_status_says_exactly_running() {
         let server = fake_server::start("127.0.0.22").await;
         *server.behavior.properties.lock() = cluster_properties(&address(&server), &[]);
-        let k = Kinetica::new(vec![server.url.to_string()], options()).await.expect("client");
+        let k = Kinetica::new(vec![server.url.to_string()], options())
+            .await
+            .expect("client");
 
         let status = |pairs: &[(&str, &str)]| {
-            pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect::<HashMap<_, _>>()
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect::<HashMap<_, _>>()
         };
         for (map, expected) in [
-            (status(&[("system", r#"{"status":"running"}"#)]), (true, None)),
-            (status(&[("system", r#"{"status":"RUNNING"}"#)]), (false, None)),
+            (
+                status(&[("system", r#"{"status":"running"}"#)]),
+                (true, None),
+            ),
+            (
+                status(&[("system", r#"{"status":"RUNNING"}"#)]),
+                (false, None),
+            ),
             (status(&[("status", "running")]), (false, None)),
             (status(&[("system", "not json")]), (false, None)),
             (
-                status(&[("system", r#"{"status":"running"}"#), ("ha_status", r#"{"drained":"draining"}"#)]),
+                status(&[
+                    ("system", r#"{"status":"running"}"#),
+                    ("ha_status", r#"{"drained":"draining"}"#),
+                ]),
                 (true, Some("draining".to_string())),
             ),
-            (status(&[("system", r#"{"status":"running"}"#), ("ha_status", "not json")]), (false, None)),
+            (
+                status(&[
+                    ("system", r#"{"status":"running"}"#),
+                    ("ha_status", "not json"),
+                ]),
+                (false, None),
+            ),
         ] {
             *server.behavior.status.lock() = Some(map.clone());
-            assert_eq!(k.get_system_running_status(&server.url, false).await.unwrap(), expected, "{map:?}");
+            assert_eq!(
+                k.get_system_running_status(&server.url, false)
+                    .await
+                    .unwrap(),
+                expected,
+                "{map:?}"
+            );
         }
 
         // Running, but draining its HA queue, is not usable
-        *server.behavior.status.lock() =
-            Some(status(&[("system", r#"{"status":"running"}"#), ("ha_status", r#"{"drained":"draining"}"#)]));
+        *server.behavior.status.lock() = Some(status(&[
+            ("system", r#"{"status":"running"}"#),
+            ("ha_status", r#"{"drained":"draining"}"#),
+        ]));
         assert!(!k.is_cluster_usable(&server.url, true).await);
     }
 
+    // With auto-discovery off, a cluster is not probed: the connection's
+    // choice is that multi-head is used nowhere on the ring, and acquiring
+    // addresses would turn it on against that choice.
     #[tokio::test]
-    async fn a_cluster_is_probed_once_per_arrival_and_again_only_when_its_topology_may_have_moved() {
+    async fn a_connection_without_auto_discovery_does_not_probe_a_cluster() {
+        let head = fake_server::start("127.0.0.33").await;
+        let worker = fake_server::start("127.0.0.34").await;
+        *head.behavior.properties.lock() =
+            cluster_properties(&address(&head), &[&address(&worker)]);
+        let mut options = options();
+        options.set_disable_auto_discovery(true);
+        let k = Kinetica::new(vec![head.url.to_string()], options)
+            .await
+            .expect("client");
+        let reads = head.behavior.count("/show/system/properties");
+
+        let snapshot = k.acquire_multi_head_snapshot(false).await.unwrap();
+        assert_eq!(
+            head.behavior.count("/show/system/properties"),
+            reads,
+            "no probe"
+        );
+        assert!(!k.cluster_info().unwrap().is_probe_owed(), "and none owed");
+        assert!(!snapshot.is_multi_head_available());
+        assert!(snapshot.worker_rank_urls().is_empty());
+        assert!(!k.probe_current_cluster_multi_head().await);
+        assert_eq!(
+            head.behavior.count("/show/system/properties"),
+            reads,
+            "not even when asked outright"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cluster_is_probed_once_per_arrival_and_again_only_when_its_topology_may_have_moved()
+    {
         let head = fake_server::start("127.0.0.25").await;
         let worker = fake_server::start("127.0.0.26").await;
-        *head.behavior.properties.lock() = cluster_properties(&address(&head), &[&address(&worker)]);
-        let k = Kinetica::new(vec![head.url.to_string()], options()).await.expect("client");
+        *head.behavior.properties.lock() =
+            cluster_properties(&address(&head), &[&address(&worker)]);
+        let k = Kinetica::new(vec![head.url.to_string()], options())
+            .await
+            .expect("client");
         let properties_reads = || head.behavior.count("/show/system/properties");
 
         // The arrival at construction owes a probe; the first ask performs it
@@ -5580,21 +6553,37 @@ mod connection_tests {
 
         // Asking again is answered from what the connection holds
         let second = k.acquire_multi_head_snapshot(false).await.unwrap();
-        assert_eq!(properties_reads(), before + 1, "no second probe for the same arrival");
+        assert_eq!(
+            properties_reads(),
+            before + 1,
+            "no second probe for the same arrival"
+        );
         assert!(Arc::ptr_eq(&first, &second), "the same answer");
 
         // A possible topology change re-probes, and publishes a new answer
         let third = k.acquire_multi_head_snapshot(true).await.unwrap();
         assert_eq!(properties_reads(), before + 2);
-        assert!(!Arc::ptr_eq(&second, &third), "a re-probe is a change, even with the same addresses");
+        assert!(
+            !Arc::ptr_eq(&second, &third),
+            "a re-probe is a change, even with the same addresses"
+        );
         assert_eq!(third.worker_rank_urls(), second.worker_rank_urls());
     }
 
     #[test]
     fn a_bare_cluster_behind_httpd_reaches_its_host_manager_on_the_head_nodes_port() {
-        let proxied = ClusterAddressInfo::with_host_manager_port(Url::parse("https://h:8082/gpudb-0").unwrap(), 9300).unwrap();
-        assert_eq!(proxied.host_manager_url().as_str(), "https://h:8082/gpudb-host-manager");
-        let direct = ClusterAddressInfo::with_host_manager_port(Url::parse("http://h:9191").unwrap(), 9300).unwrap();
+        let proxied = ClusterAddressInfo::with_host_manager_port(
+            Url::parse("https://h:8082/gpudb-0").unwrap(),
+            9300,
+        )
+        .unwrap();
+        assert_eq!(
+            proxied.host_manager_url().as_str(),
+            "https://h:8082/gpudb-host-manager"
+        );
+        let direct =
+            ClusterAddressInfo::with_host_manager_port(Url::parse("http://h:9191").unwrap(), 9300)
+                .unwrap();
         assert_eq!(direct.host_manager_url().as_str(), "http://h:9300/");
     }
 
@@ -5602,16 +6591,23 @@ mod connection_tests {
     // manager is on the host manager port, behind httpd or not.
     #[tokio::test]
     async fn a_trailing_slash_is_no_path_to_the_host_manager() {
-        let bare = ClusterAddressInfo::with_host_manager_port(Url::parse("http://h:9191/").unwrap(), 9300).unwrap();
+        let bare =
+            ClusterAddressInfo::with_host_manager_port(Url::parse("http://h:9191/").unwrap(), 9300)
+                .unwrap();
         assert_eq!(bare.host_manager_url().as_str(), "http://h:9300/");
 
         let server = fake_server::start("127.0.0.25").await;
         let mut properties = cluster_properties(&address(&server), &[]);
         properties.insert("conf.enable_httpd_proxy".to_string(), "TRUE".to_string());
         *server.behavior.properties.lock() = properties;
-        let k = Kinetica::new(vec![format!("{}/", address(&server))], options()).await.expect("client");
+        let k = Kinetica::new(vec![format!("{}/", address(&server))], options())
+            .await
+            .expect("client");
         let host_manager_url = k.hm_url().unwrap();
-        assert_eq!((host_manager_url.port(), host_manager_url.path()), (Some(9300), "/"));
+        assert_eq!(
+            (host_manager_url.port(), host_manager_url.path()),
+            (Some(9300), "/")
+        );
     }
 }
 
@@ -5626,7 +6622,11 @@ mod session_tests {
 
     fn options() -> KineticaOptions {
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0).set_username("u").set_password("p");
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0)
+            .set_username("u")
+            .set_password("p");
         options
     }
 
@@ -5634,48 +6634,69 @@ mod session_tests {
     fn header(head: &str, name: &str) -> Option<String> {
         head.lines().find_map(|line| {
             let (key, value) = line.split_once(':')?;
-            key.eq_ignore_ascii_case(name).then(|| value.trim().to_string())
+            key.eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_string())
         })
     }
 
     /// A server answering `/has/table` with `info`, and `/drop/session` with
     /// `drop_reply`, recording the session ID of each drop it is sent.
-    fn serve(server: &fake_server::FakeServer, info: &'static [(&'static str, &'static str)], drop_reply: Result<(), &'static str>) -> Arc<parking_lot::Mutex<Vec<String>>> {
+    fn serve(
+        server: &fake_server::FakeServer,
+        info: &'static [(&'static str, &'static str)],
+        drop_reply: Result<(), &'static str>,
+    ) -> Arc<parking_lot::Mutex<Vec<String>>> {
         let drops: Arc<parking_lot::Mutex<Vec<String>>> = Default::default();
         let log = drops.clone();
         // Weak, as the behavior holds this handler
         let behavior = Arc::downgrade(&server.behavior);
-        *server.behavior.handler.lock() = Some(Arc::new(move |path: &str, body: &[u8]| match path {
-            "/has/table" => Some(Ok(encode(
-                &crate::generated::HAS_TABLE_RESPONSE_SCHEMA,
-                &HasTableResponse {
-                    table_name: "t".into(),
-                    table_exists: true,
-                    info: info.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect(),
-                },
-            ))),
-            "/drop/session" => {
-                let _: DropSessionRequest =
-                    serde_avro_fast::from_datum_slice(body, &crate::generated::DROP_SESSION_REQUEST_SCHEMA).unwrap();
-                // The session to drop is named by the request's header
-                let behavior = behavior.upgrade().expect("the server is running");
-                let session_id = header(&behavior.heads.lock()["/drop/session"], "X-Kinetica-Session").unwrap_or_default();
-                log.lock().push(session_id.clone());
-                Some(drop_reply.map_err(str::to_string).map(|()| {
-                    encode(
-                        &crate::generated::DROP_SESSION_RESPONSE_SCHEMA,
-                        &DropSessionResponse { session_id, info: HashMap::new() },
+        *server.behavior.handler.lock() =
+            Some(Arc::new(move |path: &str, body: &[u8]| match path {
+                "/has/table" => Some(Ok(encode(
+                    &crate::generated::HAS_TABLE_RESPONSE_SCHEMA,
+                    &HasTableResponse {
+                        table_name: "t".into(),
+                        table_exists: true,
+                        info: info
+                            .iter()
+                            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                            .collect(),
+                    },
+                ))),
+                "/drop/session" => {
+                    let _: DropSessionRequest = serde_avro_fast::from_datum_slice(
+                        body,
+                        &crate::generated::DROP_SESSION_REQUEST_SCHEMA,
                     )
-                }))
-            }
-            _ => None,
-        }));
+                    .unwrap();
+                    // The session to drop is named by the request's header
+                    let behavior = behavior.upgrade().expect("the server is running");
+                    let session_id = header(
+                        &behavior.heads.lock()["/drop/session"],
+                        "X-Kinetica-Session",
+                    )
+                    .unwrap_or_default();
+                    log.lock().push(session_id.clone());
+                    Some(drop_reply.map_err(str::to_string).map(|()| {
+                        encode(
+                            &crate::generated::DROP_SESSION_RESPONSE_SCHEMA,
+                            &DropSessionResponse {
+                                session_id,
+                                info: HashMap::new(),
+                            },
+                        )
+                    }))
+                }
+                _ => None,
+            }));
         drops
     }
 
     async fn connect(server: &fake_server::FakeServer) -> Kinetica {
         *server.behavior.properties.lock() = cluster_properties(&address(server), &[]);
-        Kinetica::new(vec![server.url.to_string()], options()).await.expect("client")
+        Kinetica::new(vec![server.url.to_string()], options())
+            .await
+            .expect("client")
     }
 
     #[tokio::test]
@@ -5685,26 +6706,51 @@ mod session_tests {
         let k = connect(&server).await;
         let other = connect(&server).await;
 
-        let head = server.behavior.heads.lock().get("/show/system/properties").cloned().unwrap();
+        let head = server
+            .behavior
+            .heads
+            .lock()
+            .get("/show/system/properties")
+            .cloned()
+            .unwrap();
         let id = header(&head, "X-Kinetica-Session").expect("sent");
         assert_eq!(id, other.session.id, "the last connection's");
         assert_ne!(k.session.id, other.session.id, "one session per connection");
         assert!(uuid::Uuid::parse_str(&k.session.id).is_ok());
 
         // After the caller's headers, and before the group and authorization
-        let position = |name: &str| head.find(&format!("\n{name}:")).or_else(|| head.find(&format!("\n{}:", name.to_lowercase())));
+        let position = |name: &str| {
+            head.find(&format!("\n{name}:"))
+                .or_else(|| head.find(&format!("\n{}:", name.to_lowercase())))
+        };
         let session = position("X-Kinetica-Session").unwrap();
-        assert!(position("X-Kinetica-Client").unwrap() < session && session < position("Authorization").unwrap(), "{head}");
+        assert!(
+            position("X-Kinetica-Client").unwrap() < session
+                && session < position("Authorization").unwrap(),
+            "{head}"
+        );
         // No User-Agent unless the caller sets one: the HTTP client sends none
         assert_eq!(position("User-Agent"), None, "{head}");
 
         // On every request, the ping included
         k.has_table("t".into()).await.unwrap();
-        let head = server.behavior.heads.lock().get("/has/table").cloned().unwrap();
-        assert_eq!(header(&head, "X-Kinetica-Session").as_deref(), Some(k.session.id.as_str()));
+        let head = server
+            .behavior
+            .heads
+            .lock()
+            .get("/has/table")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            header(&head, "X-Kinetica-Session").as_deref(),
+            Some(k.session.id.as_str())
+        );
         k.ping(&server.url).await;
         let head = server.behavior.heads.lock().get("/").cloned().unwrap();
-        assert_eq!(header(&head, "X-Kinetica-Session").as_deref(), Some(k.session.id.as_str()));
+        assert_eq!(
+            header(&head, "X-Kinetica-Session").as_deref(),
+            Some(k.session.id.as_str())
+        );
     }
 
     #[tokio::test]
@@ -5713,12 +6759,25 @@ mod session_tests {
         *server.behavior.properties.lock() = cluster_properties(&address(&server), &[]);
         let mut options = options();
         options.add_http_header("X-Kinetica-Session", "mine");
-        let k = Kinetica::new(vec![server.url.to_string()], options).await.expect("client");
+        let k = Kinetica::new(vec![server.url.to_string()], options)
+            .await
+            .expect("client");
 
-        let head = server.behavior.heads.lock().get("/show/system/properties").cloned().unwrap();
-        assert_eq!(header(&head, "X-Kinetica-Session").as_deref(), Some(k.session.id.as_str()));
+        let head = server
+            .behavior
+            .heads
+            .lock()
+            .get("/show/system/properties")
+            .cloned()
+            .unwrap();
         assert_eq!(
-            k.add_http_header("X-Kinetica-Session", "x").unwrap_err().to_string(),
+            header(&head, "X-Kinetica-Session").as_deref(),
+            Some(k.session.id.as_str())
+        );
+        assert_eq!(
+            k.add_http_header("X-Kinetica-Session", "x")
+                .unwrap_err()
+                .to_string(),
             "API error: Not allowed to change protected header: X-Kinetica-Session"
         );
         assert!(k.remove_http_header("X-Kinetica-Session").is_err());
@@ -5737,22 +6796,46 @@ mod session_tests {
         k.close().await;
         k.close().await;
 
-        assert_eq!(*drops.lock(), std::slice::from_ref(&k.session.id), "dropped once");
-        let head = server.behavior.heads.lock().get("/drop/session").cloned().unwrap();
-        assert_eq!(header(&head, "X-Kinetica-Session").as_deref(), Some(k.session.id.as_str()));
+        assert_eq!(
+            *drops.lock(),
+            std::slice::from_ref(&k.session.id),
+            "dropped once"
+        );
+        let head = server
+            .behavior
+            .heads
+            .lock()
+            .get("/drop/session")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            header(&head, "X-Kinetica-Session").as_deref(),
+            Some(k.session.id.as_str())
+        );
         assert!(k.is_closed());
 
         let err = k.has_table("t".into()).await.unwrap_err();
         assert_eq!(
             err.message(),
-            format!("Cannot submit a request to {}has/table: the connection has been closed", server.url)
+            format!(
+                "Cannot submit a request to {}has/table: the connection has been closed",
+                server.url
+            )
         );
-        assert_eq!(server.behavior.count("/has/table"), 1, "nothing sent after closing");
+        assert_eq!(
+            server.behavior.count("/has/table"),
+            1,
+            "nothing sent after closing"
+        );
     }
 
     #[tokio::test]
     async fn a_session_never_reported_used_is_not_dropped() {
-        for info in [&[][..], &[("session_id_used", "false")][..], &[("session_id_used", "TRUE")][..]] {
+        for info in [
+            &[][..],
+            &[("session_id_used", "false")][..],
+            &[("session_id_used", "TRUE")][..],
+        ] {
             let server = fake_server::start("127.0.0.224").await;
             let drops = serve(&server, info, Ok(()));
             let k = connect(&server).await;
@@ -5768,7 +6851,11 @@ mod session_tests {
     #[tokio::test]
     async fn a_failed_drop_still_closes_the_connection() {
         let server = fake_server::start("127.0.0.225").await;
-        let drops = serve(&server, &[("session_id_used", "true")], Err("Unknown URI: /drop/session"));
+        let drops = serve(
+            &server,
+            &[("session_id_used", "true")],
+            Err("Unknown URI: /drop/session"),
+        );
         let k = connect(&server).await;
 
         k.has_table("t".into()).await.unwrap();
@@ -5781,7 +6868,9 @@ mod session_tests {
         *server.behavior.properties.lock() = cluster_properties(&address(server), &[]);
         let mut options = options();
         options.set_session_id(Some(session_id));
-        Kinetica::new(vec![server.url.to_string()], options).await.expect("client")
+        Kinetica::new(vec![server.url.to_string()], options)
+            .await
+            .expect("client")
     }
 
     /// A session the caller names is shared by the connections given it, and
@@ -5796,8 +6885,17 @@ mod session_tests {
 
         for connection in [&k, &other] {
             connection.has_table("t".into()).await.unwrap();
-            let head = server.behavior.heads.lock().get("/has/table").cloned().unwrap();
-            assert_eq!(header(&head, "X-Kinetica-Session").as_deref(), Some("shared"));
+            let head = server
+                .behavior
+                .heads
+                .lock()
+                .get("/has/table")
+                .cloned()
+                .unwrap();
+            assert_eq!(
+                header(&head, "X-Kinetica-Session").as_deref(),
+                Some("shared")
+            );
             assert!(!connection.session.is_armed());
         }
 
@@ -5852,9 +6950,21 @@ mod session_tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(*drops.lock(), std::slice::from_ref(&id));
-        let head = server.behavior.heads.lock().get("/drop/session").cloned().unwrap();
-        assert_eq!(header(&head, "X-Kinetica-Session").as_deref(), Some(id.as_str()));
-        assert_eq!(header(&head, "Content-type").as_deref(), Some("application/octet-stream"));
+        let head = server
+            .behavior
+            .heads
+            .lock()
+            .get("/drop/session")
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            header(&head, "X-Kinetica-Session").as_deref(),
+            Some(id.as_str())
+        );
+        assert_eq!(
+            header(&head, "Content-type").as_deref(),
+            Some("application/octet-stream")
+        );
 
         // Never armed, nothing is sent
         let quiet = fake_server::start("127.0.0.227").await;
@@ -5877,20 +6987,49 @@ mod session_tests {
             info: HashMap<String, String>,
         }
         let payload = |data: &str, info: &[(&str, &str)]| {
-            encode(&schema, &R { data: data.to_string(), info: info.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() })
+            encode(
+                &schema,
+                &R {
+                    data: data.to_string(),
+                    info: info
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                },
+            )
         };
 
-        assert!(reports_session_used(&payload("", &[("session_id_used", "true")]), &schema));
-        assert!(!reports_session_used(&payload("session_id_used", &[]), &schema), "in the data, not the info");
-        assert!(!reports_session_used(&payload("", &[("session_id_used", "yes")]), &schema));
+        assert!(reports_session_used(
+            &payload("", &[("session_id_used", "true")]),
+            &schema
+        ));
+        assert!(
+            !reports_session_used(&payload("session_id_used", &[]), &schema),
+            "in the data, not the info"
+        );
+        assert!(!reports_session_used(
+            &payload("", &[("session_id_used", "yes")]),
+            &schema
+        ));
         assert!(!reports_session_used(&payload("", &[]), &schema));
 
         // A response with no info map reports nothing
-        let bare = FastSchema::from_str(r#"{"type":"record","name":"r","fields":[{"name":"data","type":"string"}]}"#).unwrap();
+        let bare = FastSchema::from_str(
+            r#"{"type":"record","name":"r","fields":[{"name":"data","type":"string"}]}"#,
+        )
+        .unwrap();
         #[derive(serde::Serialize)]
         struct Bare {
             data: String,
         }
-        assert!(!reports_session_used(&encode(&bare, &Bare { data: "session_id_used".into() }), &bare));
+        assert!(!reports_session_used(
+            &encode(
+                &bare,
+                &Bare {
+                    data: "session_id_used".into()
+                }
+            ),
+            &bare
+        ));
     }
 }

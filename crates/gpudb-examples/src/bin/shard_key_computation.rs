@@ -38,7 +38,7 @@
 
 use gpudb_api::{
     record_key::RecordKey,
-    record_key_builder::{RecordKeyBuilder, KineticaType, Column},
+    record_key_builder::{Column, KineticaType, RecordKeyBuilder},
 };
 use std::collections::HashMap;
 
@@ -65,8 +65,8 @@ struct AllTypesRecord {
     pub ipv4_val: String,
     pub uuid_val: String,
     pub ulong_val: String,
-    pub decimal_small: String,  // precision <= 18
-    pub decimal_large: String,  // precision > 18
+    pub decimal_small: String, // precision <= 18
+    pub decimal_large: String, // precision > 18
 }
 
 impl AllTypesRecord {
@@ -103,47 +103,101 @@ fn create_all_types_schema() -> KineticaType {
     KineticaType {
         columns: vec![
             // Primitive types - using Kinetica-specific data_type values
-            Column { name: "id".to_string(), data_type: "int".to_string(),
-                     properties: vec!["primary_key".to_string(), "shard_key".to_string()] },
-            Column { name: "long_val".to_string(), data_type: "long".to_string(),
-                     properties: vec!["shard_key".to_string()] },
-            Column { name: "float_val".to_string(), data_type: "float".to_string(),
-                     properties: vec!["shard_key".to_string()] },
-            Column { name: "double_val".to_string(), data_type: "double".to_string(),
-                     properties: vec!["shard_key".to_string()] },
-            Column { name: "bool_val".to_string(), data_type: "boolean".to_string(),
-                     properties: vec!["shard_key".to_string()] },
-            Column { name: "int8_val".to_string(), data_type: "int8".to_string(),
-                     properties: vec!["shard_key".to_string()] },
-            Column { name: "int16_val".to_string(), data_type: "int16".to_string(),
-                     properties: vec!["shard_key".to_string()] },
+            Column {
+                name: "id".to_string(),
+                data_type: "int".to_string(),
+                properties: vec!["primary_key".to_string(), "shard_key".to_string()],
+            },
+            Column {
+                name: "long_val".to_string(),
+                data_type: "long".to_string(),
+                properties: vec!["shard_key".to_string()],
+            },
+            Column {
+                name: "float_val".to_string(),
+                data_type: "float".to_string(),
+                properties: vec!["shard_key".to_string()],
+            },
+            Column {
+                name: "double_val".to_string(),
+                data_type: "double".to_string(),
+                properties: vec!["shard_key".to_string()],
+            },
+            Column {
+                name: "bool_val".to_string(),
+                data_type: "boolean".to_string(),
+                properties: vec!["shard_key".to_string()],
+            },
+            Column {
+                name: "int8_val".to_string(),
+                data_type: "int8".to_string(),
+                properties: vec!["shard_key".to_string()],
+            },
+            Column {
+                name: "int16_val".to_string(),
+                data_type: "int16".to_string(),
+                properties: vec!["shard_key".to_string()],
+            },
             // String types
-            Column { name: "string_val".to_string(), data_type: "string".to_string(),
-                     properties: vec!["shard_key".to_string()] },
-            Column { name: "char_val".to_string(), data_type: "string".to_string(),
-                     properties: vec!["char16".to_string(), "shard_key".to_string()] },
+            Column {
+                name: "string_val".to_string(),
+                data_type: "string".to_string(),
+                properties: vec!["shard_key".to_string()],
+            },
+            Column {
+                name: "char_val".to_string(),
+                data_type: "string".to_string(),
+                properties: vec!["char16".to_string(), "shard_key".to_string()],
+            },
             // Date/Time types
-            Column { name: "date_val".to_string(), data_type: "date".to_string(),
-                     properties: vec!["shard_key".to_string()] },
-            Column { name: "datetime_val".to_string(), data_type: "datetime".to_string(),
-                     properties: vec!["shard_key".to_string()] },
-            Column { name: "time_val".to_string(), data_type: "time".to_string(),
-                     properties: vec!["shard_key".to_string()] },
-            Column { name: "timestamp_val".to_string(), data_type: "timestamp".to_string(),
-                     properties: vec!["shard_key".to_string()] },
+            Column {
+                name: "date_val".to_string(),
+                data_type: "date".to_string(),
+                properties: vec!["shard_key".to_string()],
+            },
+            Column {
+                name: "datetime_val".to_string(),
+                data_type: "datetime".to_string(),
+                properties: vec!["shard_key".to_string()],
+            },
+            Column {
+                name: "time_val".to_string(),
+                data_type: "time".to_string(),
+                properties: vec!["shard_key".to_string()],
+            },
+            Column {
+                name: "timestamp_val".to_string(),
+                data_type: "timestamp".to_string(),
+                properties: vec!["shard_key".to_string()],
+            },
             // Special types
-            Column { name: "ipv4_val".to_string(), data_type: "ipv4".to_string(),
-                     properties: vec!["shard_key".to_string()] },
-            Column { name: "uuid_val".to_string(), data_type: "uuid".to_string(),
-                     properties: vec!["shard_key".to_string()] },
-            Column { name: "ulong_val".to_string(), data_type: "ulong".to_string(),
-                     properties: vec!["shard_key".to_string()] },
+            Column {
+                name: "ipv4_val".to_string(),
+                data_type: "ipv4".to_string(),
+                properties: vec!["shard_key".to_string()],
+            },
+            Column {
+                name: "uuid_val".to_string(),
+                data_type: "uuid".to_string(),
+                properties: vec!["shard_key".to_string()],
+            },
+            Column {
+                name: "ulong_val".to_string(),
+                data_type: "ulong".to_string(),
+                properties: vec!["shard_key".to_string()],
+            },
             // Decimal with precision <= 18 (8 bytes)
-            Column { name: "decimal_small".to_string(), data_type: "decimal".to_string(),
-                     properties: vec!["decimal(18,4)".to_string(), "shard_key".to_string()] },
+            Column {
+                name: "decimal_small".to_string(),
+                data_type: "decimal".to_string(),
+                properties: vec!["decimal(18,4)".to_string(), "shard_key".to_string()],
+            },
             // Decimal with precision > 18 (12 bytes)
-            Column { name: "decimal_large".to_string(), data_type: "decimal".to_string(),
-                     properties: vec!["decimal(38,10)".to_string(), "shard_key".to_string()] },
+            Column {
+                name: "decimal_large".to_string(),
+                data_type: "decimal".to_string(),
+                properties: vec!["decimal(38,10)".to_string(), "shard_key".to_string()],
+            },
         ],
     }
 }
@@ -208,9 +262,14 @@ fn main() {
     // Display configuration
     println!("=== RecordKeyBuilder Configuration ===\n");
     println!("Number of shard columns: {}", builder.shard_indices.len());
-    println!("Shard column names: {:?}", builder.shard_indices.iter()
-        .map(|&i| &ktype.columns[i].name)
-        .collect::<Vec<_>>());
+    println!(
+        "Shard column names: {:?}",
+        builder
+            .shard_indices
+            .iter()
+            .map(|&i| &ktype.columns[i].name)
+            .collect::<Vec<_>>()
+    );
     println!("Shard column types: {:?}", builder.shard_types);
     println!("Total buffer size: {} bytes", builder.buffer_size);
     println!();
@@ -257,20 +316,34 @@ fn main() {
         if let Some(key) = builder.build_from_map(&routing_map) {
             println!("Record {i}:");
             println!("  Input values:");
-            println!("    Primitives: id={}, long={}, float={:.2}, double={:.6}",
-                     record.id, record.long_val, record.float_val, record.double_val);
-            println!("    Primitives: bool={}, int8={}, int16={}",
-                     record.bool_val, record.int8_val, record.int16_val);
-            println!("    Strings:    string='{}', char='{}'",
-                     record.string_val, record.char_val);
-            println!("    Date/Time:  date='{}', time='{}'",
-                     record.date_val, record.time_val);
-            println!("    Date/Time:  datetime='{}', timestamp={}",
-                     record.datetime_val, record.timestamp_val);
-            println!("    Special:    ipv4='{}', uuid='{}'",
-                     record.ipv4_val, record.uuid_val);
-            println!("    Special:    ulong='{}', decimal_sm='{}', decimal_lg='{}'",
-                     record.ulong_val, record.decimal_small, record.decimal_large);
+            println!(
+                "    Primitives: id={}, long={}, float={:.2}, double={:.6}",
+                record.id, record.long_val, record.float_val, record.double_val
+            );
+            println!(
+                "    Primitives: bool={}, int8={}, int16={}",
+                record.bool_val, record.int8_val, record.int16_val
+            );
+            println!(
+                "    Strings:    string='{}', char='{}'",
+                record.string_val, record.char_val
+            );
+            println!(
+                "    Date/Time:  date='{}', time='{}'",
+                record.date_val, record.time_val
+            );
+            println!(
+                "    Date/Time:  datetime='{}', timestamp={}",
+                record.datetime_val, record.timestamp_val
+            );
+            println!(
+                "    Special:    ipv4='{}', uuid='{}'",
+                record.ipv4_val, record.uuid_val
+            );
+            println!(
+                "    Special:    ulong='{}', decimal_sm='{}', decimal_lg='{}'",
+                record.ulong_val, record.decimal_small, record.decimal_large
+            );
             println!();
             println!("  Output:");
             println!("    Routing hash: 0x{:016X}", key.routing_hash());
@@ -303,7 +376,11 @@ fn main() {
             }
         }
 
-        println!("Distribution across {} shards ({} records):", num_shards, records.len());
+        println!(
+            "Distribution across {} shards ({} records):",
+            num_shards,
+            records.len()
+        );
 
         let expected = records.len() / num_shards as usize;
         let mut min_count = usize::MAX;
@@ -326,8 +403,13 @@ fn main() {
                 let count = *distribution.get(&shard).unwrap_or(&0);
                 let pct = (count as f64 / records.len() as f64) * 100.0;
                 let bar_len = (pct / 2.0) as usize;
-                println!("    Shard {}: {:>4} ({:>5.2}%) {}",
-                         shard, count, pct, "#".repeat(bar_len));
+                println!(
+                    "    Shard {}: {:>4} ({:>5.2}%) {}",
+                    shard,
+                    count,
+                    pct,
+                    "#".repeat(bar_len)
+                );
             }
         }
         println!();
@@ -516,7 +598,7 @@ fn demonstrate_time_encoding() {
 fn demonstrate_timestamp_encoding() {
     println!("TIMESTAMP encoding (8 bytes, packed from millis):");
     let mut key = RecordKey::new(8);
-    key.push_timestamp(1718456645123);  // 2024-06-15 14:30:45.123 UTC
+    key.push_timestamp(1718456645123); // 2024-06-15 14:30:45.123 UTC
     key.compute_hashes();
     println!("  Value: 1718456645123 (ms since epoch)");
     println!("  Packed: Same as datetime encoding");
@@ -543,10 +625,14 @@ fn demonstrate_uuid_encoding() {
 fn demonstrate_ulong_encoding() {
     println!("ULONG encoding (8 bytes, little-endian):");
     let mut key = RecordKey::new(8);
-    key.push_ulong("9223372036854775808").expect("a valid unsigned long"); // 2^63
+    key.push_ulong("9223372036854775808")
+        .expect("a valid unsigned long"); // 2^63
     key.compute_hashes();
     println!("  Value: \"9223372036854775808\" (2^63)");
-    println!("  Bytes: {:02X?} (little-endian, like every number in the key)", key.bytes());
+    println!(
+        "  Bytes: {:02X?} (little-endian, like every number in the key)",
+        key.bytes()
+    );
     println!("  Hash:  0x{:016X}\n", key.routing_hash());
 }
 

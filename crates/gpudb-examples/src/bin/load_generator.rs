@@ -37,19 +37,19 @@
 //! cargo run -p gpudb-examples --bin load_generator --release
 //! ```
 
-use gpudb_api::{
-    avro_schema, AvroSchemaBuilder, KineticaRecord, KineticaError, TypePropertiesBuilder,
-    Kinetica, BulkInserter, ShardKeyExtractor, ShardKeyValues,
-    CreateTableRequest, CreateTypeRequest, ExecuteSqlRequest, CreateSchemaRequest, HasTableRequest,
-};
-use smallvec::smallvec;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
-use std::time::{Duration, Instant};
-use std::env;
-use tokio::sync::Barrier;
 use chrono::{Local, Utc};
+use gpudb_api::{
+    avro_schema, AvroSchemaBuilder, BulkInserter, CreateSchemaRequest, CreateTableRequest,
+    CreateTypeRequest, ExecuteSqlRequest, HasTableRequest, Kinetica, KineticaError, KineticaRecord,
+    ShardKeyExtractor, ShardKeyValues, TypePropertiesBuilder,
+};
 use rand::Rng;
+use smallvec::smallvec;
+use std::env;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Barrier;
 
 // ============================================================================
 // Record Schemas
@@ -70,8 +70,8 @@ struct IngestRecord {
 
 /// Custom serde for Arc<[u8]> to serialize as bytes
 mod arc_bytes_serde {
-    use std::sync::Arc;
     use serde::{Deserialize, Deserializer, Serializer};
+    use std::sync::Arc;
 
     pub fn serialize<S>(data: &Arc<[u8]>, serializer: S) -> Result<S::Ok, S::Error>
     where
@@ -98,12 +98,10 @@ impl ShardKeyExtractor for IngestRecord {
 
 impl KineticaRecord for IngestRecord {
     fn avro_schema(&self) -> &'static str {
-        avro_schema!(
-            AvroSchemaBuilder::new("IngestRecord")
-                .long_field("timestampMillis")
-                .int_field("source")
-                .bytes_field("payload")
-        )
+        avro_schema!(AvroSchemaBuilder::new("IngestRecord")
+            .long_field("timestampMillis")
+            .int_field("source")
+            .bytes_field("payload"))
     }
 
     fn type_properties() -> std::collections::HashMap<String, Vec<String>> {
@@ -145,15 +143,13 @@ impl ShardKeyExtractor for IngestRecord2 {
 
 impl KineticaRecord for IngestRecord2 {
     fn avro_schema(&self) -> &'static str {
-        avro_schema!(
-            AvroSchemaBuilder::new("IngestRecord2")
-                .long_field("timestampMillis")
-                .int_field("source")
-                .int_field("threadId")
-                .long_field("localCount")
-                .long_field("nanosecond")
-                .bytes_field("payload")
-        )
+        avro_schema!(AvroSchemaBuilder::new("IngestRecord2")
+            .long_field("timestampMillis")
+            .int_field("source")
+            .int_field("threadId")
+            .long_field("localCount")
+            .long_field("nanosecond")
+            .bytes_field("payload"))
     }
 
     fn type_properties() -> std::collections::HashMap<String, Vec<String>> {
@@ -195,8 +191,9 @@ struct Config {
 impl Config {
     fn from_env() -> Result<Self, String> {
         Ok(Self {
-            url: gpudb_examples::common::kinetica_url()
-                .ok_or_else(|| "Missing required environment variable: KINETICA_URL (or KI_URL)".to_string())?,
+            url: gpudb_examples::common::kinetica_url().ok_or_else(|| {
+                "Missing required environment variable: KINETICA_URL (or KI_URL)".to_string()
+            })?,
             username: gpudb_examples::common::kinetica_user(),
             password: gpudb_examples::common::kinetica_password(),
             table_name: required_env("KINETICA_TABLE")?,
@@ -227,9 +224,9 @@ fn required_env(name: &str) -> Result<String, String> {
 
 fn required_env_i64(name: &str) -> Result<i64, String> {
     let value = required_env(name)?;
-    value.parse::<i64>().map_err(|_| {
-        format!("Environment variable {name} must be a valid i64, but was: {value}")
-    })
+    value
+        .parse::<i64>()
+        .map_err(|_| format!("Environment variable {name} must be a valid i64, but was: {value}"))
 }
 
 fn env_or_default_i32(name: &str, default: i32) -> i32 {
@@ -294,55 +291,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
              multihead={}\n\
              snappy={}\n\
              betterSchema={}",
-            config.url, config.table_name, config.total_records, config.message_size,
-            config.payload_random, config.num_threads, config.batch_size,
-            config.progress_interval_ms, config.log_every_n, config.use_multihead,
-            config.use_snappy, config.better_schema
+            config.url,
+            config.table_name,
+            config.total_records,
+            config.message_size,
+            config.payload_random,
+            config.num_threads,
+            config.batch_size,
+            config.progress_interval_ms,
+            config.log_every_n,
+            config.use_multihead,
+            config.use_snappy,
+            config.better_schema
         );
     }
 
     // Connect to Kinetica
     let mut options = gpudb_api::KineticaOptions::new();
-    options.set_username(config.username.clone())
-           .set_password(config.password.clone())
-           .set_bypass_ssl_cert_check(false)
-           .set_use_snappy(config.use_snappy);
+    options
+        .set_username(config.username.clone())
+        .set_password(config.password.clone())
+        .set_bypass_ssl_cert_check(false)
+        .set_use_snappy(config.use_snappy);
 
     let kinetica = Arc::new(Kinetica::new(vec![config.url.clone()], options).await?);
 
     // Check if table exists, create if needed
-    let exists = kinetica.has_table_raw(&HasTableRequest {
-        table_name: config.table_name.clone(),
-        options: std::collections::HashMap::new(),
-    }).await?.table_exists;
+    let exists = kinetica
+        .has_table_raw(&HasTableRequest {
+            table_name: config.table_name.clone(),
+            options: std::collections::HashMap::new(),
+        })
+        .await?
+        .table_exists;
 
     if !exists {
         // Extract schema name if qualified table name
         if let Some(dot_pos) = config.table_name.find('.') {
             let schema_name = &config.table_name[..dot_pos];
             println!("Creating schema '{schema_name}'...");
-            let _ = kinetica.create_schema_raw(&CreateSchemaRequest {
-                schema_name: schema_name.to_string(),
-                options: std::collections::HashMap::new(),
-            }).await;
+            let _ = kinetica
+                .create_schema_raw(&CreateSchemaRequest {
+                    schema_name: schema_name.to_string(),
+                    options: std::collections::HashMap::new(),
+                })
+                .await;
         }
 
         // Create type based on schema choice
         let type_id = if config.better_schema {
-            let res = kinetica.create_type_raw(&CreateTypeRequest {
-                type_definition: IngestRecord2::default().avro_schema().to_string(),
-                label: "IngestRecord2".into(),
-                properties: IngestRecord2::type_properties(),
-                ..Default::default()
-            }).await?;
+            let res = kinetica
+                .create_type_raw(&CreateTypeRequest {
+                    type_definition: IngestRecord2::default().avro_schema().to_string(),
+                    label: "IngestRecord2".into(),
+                    properties: IngestRecord2::type_properties(),
+                    ..Default::default()
+                })
+                .await?;
             res.type_id
         } else {
-            let res = kinetica.create_type_raw(&CreateTypeRequest {
-                type_definition: IngestRecord::default().avro_schema().to_string(),
-                label: "IngestRecord".into(),
-                properties: IngestRecord::type_properties(),
-                ..Default::default()
-            }).await?;
+            let res = kinetica
+                .create_type_raw(&CreateTypeRequest {
+                    type_definition: IngestRecord::default().avro_schema().to_string(),
+                    label: "IngestRecord".into(),
+                    properties: IngestRecord::type_properties(),
+                    ..Default::default()
+                })
+                .await?;
             res.type_id
         };
 
@@ -351,22 +366,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut create_options = std::collections::HashMap::new();
         create_options.insert("no_error_if_exists".to_string(), "true".to_string());
 
-        kinetica.create_table_raw(&CreateTableRequest {
-            table_name: config.table_name.clone(),
-            type_id,
-            options: create_options
-        }).await?;
+        kinetica
+            .create_table_raw(&CreateTableRequest {
+                table_name: config.table_name.clone(),
+                type_id,
+                options: create_options,
+            })
+            .await?;
     } else if config.truncate_table {
         // Table exists and truncate requested - clear the table before inserting
         println!("Truncating table '{}'...", config.table_name);
         let truncate_sql = format!("TRUNCATE TABLE {}", config.table_name);
-        kinetica.execute_sql_raw(&ExecuteSqlRequest {
-            statement: truncate_sql,
-            offset: 0,
-            limit: -9999,
-            encoding: "json".to_string(),
-            ..Default::default()
-        }).await?;
+        kinetica
+            .execute_sql_raw(&ExecuteSqlRequest {
+                statement: truncate_sql,
+                offset: 0,
+                limit: -9999,
+                encoding: "json".to_string(),
+                ..Default::default()
+            })
+            .await?;
         println!("Table '{}' truncated.", config.table_name);
     }
 
@@ -397,8 +416,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let elapsed_sec = start_time.elapsed().as_secs();
 
                 if !csv_output {
-                    println!("[PROGRESS] {} elapsed={}s total={} rate={:.2} rec/s",
-                        format_timestamp(), elapsed_sec, total, rate);
+                    println!(
+                        "[PROGRESS] {} elapsed={}s total={} rate={:.2} rec/s",
+                        format_timestamp(),
+                        elapsed_sec,
+                        total,
+                        rate
+                    );
                 }
             }
         }))
@@ -418,7 +442,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             global_inserted.clone(),
             base_per_thread,
             remainder,
-        ).await?;
+        )
+        .await?;
     } else {
         run_insert::<IngestRecord>(
             kinetica,
@@ -426,7 +451,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             global_inserted.clone(),
             base_per_thread,
             remainder,
-        ).await?;
+        )
+        .await?;
     }
 
     // Stop progress reporter
@@ -438,7 +464,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let elapsed_ms = start_time.elapsed().as_millis() as f64;
     let elapsed_sec = elapsed_ms / 1000.0;
     let final_total = global_inserted.load(Ordering::Relaxed);
-    let avg_rate = if elapsed_sec > 0.0 { final_total as f64 / elapsed_sec } else { 0.0 };
+    let avg_rate = if elapsed_sec > 0.0 {
+        final_total as f64 / elapsed_sec
+    } else {
+        0.0
+    };
     let end_ts = format_timestamp();
 
     // CSV output
@@ -449,9 +479,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         eprintln!(
             "{},{},{},{},RustAPI,{},{},{},{},{:.2},{:.2}",
-            start_ts, hostname, config.url, config.table_name,
-            config.total_records, config.message_size, config.num_threads, config.batch_size,
-            elapsed_sec, avg_rate
+            start_ts,
+            hostname,
+            config.url,
+            config.table_name,
+            config.total_records,
+            config.message_size,
+            config.num_threads,
+            config.batch_size,
+            elapsed_sec,
+            avg_rate
         );
     }
 
@@ -483,14 +520,23 @@ async fn run_insert<T>(
     remainder: i64,
 ) -> Result<(), KineticaError>
 where
-    T: serde::Serialize + KineticaRecord + ShardKeyExtractor + Send + Sync + 'static + Default + Clone + RecordBuilder,
+    T: serde::Serialize
+        + KineticaRecord
+        + ShardKeyExtractor
+        + Send
+        + Sync
+        + 'static
+        + Default
+        + Clone
+        + RecordBuilder,
 {
     let inserter = BulkInserter::<T>::new(
         kinetica.clone(),
         config.table_name.clone(),
         config.batch_size,
         config.num_workers,
-    ).await?;
+    )
+    .await?;
 
     let barrier = Arc::new(Barrier::new(config.num_threads));
     let mut handles = vec![];
@@ -562,13 +608,14 @@ where
                 // Optional logging for every N global records
                 if log_every_n > 0 {
                     let global_so_far = global.load(Ordering::Relaxed);
-                    if global_so_far > 0 && global_so_far % log_every_n == 0
-                        && !csv_output {
-                            println!(
-                                "[LOG] {} - approx {} records inserted so far (thread {})",
-                                format_timestamp(), global_so_far, thread_id
-                            );
-                        }
+                    if global_so_far > 0 && global_so_far % log_every_n == 0 && !csv_output {
+                        println!(
+                            "[LOG] {} - approx {} records inserted so far (thread {})",
+                            format_timestamp(),
+                            global_so_far,
+                            thread_id
+                        );
+                    }
                 }
             }
 
@@ -599,13 +646,15 @@ where
     let mut prev_count = 0i64;
     let mut stable_iterations = 0;
 
-    for _ in 0..30 {  // Max 30 seconds
+    for _ in 0..30 {
+        // Max 30 seconds
         tokio::time::sleep(Duration::from_secs(1)).await;
         let current_count = inserter.count_inserted();
 
         if current_count == prev_count {
             stable_iterations += 1;
-            if stable_iterations >= 3 {  // Stable for 3 seconds
+            if stable_iterations >= 3 {
+                // Stable for 3 seconds
                 break;
             }
         } else {

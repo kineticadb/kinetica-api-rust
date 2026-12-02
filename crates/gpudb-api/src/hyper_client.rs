@@ -3,14 +3,17 @@
 //! This module provides a custom HTTP client that bypasses reqwest's abstraction
 //! layers for maximum performance, particularly for bulk insert operations.
 
-use crate::KineticaError;
-use crate::retry_rules::{self, failed_reply_message, RequestRetries, Resend};
-use hyper::{body::{Bytes, Incoming}, Request, Response, Uri};
-use hyper_rustls::HttpsConnector;
 use crate::connector::{ConnectionClock, TcpConnector, TcpSettings};
+use crate::retry_rules::{self, failed_reply_message, RequestRetries, Resend};
+use crate::KineticaError;
+use http_body_util::{BodyExt, Full};
+use hyper::{
+    body::{Bytes, Incoming},
+    Request, Response, Uri,
+};
+use hyper_rustls::HttpsConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
-use http_body_util::{BodyExt, Full};
 use log::{debug, error, trace, warn};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -203,9 +206,20 @@ impl ConnectionLimits {
             .clone();
 
         // Neither semaphore is ever closed, so acquiring cannot fail.
-        let host = host.acquire_owned().await.expect("connection semaphore is never closed");
-        let total = self.total.clone().acquire_owned().await.expect("connection semaphore is never closed");
-        ConnectionPermit { _host: host, _total: total }
+        let host = host
+            .acquire_owned()
+            .await
+            .expect("connection semaphore is never closed");
+        let total = self
+            .total
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("connection semaphore is never closed");
+        ConnectionPermit {
+            _host: host,
+            _total: total,
+        }
     }
 }
 
@@ -243,7 +257,10 @@ fn tls_error(error: &(dyn std::error::Error + 'static)) -> Option<rustls::Error>
             if let Some(tls) = wrapped.downcast_ref::<rustls::Error>() {
                 return Some(tls.clone());
             }
-            match wrapped.downcast_ref::<std::io::Error>().and_then(|io| io.get_ref()) {
+            match wrapped
+                .downcast_ref::<std::io::Error>()
+                .and_then(|io| io.get_ref())
+            {
                 Some(inner) => wrapped = inner,
                 None => break,
             }
@@ -271,7 +288,8 @@ fn ssl_error_message(url: &str, error: &rustls::Error) -> String {
             CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
         ) => "Server SSL certificate not found in specified trust store.".to_string(),
         rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer) => {
-            "No trust store was specified, but server requires SSL certificate validation.".to_string()
+            "No trust store was specified, but server requires SSL certificate validation."
+                .to_string()
         }
         other => format!("Error: {other}"),
     };
@@ -287,7 +305,11 @@ async fn send(
 ) -> Result<Response<Incoming>, hyper_util::client::legacy::Error> {
     let captured = hyper_util::client::legacy::connect::capture_connection(&mut req);
     let resp = client.request(req).await?;
-    if let Some(remaining) = resp.extensions().get::<ConnectionClock>().and_then(ConnectionClock::arm) {
+    if let Some(remaining) = resp
+        .extensions()
+        .get::<ConnectionClock>()
+        .and_then(ConnectionClock::arm)
+    {
         tokio::spawn(async move {
             tokio::time::sleep(remaining).await;
             if let Some(connected) = captured.connection_metadata().as_ref() {
@@ -349,7 +371,9 @@ const REPEATABLE_ENDPOINTS: [&str; 7] = [
 /// behind a reverse proxy (`/gpudb-0/show/table`).
 fn is_repeatable_endpoint(path: &str) -> bool {
     let path = path.trim_end_matches('/');
-    REPEATABLE_ENDPOINTS.iter().any(|endpoint| path.ends_with(endpoint))
+    REPEATABLE_ENDPOINTS
+        .iter()
+        .any(|endpoint| path.ends_with(endpoint))
 }
 
 /// Reads a response whole: its status, reason phrase, content type and body.
@@ -358,7 +382,11 @@ fn is_repeatable_endpoint(path: &str) -> bool {
 /// failure part way through is an HTTP error, a timeout included. The timeout
 /// bounds each read rather than the whole body: a large response still
 /// arriving is not cut off.
-async fn read_response(resp: Response<Incoming>, body_limit: Option<Duration>, url: &str) -> Result<RawResponse, KineticaError> {
+async fn read_response(
+    resp: Response<Incoming>,
+    body_limit: Option<Duration>,
+    url: &str,
+) -> Result<RawResponse, KineticaError> {
     let status = resp.status();
     // hyper keeps the phrase only when it is not the standard one
     let reason = resp
@@ -378,7 +406,9 @@ async fn read_response(resp: Response<Incoming>, body_limit: Option<Duration>, u
         match within(body_limit, "the response body", url, incoming.frame()).await {
             Err(timeout) => return Err(KineticaError::Http(timeout.to_string())),
             Ok(None) => break,
-            Ok(Some(Err(e))) => return Err(KineticaError::Http(format!("Failed to read response: {e}"))),
+            Ok(Some(Err(e))) => {
+                return Err(KineticaError::Http(format!("Failed to read response: {e}")))
+            }
             Ok(Some(Ok(frame))) => {
                 if let Ok(data) = frame.into_data() {
                     parts.push(data);
@@ -391,7 +421,12 @@ async fn read_response(resp: Response<Incoming>, body_limit: Option<Duration>, u
         1 => parts.pop().unwrap_or_default(),
         _ => Bytes::from(parts.concat()),
     };
-    Ok(RawResponse { status: status.as_u16(), reason, content_type, body })
+    Ok(RawResponse {
+        status: status.as_u16(),
+        reason,
+        content_type,
+        body,
+    })
 }
 
 /// Awaits the response to a request, giving up `limit` after the request has
@@ -435,16 +470,32 @@ impl RequestBody {
     /// whether it was written: set once hyper has taken its data for the
     /// connection, which the signal alone cannot tell apart from hyper giving
     /// up on the request before writing it. An empty body is never written.
-    fn tracked(bytes: Bytes) -> (Self, tokio::sync::oneshot::Receiver<()>, Arc<std::sync::atomic::AtomicBool>) {
+    fn tracked(
+        bytes: Bytes,
+    ) -> (
+        Self,
+        tokio::sync::oneshot::Receiver<()>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
         let (sent, signal) = tokio::sync::oneshot::channel();
         let written = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let body = Self { body: Full::new(bytes), taken: false, sent: Some(sent), written: Some(written.clone()) };
+        let body = Self {
+            body: Full::new(bytes),
+            taken: false,
+            sent: Some(sent),
+            written: Some(written.clone()),
+        };
         (body, signal, written)
     }
 
     /// An empty body, with no signal.
     fn empty() -> Self {
-        Self { body: Full::new(Bytes::new()), taken: false, sent: None, written: None }
+        Self {
+            body: Full::new(Bytes::new()),
+            taken: false,
+            sent: None,
+            written: None,
+        }
     }
 }
 
@@ -565,7 +616,10 @@ impl HyperClient {
     /// * `bypass_ssl_cert_check` - Accept any server certificate. See
     ///   [`AcceptAnyServerCert`] for what this gives up.
     pub fn with_tls_options(bypass_ssl_cert_check: bool) -> Self {
-        Self::with_config(&HttpClientConfig { bypass_ssl_cert_check, ..HttpClientConfig::default() })
+        Self::with_config(&HttpClientConfig {
+            bypass_ssl_cert_check,
+            ..HttpClientConfig::default()
+        })
     }
 
     /// Creates a new `HyperClient` with the given settings.
@@ -589,10 +643,12 @@ impl HyperClient {
         let client = Self::build_client(config, config.connect_timeout);
         let fast_client = Self::build_client(config, Some(FAST_CONNECTION_TIMEOUT));
 
-        let limits = || Arc::new(ConnectionLimits::new(
-            config.max_total_connections,
-            config.max_connections_per_host,
-        ));
+        let limits = || {
+            Arc::new(ConnectionLimits::new(
+                config.max_total_connections,
+                config.max_connections_per_host,
+            ))
+        };
 
         Self {
             client,
@@ -627,7 +683,11 @@ impl HyperClient {
             time_to_live: config.connection_time_to_live,
         });
 
-        let https = Self::build_https_connector(connector, config.bypass_ssl_cert_check, config.trust_store.as_ref());
+        let https = Self::build_https_connector(
+            connector,
+            config.bypass_ssl_cert_check,
+            config.trust_store.as_ref(),
+        );
 
         // HTTP/1.1 cannot multiplex, so concurrent requests each need their own
         // connection; keeping them idle for reuse avoids a new TCP (and TLS)
@@ -637,7 +697,7 @@ impl HyperClient {
             .pool_max_idle_per_host(config.max_connections_per_host.max(1))
             // A connection's time to live is kept by the connector
             .pool_idle_timeout(EVICT_IDLE_CONNECTIONS_AFTER)
-            .http2_only(false)  // Allow HTTP/1.1
+            .http2_only(false) // Allow HTTP/1.1
             .build(https)
     }
 
@@ -656,14 +716,19 @@ impl HyperClient {
         // A trust store in place of the system's roots
         if let (false, Some(store)) = (bypass_ssl_cert_check, trust_store) {
             let provider = Arc::new(rustls::crypto::ring::default_provider());
-            let verifier = crate::trust_store::TrustStoreVerifier::new(store.clone(), provider.clone());
+            let verifier =
+                crate::trust_store::TrustStoreVerifier::new(store.clone(), provider.clone());
             let tls_config = rustls::ClientConfig::builder_with_provider(provider)
                 .with_safe_default_protocol_versions()
                 .expect("the ring provider supports the default protocol versions")
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(verifier))
                 .with_no_client_auth();
-            return builder.with_tls_config(tls_config).https_or_http().enable_all_versions().wrap_connector(http);
+            return builder
+                .with_tls_config(tls_config)
+                .https_or_http()
+                .enable_all_versions()
+                .wrap_connector(http);
         }
 
         // Logged once, at debug, when the connection's options are read
@@ -674,9 +739,7 @@ impl HyperClient {
                 .with_safe_default_protocol_versions()
                 .expect("the ring provider supports the default protocol versions")
                 .dangerous()
-                .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert(Arc::new(
-                    provider,
-                ))))
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert(Arc::new(provider))))
                 .with_no_client_auth()
         } else {
             // `with_native_roots` fails when there is no system trust store to
@@ -727,7 +790,8 @@ impl HyperClient {
         body: Vec<u8>,
         headers: &RequestHeaders,
     ) -> Result<Bytes, KineticaError> {
-        self.post_binary_with_compression(url, body, headers, false).await
+        self.post_binary_with_compression(url, body, headers, false)
+            .await
     }
 
     /// Sends a POST request with binary body, optionally compressed with Snappy.
@@ -773,7 +837,7 @@ impl HyperClient {
                 Err(KineticaError::Http(status))
             } else {
                 Err(KineticaError::Http(format!("{status} - {body_str}")))
-            }
+            };
         }
 
         Ok(resp.body)
@@ -816,8 +880,14 @@ impl HyperClient {
         headers: &RequestHeaders,
         use_snappy: bool,
     ) -> Result<RawResponse, KineticaError> {
-        self.send_post(Route::Main, url, Payload::Binary { body, use_snappy }, headers, &RequestRetries::connection_default())
-            .await
+        self.send_post(
+            Route::Main,
+            url,
+            Payload::Binary { body, use_snappy },
+            headers,
+            &RequestRetries::connection_default(),
+        )
+        .await
     }
 
     /// Sends a POST request like [`Self::post_binary_raw`], with a body that is
@@ -837,7 +907,14 @@ impl HyperClient {
         headers: &RequestHeaders,
         retries: &RequestRetries,
     ) -> Result<RawResponse, KineticaError> {
-        self.send_post(Route::Main, url, Payload::Encoded { body, snappy }, headers, retries).await
+        self.send_post(
+            Route::Main,
+            url,
+            Payload::Encoded { body, snappy },
+            headers,
+            retries,
+        )
+        .await
     }
 
     /// Sends an encoded, uncompressed body once, with no retries, waiting at
@@ -852,8 +929,17 @@ impl HyperClient {
         headers: &RequestHeaders,
         limit: Duration,
     ) -> Result<RawResponse, KineticaError> {
-        self.send_post(Route::Once(limit), url, Payload::Encoded { body, snappy: false }, headers, &RequestRetries::connection_default())
-            .await
+        self.send_post(
+            Route::Once(limit),
+            url,
+            Payload::Encoded {
+                body,
+                snappy: false,
+            },
+            headers,
+            &RequestRetries::connection_default(),
+        )
+        .await
     }
 
     /// Sends a POST with a JSON body, or with none, and returns the response
@@ -865,7 +951,8 @@ impl HyperClient {
         json: Option<String>,
         headers: &RequestHeaders,
     ) -> Result<RawResponse, KineticaError> {
-        self.post_json_with_retries(url, json, headers, &RequestRetries::connection_default()).await
+        self.post_json_with_retries(url, json, headers, &RequestRetries::connection_default())
+            .await
     }
 
     /// Sends a POST like [`Self::post_json_raw`], re-sent as `retries` allows.
@@ -880,7 +967,8 @@ impl HyperClient {
             Some(json) => Payload::Json(json),
             None => Payload::Empty,
         };
-        self.send_post(Route::Main, url, payload, headers, retries).await
+        self.send_post(Route::Main, url, payload, headers, retries)
+            .await
     }
 
     /// Sends a POST request like [`Self::post_binary_raw`], through the fast
@@ -896,8 +984,17 @@ impl HyperClient {
         body: Vec<u8>,
         headers: &RequestHeaders,
     ) -> Result<RawResponse, KineticaError> {
-        self.send_post(Route::Fast, url, Payload::Binary { body, use_snappy: false }, headers, &RequestRetries::connection_default())
-            .await
+        self.send_post(
+            Route::Fast,
+            url,
+            Payload::Binary {
+                body,
+                use_snappy: false,
+            },
+            headers,
+            &RequestRetries::connection_default(),
+        )
+        .await
     }
 
     async fn send_post(
@@ -923,23 +1020,39 @@ impl HyperClient {
                 Some(FAST_CONNECTION_TIMEOUT),
                 Some(FAST_CONNECTION_TIMEOUT),
             ),
-            Route::Main => (&self.client, &self.limits, self.request_timeout, self.request_timeout),
+            Route::Main => (
+                &self.client,
+                &self.limits,
+                self.request_timeout,
+                self.request_timeout,
+            ),
             Route::Once(limit) => (&self.client, &self.limits, Some(limit), Some(limit)),
         };
         // Parse URI
-        let uri: Uri = url.parse()
+        let uri: Uri = url
+            .parse()
             .map_err(|e| KineticaError::Http(format!("Invalid URL: {e}")))?;
 
         // Optionally compress with Snappy and set appropriate Content-Type
         let (content_type, body_bytes) = match payload {
-            Payload::Binary { body, use_snappy: true } => {
-                (Some("application/x-snappy"), Bytes::from(snappy_compress(&body)?))
-            }
-            Payload::Binary { body, use_snappy: false } => (Some("application/octet-stream"), Bytes::from(body)),
+            Payload::Binary {
+                body,
+                use_snappy: true,
+            } => (
+                Some("application/x-snappy"),
+                Bytes::from(snappy_compress(&body)?),
+            ),
+            Payload::Binary {
+                body,
+                use_snappy: false,
+            } => (Some("application/octet-stream"), Bytes::from(body)),
             Payload::Json(json) => (Some("application/json; charset=UTF-8"), Bytes::from(json)),
             Payload::Empty => (None, Bytes::new()),
             Payload::Encoded { body, snappy: true } => (Some("application/x-snappy"), body),
-            Payload::Encoded { body, snappy: false } => (Some("application/octet-stream"), body),
+            Payload::Encoded {
+                body,
+                snappy: false,
+            } => (Some("application/octet-stream"), body),
         };
 
         // One budget of re-sends to this server, the request's or the
@@ -969,7 +1082,9 @@ impl HyperClient {
         let submit_failed = |cause: String| {
             let elapsed = started.elapsed().as_millis();
             error!("Giving up with an exit error after {elapsed}ms due to {cause}");
-            KineticaError::Connection(format!("Error submitting endpoint <{url}> request after <{elapsed}>ms due to: {cause}"))
+            KineticaError::Connection(format!(
+                "Error submitting endpoint <{url}> request after <{elapsed}>ms due to: {cause}"
+            ))
         };
         let sent_in_full = |cause: String| {
             let elapsed = started.elapsed().as_millis();
@@ -1015,18 +1130,35 @@ impl HyperClient {
 
             // One attempt: its outcome were it the last, how it may be re-sent,
             // and why it failed
-            let (outcome, resend, failure) = match response_within(response_limit, url, send(client, req), sent).await {
+            let (outcome, resend, failure) = match response_within(
+                response_limit,
+                url,
+                send(client, req),
+                sent,
+            )
+            .await
+            {
                 Ok(Ok(resp)) => match read_response(resp, body_limit, url).await {
-                    Ok(raw) => match failed_reply_message(raw.status, raw.content_type.as_deref(), &raw.body) {
+                    Ok(raw) => match failed_reply_message(
+                        raw.status,
+                        raw.content_type.as_deref(),
+                        &raw.body,
+                    ) {
                         // Succeeded
                         None => return Ok(raw),
                         Some(message) => {
-                            let reply = retry_rules::of_reply(raw.status, &raw.reason, message.as_deref());
+                            let reply =
+                                retry_rules::of_reply(raw.status, &raw.reason, message.as_deref());
                             debug!(
                                 "Reply from {url}; response_code: {}; reason: {}; message: {message:?}; action: {reply:?}",
                                 raw.status, raw.reason
                             );
-                            let failure = format!("{} {}: {}", raw.status, raw.reason, message.as_deref().unwrap_or(""));
+                            let failure = format!(
+                                "{} {}: {}",
+                                raw.status,
+                                raw.reason,
+                                message.as_deref().unwrap_or("")
+                            );
                             match reply.resend() {
                                 None | Some(Resend::Never) => return Ok(raw),
                                 Some(resend) => (Ok(raw), resend, failure),
@@ -1048,7 +1180,11 @@ impl HyperClient {
                     }
                     let cause = root_cause(&e);
                     if written.load(std::sync::atomic::Ordering::SeqCst) {
-                        let error = if guard_written { sent_in_full(cause.clone()) } else { submit_failed(cause.clone()) };
+                        let error = if guard_written {
+                            sent_in_full(cause.clone())
+                        } else {
+                            submit_failed(cause.clone())
+                        };
                         (Err(error), Resend::IfRepeatable, cause)
                     } else {
                         // A connect timeout or a refused connection included
@@ -1059,7 +1195,11 @@ impl HyperClient {
                 Err(timeout) => {
                     let cause = timeout.message();
                     if written.load(std::sync::atomic::Ordering::SeqCst) {
-                        let error = if guard_written { sent_in_full(cause.clone()) } else { submit_failed(cause.clone()) };
+                        let error = if guard_written {
+                            sent_in_full(cause.clone())
+                        } else {
+                            submit_failed(cause.clone())
+                        };
                         (Err(error), Resend::IfRepeatable, cause)
                     } else {
                         (Err(submit_failed(cause.clone())), Resend::Always, cause)
@@ -1107,22 +1247,39 @@ impl HyperClient {
     ///
     /// Response body as a string
     pub async fn get_text(&self, url: &str) -> Result<String, KineticaError> {
-        self.get_text_within(url, &self.limits, Some(self.connection_request_timeout), self.request_timeout)
-            .await
+        self.get_text_within(
+            url,
+            &self.limits,
+            Some(self.connection_request_timeout),
+            self.request_timeout,
+        )
+        .await
     }
 
     /// Like [`Self::get_text`], for health checks that must answer quickly:
     /// `limit` replaces the client's timeouts, and the request goes through
     /// the separate health-check connection limits.
-    pub async fn get_text_with_timeout(&self, url: &str, limit: Duration) -> Result<String, KineticaError> {
-        self.get_text_within(url, &self.health_check_limits, Some(limit), Some(limit)).await
+    pub async fn get_text_with_timeout(
+        &self,
+        url: &str,
+        limit: Duration,
+    ) -> Result<String, KineticaError> {
+        self.get_text_within(url, &self.health_check_limits, Some(limit), Some(limit))
+            .await
     }
 
     /// Sends a GET with `headers` and returns the body as text, whatever the
     /// status; `limit` bounds the response and the body each, `None` waiting
     /// as long as it takes.
-    pub async fn ping(&self, url: &str, headers: &RequestHeaders, limit: Option<Duration>) -> Result<String, KineticaError> {
-        self.ping_answer(url, headers, limit).await.map(|(_, _, body)| body)
+    pub async fn ping(
+        &self,
+        url: &str,
+        headers: &RequestHeaders,
+        limit: Option<Duration>,
+    ) -> Result<String, KineticaError> {
+        self.ping_answer(url, headers, limit)
+            .await
+            .map(|(_, _, body)| body)
     }
 
     /// [`Self::ping`], with the status and reason phrase of the answer.
@@ -1132,7 +1289,9 @@ impl HyperClient {
         headers: &RequestHeaders,
         limit: Option<Duration>,
     ) -> Result<(u16, String, String), KineticaError> {
-        let uri: Uri = url.parse().map_err(|e| KineticaError::Http(format!("Invalid URL: {e}")))?;
+        let uri: Uri = url
+            .parse()
+            .map_err(|e| KineticaError::Http(format!("Invalid URL: {e}")))?;
         let mut builder = Request::get(uri);
         for (name, value) in &headers.user {
             builder = builder.header(name.as_str(), value.as_str());
@@ -1150,7 +1309,13 @@ impl HyperClient {
             .body(RequestBody::empty())
             .map_err(|e| KineticaError::Http(format!("Failed to build request: {e}")))?;
 
-        let _permit = within(limit, "a free connection", url, self.health_check_limits.acquire(req.uri())).await?;
+        let _permit = within(
+            limit,
+            "a free connection",
+            url,
+            self.health_check_limits.acquire(req.uri()),
+        )
+        .await?;
         let resp = within(limit, "a response", url, send(&self.client, req))
             .await?
             .map_err(|e| KineticaError::Http(format!("Request failed: {e}")))?;
@@ -1164,7 +1329,11 @@ impl HyperClient {
             .await?
             .map_err(|e| KineticaError::Http(format!("Failed to read response: {e}")))?
             .to_bytes();
-        Ok((status.as_u16(), reason, String::from_utf8_lossy(&body).into_owned()))
+        Ok((
+            status.as_u16(),
+            reason,
+            String::from_utf8_lossy(&body).into_owned(),
+        ))
     }
 
     async fn get_text_within(
@@ -1175,7 +1344,8 @@ impl HyperClient {
         limit: Option<Duration>,
     ) -> Result<String, KineticaError> {
         // Parse URI
-        let uri: Uri = url.parse()
+        let uri: Uri = url
+            .parse()
             .map_err(|e| KineticaError::Http(format!("Invalid URL: {e}")))?;
 
         // Build request
@@ -1184,7 +1354,13 @@ impl HyperClient {
             .body(RequestBody::empty())
             .map_err(|e| KineticaError::Http(format!("Failed to build request: {e}")))?;
 
-        let _permit = within(wait_limit, "a free connection", url, limits.acquire(req.uri())).await?;
+        let _permit = within(
+            wait_limit,
+            "a free connection",
+            url,
+            limits.acquire(req.uri()),
+        )
+        .await?;
         let resp = within(limit, "a response", url, send(&self.client, req))
             .await?
             .map_err(|e| KineticaError::Http(format!("Request failed: {e}")))?;
@@ -1319,7 +1495,9 @@ pub(crate) mod base64 {
         while sp < src.len() {
             sp += 1;
             if value(src[sp - 1]).is_some() {
-                return Err(format!("Base64 text continues after its padding, at character {sp}"));
+                return Err(format!(
+                    "Base64 text continues after its padding, at character {sp}"
+                ));
             }
         }
         Ok(out)
@@ -1380,10 +1558,13 @@ mod tls_tests {
     #[test]
     fn a_tls_failure_is_found_through_nested_io_errors() {
         let tls = rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
-        let wrapped = std::io::Error::other(std::io::Error::new(std::io::ErrorKind::InvalidData, tls));
+        let wrapped =
+            std::io::Error::other(std::io::Error::new(std::io::ErrorKind::InvalidData, tls));
         assert!(matches!(
             tls_error(&wrapped),
-            Some(rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer))
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer
+            ))
         ));
     }
 
@@ -1401,14 +1582,20 @@ mod tls_tests {
             )
         );
         assert_eq!(
-            ssl_error_message(url, &rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName)),
+            ssl_error_message(
+                url,
+                &rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName)
+            ),
             format!(
                 "Encountered SSL error when trying to connect to server at {url}.  \
                  <Server SSL certificate not found in specified trust store.{advice}"
             )
         );
-        assert!(ssl_error_message(url, &rustls::Error::InvalidCertificate(rustls::CertificateError::Expired))
-            .contains("<Error: invalid peer certificate: Expired>"));
+        assert!(ssl_error_message(
+            url,
+            &rustls::Error::InvalidCertificate(rustls::CertificateError::Expired)
+        )
+        .contains("<Error: invalid peer certificate: Expired>"));
     }
 
     #[test]
@@ -1446,7 +1633,10 @@ mod tls_tests {
             rustls_pki_types::UnixTime::now(),
         );
 
-        assert!(verdict.is_ok(), "the bypass verifier must accept any certificate");
+        assert!(
+            verdict.is_ok(),
+            "the bypass verifier must accept any certificate"
+        );
         assert!(
             !verifier.supported_verify_schemes().is_empty(),
             "signature schemes must still come from the crypto provider"
@@ -1474,19 +1664,32 @@ mod connection_tests {
     }
 
     fn retrying(max_retries: usize, request_timeout_ms: u64) -> HttpClientConfig {
-        HttpClientConfig { max_retries, ..config(request_timeout_ms) }
+        HttpClientConfig {
+            max_retries,
+            ..config(request_timeout_ms)
+        }
     }
 
     // A connect timeout is retried. The listener's accept queue is full, so a
     // connection to it is never established.
     #[tokio::test]
     async fn a_connect_timeout_is_retried() {
-        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
-        socket.bind(&"127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap().into()).unwrap();
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket
+            .bind(
+                &"127.0.0.1:0"
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap()
+                    .into(),
+            )
+            .unwrap();
         socket.listen(1).unwrap();
         let address = socket.local_addr().unwrap().as_socket().unwrap();
         let mut filling = Vec::new();
-        while let Ok(stream) = std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200)) {
+        while let Ok(stream) =
+            std::net::TcpStream::connect_timeout(&address, Duration::from_millis(200))
+        {
             filling.push(stream);
             assert!(filling.len() < 50, "the accept queue never filled");
         }
@@ -1496,12 +1699,21 @@ mod connection_tests {
         config.connect_timeout = Some(attempt);
         let started = Instant::now();
         let err = HyperClient::with_config(&config)
-            .post_binary_raw(&format!("http://{address}/x"), b"payload".to_vec(), &RequestHeaders::default(), false)
+            .post_binary_raw(
+                &format!("http://{address}/x"),
+                b"payload".to_vec(),
+                &RequestHeaders::default(),
+                false,
+            )
             .await
             .unwrap_err();
 
         assert!(matches!(err, KineticaError::Connection(_)), "{err}");
-        assert!(started.elapsed() >= attempt * 4, "sent 1 + 3 times: {:?}", started.elapsed());
+        assert!(
+            started.elapsed() >= attempt * 4,
+            "sent 1 + 3 times: {:?}",
+            started.elapsed()
+        );
         drop(socket);
     }
 
@@ -1516,10 +1728,14 @@ mod connection_tests {
             .post_binary_raw(&url, b"payload".to_vec(), &RequestHeaders::default(), false)
             .await
             .unwrap_err();
-        let KineticaError::Connection(message) = err else { panic!("{err:?}") };
+        let KineticaError::Connection(message) = err else {
+            panic!("{err:?}")
+        };
         let prefix = format!("Error submitting endpoint <{url}> request after <");
         assert!(message.starts_with(&prefix), "{message}");
-        let (elapsed, cause) = message[prefix.len()..].split_once(">ms due to: ").expect("the message framing");
+        let (elapsed, cause) = message[prefix.len()..]
+            .split_once(">ms due to: ")
+            .expect("the message framing");
         assert!(elapsed.parse::<u64>().is_ok(), "{message}");
         assert!(cause.starts_with("Connection refused"), "{message}");
     }
@@ -1558,8 +1774,9 @@ mod connection_tests {
                 }
                 let n = seen.fetch_add(1, Ordering::SeqCst);
                 let status = statuses.get(n).copied().unwrap_or(200);
-                let response =
-                    format!("HTTP/1.1 {status} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                );
                 let _ = stream.write_all(response.as_bytes()).await;
                 let _ = stream.shutdown().await;
             }
@@ -1569,7 +1786,9 @@ mod connection_tests {
     }
 
     async fn post(client: &HyperClient, url: &str) -> Result<RawResponse, KineticaError> {
-        client.post_binary_raw(url, b"payload".to_vec(), &RequestHeaders::default(), false).await
+        client
+            .post_binary_raw(url, b"payload".to_vec(), &RequestHeaders::default(), false)
+            .await
     }
 
     /// An `https` URL whose server reads each client's TLS ClientHello and
@@ -1594,7 +1813,8 @@ mod connection_tests {
                     // then the body: a close with unread data is a reset
                     let mut header = [0u8; 5];
                     if stream.read_exact(&mut header).await.is_ok() {
-                        let mut body = vec![0u8; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+                        let mut body =
+                            vec![0u8; usize::from(u16::from_be_bytes([header[3], header[4]]))];
                         let _ = stream.read_exact(&mut body).await;
                     }
                     let _ = stream.shutdown().await;
@@ -1613,17 +1833,31 @@ mod connection_tests {
     async fn a_handshake_the_server_cuts_off_is_retried_as_a_connection_failure() {
         for reset in [false, true] {
             let (url, connections) = spawn_handshake_cutting_server(reset).await;
-            let err = post(&HyperClient::with_config(&retrying(2, 2_000)), &url).await.unwrap_err();
-            assert!(matches!(err, KineticaError::Connection(_)), "reset {reset}: {err:?}");
-            assert!(!err.to_string().contains("trust store"), "reset {reset}: no certificate advice: {err}");
-            assert_eq!(connections.load(Ordering::SeqCst), 3, "reset {reset}: the first attempt and two retries");
+            let err = post(&HyperClient::with_config(&retrying(2, 2_000)), &url)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, KineticaError::Connection(_)),
+                "reset {reset}: {err:?}"
+            );
+            assert!(
+                !err.to_string().contains("trust store"),
+                "reset {reset}: no certificate advice: {err}"
+            );
+            assert_eq!(
+                connections.load(Ordering::SeqCst),
+                3,
+                "reset {reset}: the first attempt and two retries"
+            );
         }
     }
 
     #[tokio::test]
     async fn a_502_or_503_is_retried_until_the_server_answers() {
         let (url, requests) = spawn_status_server(&[503, 502]).await;
-        let resp = post(&HyperClient::with_config(&retrying(5, 2_000)), &url).await.expect("answered");
+        let resp = post(&HyperClient::with_config(&retrying(5, 2_000)), &url)
+            .await
+            .expect("answered");
         assert_eq!(resp.status, 200);
         assert_eq!(requests.load(Ordering::SeqCst), 3);
     }
@@ -1631,19 +1865,37 @@ mod connection_tests {
     #[tokio::test]
     async fn the_last_502_is_returned_once_the_retries_run_out() {
         let (url, requests) = spawn_status_server(&[502; 10]).await;
-        let resp = post(&HyperClient::with_config(&retrying(2, 2_000)), &url).await.expect("answered");
+        let resp = post(&HyperClient::with_config(&retrying(2, 2_000)), &url)
+            .await
+            .expect("answered");
         assert_eq!(resp.status, 502);
-        assert_eq!(requests.load(Ordering::SeqCst), 3, "the first attempt and two retries");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            3,
+            "the first attempt and two retries"
+        );
     }
 
     #[tokio::test]
     async fn other_statuses_and_max_retries_0_are_not_retried() {
         let (url, requests) = spawn_status_server(&[500]).await;
-        assert_eq!(post(&HyperClient::with_config(&retrying(5, 2_000)), &url).await.unwrap().status, 500);
+        assert_eq!(
+            post(&HyperClient::with_config(&retrying(5, 2_000)), &url)
+                .await
+                .unwrap()
+                .status,
+            500
+        );
         assert_eq!(requests.load(Ordering::SeqCst), 1);
 
         let (url, requests) = spawn_status_server(&[503]).await;
-        assert_eq!(post(&HyperClient::with_config(&retrying(0, 2_000)), &url).await.unwrap().status, 503);
+        assert_eq!(
+            post(&HyperClient::with_config(&retrying(0, 2_000)), &url)
+                .await
+                .unwrap()
+                .status,
+            503
+        );
         assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
 
@@ -1651,7 +1903,10 @@ mod connection_tests {
     async fn the_fast_path_is_never_retried() {
         let (url, requests) = spawn_status_server(&[503, 503]).await;
         let client = HyperClient::with_config(&retrying(5, 2_000));
-        let resp = client.post_binary_raw_fast(&url, b"payload".to_vec(), &RequestHeaders::default()).await.expect("answered");
+        let resp = client
+            .post_binary_raw_fast(&url, b"payload".to_vec(), &RequestHeaders::default())
+            .await
+            .expect("answered");
         assert_eq!(resp.status, 503);
         assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
@@ -1683,7 +1938,9 @@ mod connection_tests {
     /// A server that answers each request with the next of `replies` -- a
     /// status line's code and reason, and an Avro body -- and then `200 OK`.
     /// Counts requests.
-    async fn spawn_reply_server(replies: Vec<(u16, &'static str, Vec<u8>)>) -> (String, Arc<AtomicUsize>) {
+    async fn spawn_reply_server(
+        replies: Vec<(u16, &'static str, Vec<u8>)>,
+    ) -> (String, Arc<AtomicUsize>) {
         let requests = Arc::new(AtomicUsize::new(0));
         let seen = requests.clone();
         let replies = Arc::new(replies);
@@ -1708,9 +1965,19 @@ mod connection_tests {
         (url, requests)
     }
 
-    async fn post_with(client: &HyperClient, url: &str, retries: &RequestRetries) -> Result<RawResponse, KineticaError> {
+    async fn post_with(
+        client: &HyperClient,
+        url: &str,
+        retries: &RequestRetries,
+    ) -> Result<RawResponse, KineticaError> {
         client
-            .post_encoded_raw(url, Bytes::from_static(b"payload"), false, &RequestHeaders::default(), retries)
+            .post_encoded_raw(
+                url,
+                Bytes::from_static(b"payload"),
+                false,
+                &RequestHeaders::default(),
+                retries,
+            )
             .await
     }
 
@@ -1718,7 +1985,9 @@ mod connection_tests {
     #[tokio::test]
     async fn a_504_is_re_sent() {
         let (url, requests) = spawn_status_server(&[504, 504]).await;
-        let resp = post(&HyperClient::with_config(&retrying(3, 2_000)), &url).await.expect("answered");
+        let resp = post(&HyperClient::with_config(&retrying(3, 2_000)), &url)
+            .await
+            .expect("answered");
         assert_eq!(resp.status, 200);
         assert_eq!(requests.load(Ordering::SeqCst), 3);
     }
@@ -1729,8 +1998,12 @@ mod connection_tests {
     #[tokio::test]
     async fn a_503_reporting_the_servers_state_is_not_re_sent() {
         let client = HyperClient::with_config(&retrying(3, 2_000));
-        let (url, requests) =
-            spawn_reply_server(vec![(503, "Service Unavailable", wrapper("ERROR", "Kinetica is offline"))]).await;
+        let (url, requests) = spawn_reply_server(vec![(
+            503,
+            "Service Unavailable",
+            wrapper("ERROR", "Kinetica is offline"),
+        )])
+        .await;
         assert_eq!(post(&client, &url).await.unwrap().status, 503);
         assert_eq!(requests.load(Ordering::SeqCst), 1, "offline");
 
@@ -1738,7 +2011,8 @@ mod connection_tests {
         assert_eq!(post(&client, &url).await.unwrap().status, 503);
         assert_eq!(requests.load(Ordering::SeqCst), 1, "migrating");
 
-        let (url, requests) = spawn_reply_server(vec![(503, "Service Unavailable", wrapper("ERROR", "busy"))]).await;
+        let (url, requests) =
+            spawn_reply_server(vec![(503, "Service Unavailable", wrapper("ERROR", "busy"))]).await;
         assert_eq!(post(&client, &url).await.unwrap().status, 200);
         assert_eq!(requests.load(Ordering::SeqCst), 2, "busy");
     }
@@ -1748,15 +2022,35 @@ mod connection_tests {
     // 2 s before the next.
     #[tokio::test]
     async fn a_rank_not_ready_is_re_sent_after_a_wait() {
-        let not_ready = || (200, "OK", wrapper("ERROR", "[HA] Unavailable: Consumer not created"));
+        let not_ready = || {
+            (
+                200,
+                "OK",
+                wrapper("ERROR", "[HA] Unavailable: Consumer not created"),
+            )
+        };
         let (url, requests) = spawn_reply_server(vec![not_ready(), not_ready()]).await;
         let started = Instant::now();
         let retries = RequestRetries::new(2, false);
-        let resp = post_with(&HyperClient::with_config(&retrying(0, 2_000)), &url, &retries).await.unwrap();
+        let resp = post_with(
+            &HyperClient::with_config(&retrying(0, 2_000)),
+            &url,
+            &retries,
+        )
+        .await
+        .unwrap();
         assert_eq!(resp.status, 200);
-        assert_eq!(failed_reply_message(resp.status, resp.content_type.as_deref(), &resp.body), None, "answered");
+        assert_eq!(
+            failed_reply_message(resp.status, resp.content_type.as_deref(), &resp.body),
+            None,
+            "answered"
+        );
         assert_eq!((requests.load(Ordering::SeqCst), retries.resends()), (3, 2));
-        assert!(started.elapsed() >= Duration::from_secs(3), "waited 1 s, then 2 s: {:?}", started.elapsed());
+        assert!(
+            started.elapsed() >= Duration::from_secs(3),
+            "waited 1 s, then 2 s: {:?}",
+            started.elapsed()
+        );
         assert_eq!(retries.uncertain_failure(), None, "nothing was stored");
     }
 
@@ -1766,11 +2060,17 @@ mod connection_tests {
     async fn every_re_send_counts_against_one_budget() {
         let (url, requests) = spawn_reply_server(vec![
             (503, "Service Unavailable", Vec::new()),
-            (200, "OK", wrapper("ERROR", "Unavailable: Producer not available")),
+            (
+                200,
+                "OK",
+                wrapper("ERROR", "Unavailable: Producer not available"),
+            ),
             (504, "Gateway Timeout", Vec::new()),
         ])
         .await;
-        let resp = post(&HyperClient::with_config(&retrying(2, 2_000)), &url).await.unwrap();
+        let resp = post(&HyperClient::with_config(&retrying(2, 2_000)), &url)
+            .await
+            .unwrap();
         assert_eq!(resp.status, 504, "the last outcome");
         assert_eq!(requests.load(Ordering::SeqCst), 3);
     }
@@ -1781,18 +2081,35 @@ mod connection_tests {
     #[tokio::test]
     async fn a_rank_failure_is_re_sent_only_if_repeatable() {
         let client = HyperClient::with_config(&retrying(3, 2_000));
-        let failed = || vec![(400, "Bad Request", wrapper("ERROR", "Rank 2 non-responsive"))];
+        let failed = || {
+            vec![(
+                400,
+                "Bad Request",
+                wrapper("ERROR", "Rank 2 non-responsive"),
+            )]
+        };
 
         let (url, requests) = spawn_reply_server(failed()).await;
         let retries = RequestRetries::new(3, false);
-        assert_eq!(post_with(&client, &url, &retries).await.unwrap().status, 400);
+        assert_eq!(
+            post_with(&client, &url, &retries).await.unwrap().status,
+            400
+        );
         assert_eq!(requests.load(Ordering::SeqCst), 1);
 
         let (url, requests) = spawn_reply_server(failed()).await;
         let retries = RequestRetries::new(3, true);
-        assert_eq!(post_with(&client, &url, &retries).await.unwrap().status, 200);
+        assert_eq!(
+            post_with(&client, &url, &retries).await.unwrap().status,
+            200
+        );
         assert_eq!(requests.load(Ordering::SeqCst), 2);
-        assert!(retries.uncertain_failure().is_some_and(|f| f.contains("Rank 2 non-responsive")), "{retries:?}");
+        assert!(
+            retries
+                .uncertain_failure()
+                .is_some_and(|f| f.contains("Rank 2 non-responsive")),
+            "{retries:?}"
+        );
     }
 
     // A repeatable request (a batch into a table with a primary key) is
@@ -1803,15 +2120,26 @@ mod connection_tests {
         let client = HyperClient::with_config(&retrying(0, 2_000));
         let (url, requests) = spawn_hanging_up_server(2).await;
         let retries = RequestRetries::new(2, true);
-        let resp = post_with(&client, &format!("{url}insert/records"), &retries).await.expect("answered");
+        let resp = post_with(&client, &format!("{url}insert/records"), &retries)
+            .await
+            .expect("answered");
         assert_eq!(resp.status, 200);
         assert_eq!((requests.load(Ordering::SeqCst), retries.resends()), (3, 2));
-        assert!(retries.uncertain_failure().is_some(), "an earlier copy's outcome is unknown");
+        assert!(
+            retries.uncertain_failure().is_some(),
+            "an earlier copy's outcome is unknown"
+        );
 
         // Its own budget of none, though the connection's is 3
         let client = HyperClient::with_config(&retrying(3, 2_000));
         let (url, requests) = spawn_hanging_up_server(1).await;
-        let err = post_with(&client, &format!("{url}insert/records"), &RequestRetries::new(0, true)).await.unwrap_err();
+        let err = post_with(
+            &client,
+            &format!("{url}insert/records"),
+            &RequestRetries::new(0, true),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, KineticaError::Connection(_)), "{err:?}");
         assert_eq!(requests.load(Ordering::SeqCst), 1);
     }
@@ -1829,7 +2157,9 @@ mod connection_tests {
                 }
                 if seen.fetch_add(1, Ordering::SeqCst) >= hang_ups {
                     let _ = stream
-                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
                         .await;
                 }
                 let _ = stream.shutdown().await;
@@ -1845,10 +2175,16 @@ mod connection_tests {
     #[tokio::test]
     async fn a_request_hung_up_on_after_it_was_written_is_not_resent() {
         let (url, requests) = spawn_hanging_up_server(1).await;
-        let err = post(&HyperClient::with_config(&retrying(5, 2_000)), &format!("{url}insert/records"))
-            .await
-            .expect_err("hung up on");
-        assert!(matches!(err, KineticaError::Http(ref m) if m.contains("sent in full")), "got {err:?}");
+        let err = post(
+            &HyperClient::with_config(&retrying(5, 2_000)),
+            &format!("{url}insert/records"),
+        )
+        .await
+        .expect_err("hung up on");
+        assert!(
+            matches!(err, KineticaError::Http(ref m) if m.contains("sent in full")),
+            "got {err:?}"
+        );
         assert_eq!(requests.load(Ordering::SeqCst), 1, "sent once");
     }
 
@@ -1857,9 +2193,12 @@ mod connection_tests {
     #[tokio::test]
     async fn a_read_only_request_hung_up_on_is_resent() {
         let (url, requests) = spawn_hanging_up_server(1).await;
-        let resp = post(&HyperClient::with_config(&retrying(5, 2_000)), &format!("{url}gpudb-0/show/table"))
-            .await
-            .expect("answered");
+        let resp = post(
+            &HyperClient::with_config(&retrying(5, 2_000)),
+            &format!("{url}gpudb-0/show/table"),
+        )
+        .await
+        .expect("answered");
         assert_eq!(resp.status, 200);
         assert_eq!(requests.load(Ordering::SeqCst), 2);
     }
@@ -1886,10 +2225,16 @@ mod connection_tests {
     #[tokio::test]
     async fn a_response_timeout_after_the_request_was_written_is_not_resent() {
         let (url, requests) = spawn_silent_server().await;
-        let err = post(&HyperClient::with_config(&retrying(2, 150)), &format!("{url}execute/sql"))
-            .await
-            .expect_err("silent");
-        assert!(matches!(err, KineticaError::Http(ref m) if m.contains("sent in full")), "got {err:?}");
+        let err = post(
+            &HyperClient::with_config(&retrying(2, 150)),
+            &format!("{url}execute/sql"),
+        )
+        .await
+        .expect_err("silent");
+        assert!(
+            matches!(err, KineticaError::Http(ref m) if m.contains("sent in full")),
+            "got {err:?}"
+        );
         assert!(crate::test_wait::eventually(|| requests.load(Ordering::SeqCst) == 1).await);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(requests.load(Ordering::SeqCst), 1, "sent once");
@@ -1900,9 +2245,12 @@ mod connection_tests {
     #[tokio::test]
     async fn a_read_only_request_timing_out_is_retried() {
         let (url, requests) = spawn_silent_server().await;
-        let err = post(&HyperClient::with_config(&retrying(2, 150)), &format!("{url}show/system/properties"))
-            .await
-            .expect_err("silent");
+        let err = post(
+            &HyperClient::with_config(&retrying(2, 150)),
+            &format!("{url}show/system/properties"),
+        )
+        .await
+        .expect_err("silent");
         assert!(matches!(err, KineticaError::Connection(_)), "got {err:?}");
         // The server counts a request once it has read it, which can come
         // after the client has given up on the last one
@@ -1915,8 +2263,15 @@ mod connection_tests {
 
     #[test]
     fn the_read_only_endpoints_are_repeatable() {
-        for path in ["/show/table", "/gpudb-0/show/types", "/admin/show/shards", "/show/system/properties/",
-                     "/show/system/status", "/show/files", "/show/directories"] {
+        for path in [
+            "/show/table",
+            "/gpudb-0/show/types",
+            "/admin/show/shards",
+            "/show/system/properties/",
+            "/show/system/status",
+            "/show/files",
+            "/show/directories",
+        ] {
             assert!(is_repeatable_endpoint(path), "{path}");
         }
         for path in ["/insert/records", "/execute/sql", "/show/table/x", "/", ""] {
@@ -1939,7 +2294,10 @@ mod connection_tests {
 
     /// Headers with only Basic credentials.
     fn basic_auth() -> RequestHeaders {
-        RequestHeaders { authorization: Some("Basic dXNlcjpwYXNz".to_string()), ..Default::default() }
+        RequestHeaders {
+            authorization: Some("Basic dXNlcjpwYXNz".to_string()),
+            ..Default::default()
+        }
     }
 
     /// The headers of the request a client sends, as received, in order.
@@ -1960,7 +2318,9 @@ mod connection_tests {
                 if let Some(tx) = tx.lock().take() {
                     let _ = tx.send(head);
                 }
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n").await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .await;
             }
         })
         .await;
@@ -1969,14 +2329,20 @@ mod connection_tests {
             .await
             .expect("answered");
         let head = String::from_utf8(rx.await.unwrap()).unwrap();
-        head.lines().skip(1).filter(|l| !l.is_empty()).map(str::to_lowercase).collect()
+        head.lines()
+            .skip(1)
+            .filter(|l| !l.is_empty())
+            .map(str::to_lowercase)
+            .collect()
     }
 
     #[tokio::test]
     async fn the_servers_reason_phrase_is_kept() {
         let (url, _) = spawn_server(|mut stream| async move {
             read_request_head(&mut stream).await;
-            let _ = stream.write_all(b"HTTP/1.1 503 Kinetica is exiting\r\nContent-Length: 0\r\n\r\n").await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 503 Kinetica is exiting\r\nContent-Length: 0\r\n\r\n")
+                .await;
         })
         .await;
         let mut config = config(5_000);
@@ -1985,7 +2351,10 @@ mod connection_tests {
             .post_binary_raw(&url, b"payload".to_vec(), &RequestHeaders::default(), false)
             .await
             .expect("answered");
-        assert_eq!((resp.status, resp.reason.as_str()), (503, "Kinetica is exiting"));
+        assert_eq!(
+            (resp.status, resp.reason.as_str()),
+            (503, "Kinetica is exiting")
+        );
     }
 
     // The caller's headers, the session, the HA sync mode, the authorization,
@@ -1994,7 +2363,10 @@ mod connection_tests {
     #[tokio::test]
     async fn requests_carry_the_expected_headers() {
         let headers = sent_headers(RequestHeaders {
-            user: vec![("X-Custom".to_string(), "1".to_string()), ("X-Kinetica-Client".to_string(), "c/1".to_string())],
+            user: vec![
+                ("X-Custom".to_string(), "1".to_string()),
+                ("X-Kinetica-Client".to_string(), "c/1".to_string()),
+            ],
             session: Some("s-1".to_string()),
             ha_sync_mode: Some("REPL_SYNC".to_string()),
             authorization: Some("Bearer t".to_string()),
@@ -2019,7 +2391,9 @@ mod connection_tests {
 
         let headers = sent_headers(RequestHeaders::default()).await;
         assert!(!headers.iter().any(|h| {
-            h.starts_with("authorization:") || h.starts_with("x-kinetica-group:") || h.starts_with("x-kinetica-session:")
+            h.starts_with("authorization:")
+                || h.starts_with("x-kinetica-group:")
+                || h.starts_with("x-kinetica-session:")
         }));
         assert!(!headers.iter().any(|h| h.starts_with("connection:")));
     }
@@ -2051,9 +2425,17 @@ mod connection_tests {
     #[tokio::test]
     async fn an_upload_longer_than_the_timeout_is_not_cut_off() {
         const BODY: usize = 32 << 20;
-        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        let socket =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
         socket.set_recv_buffer_size(64 << 10).unwrap();
-        socket.bind(&"127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap().into()).unwrap();
+        socket
+            .bind(
+                &"127.0.0.1:0"
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap()
+                    .into(),
+            )
+            .unwrap();
         socket.listen(16).unwrap();
         socket.set_nonblocking(true).unwrap();
         let listener = TcpListener::from_std(std::net::TcpListener::from(socket)).unwrap();
@@ -2064,7 +2446,9 @@ mod connection_tests {
             tokio::time::sleep(Duration::from_secs(1)).await;
             let mut body = vec![0u8; BODY];
             if stream.read_exact(&mut body).await.is_ok() {
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
             }
         });
 
@@ -2074,7 +2458,10 @@ mod connection_tests {
             .await
             .expect("sent whole");
         assert_eq!(resp.body.as_ref(), b"ok");
-        assert!(started.elapsed() > Duration::from_secs(1), "the upload outlasted the timeout");
+        assert!(
+            started.elapsed() > Duration::from_secs(1),
+            "the upload outlasted the timeout"
+        );
     }
 
     // The timeout bounds each read of the body, not the whole of it: a body
@@ -2084,7 +2471,9 @@ mod connection_tests {
     async fn the_timeout_bounds_each_read_of_the_body() {
         let (url, _) = spawn_server(|mut stream| async move {
             read_request(&mut stream).await;
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n").await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
+                .await;
             for _ in 0..5 {
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 let _ = stream.write_all(b"ab").await;
@@ -2097,11 +2486,16 @@ mod connection_tests {
             .await
             .expect("read whole");
         assert_eq!(resp.body.as_ref(), b"ababababab");
-        assert!(started.elapsed() > Duration::from_millis(800), "the body outlasted the timeout");
+        assert!(
+            started.elapsed() > Duration::from_millis(800),
+            "the body outlasted the timeout"
+        );
 
         let (url, _) = spawn_server(|mut stream| async move {
             read_request(&mut stream).await;
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab").await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab")
+                .await;
             tokio::time::sleep(Duration::from_secs(5)).await;
         })
         .await;
@@ -2110,7 +2504,11 @@ mod connection_tests {
             .await
             .unwrap_err();
         assert!(matches!(err, KineticaError::Http(_)), "{err}");
-        assert!(err.to_string().contains("Timed out after 300 ms waiting for the response body"), "{err}");
+        assert!(
+            err.to_string()
+                .contains("Timed out after 300 ms waiting for the response body"),
+            "{err}"
+        );
     }
 
     #[tokio::test]
@@ -2126,7 +2524,11 @@ mod connection_tests {
         let err = client.get_text(&url).await.expect_err("should time out");
 
         assert!(matches!(err, KineticaError::Connection(_)), "got {err:?}");
-        assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
@@ -2134,7 +2536,9 @@ mod connection_tests {
         let (url, _) = spawn_server(|mut stream| async move {
             read_request_head(&mut stream).await;
             // Promise a body, send part of it, then stall.
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial").await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial")
+                .await;
             tokio::time::sleep(Duration::from_secs(30)).await;
         })
         .await;
@@ -2146,7 +2550,10 @@ mod connection_tests {
             .expect_err("should time out");
 
         // A body that stalls is a submit failure, not a connection failure.
-        assert!(matches!(err, KineticaError::Http(ref m) if m.contains("body")), "got {err:?}");
+        assert!(
+            matches!(err, KineticaError::Http(ref m) if m.contains("body")),
+            "got {err:?}"
+        );
     }
 
     #[tokio::test]
@@ -2176,7 +2583,11 @@ mod connection_tests {
     async fn a_connection_is_not_reused_past_its_time_to_live() {
         let (url, accepted) = spawn_server(|mut stream| async move {
             while read_request_head(&mut stream).await {
-                if stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.is_err() {
+                if stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -2189,20 +2600,35 @@ mod connection_tests {
         });
         assert_eq!(client.get_text(&url).await.unwrap(), "ok");
         assert_eq!(post(&client, &url).await.unwrap().body.as_ref(), b"ok");
-        assert_eq!(accepted.load(Ordering::SeqCst), 1, "reused within its time to live");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "reused within its time to live"
+        );
 
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!(post(&client, &url).await.unwrap().body.as_ref(), b"ok");
         assert_eq!(client.get_text(&url).await.unwrap(), "ok");
-        assert_eq!(accepted.load(Ordering::SeqCst), 2, "a new connection once the first had lived its time");
-        assert_eq!(HttpClientConfig::default().connection_time_to_live, Duration::from_secs(60));
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "a new connection once the first had lived its time"
+        );
+        assert_eq!(
+            HttpClientConfig::default().connection_time_to_live,
+            Duration::from_secs(60)
+        );
     }
 
     #[tokio::test]
     async fn sequential_requests_reuse_one_connection() {
         let (url, accepted) = spawn_server(|mut stream| async move {
             while read_request_head(&mut stream).await {
-                if stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.is_err() {
+                if stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -2224,7 +2650,11 @@ mod connection_tests {
     /// A server that answers each request after `delay`. Servers given the
     /// same `in_flight` counter share it, so `peak` records the most requests
     /// they were handling at the same moment.
-    async fn spawn_slow_server(delay: Duration, in_flight: Arc<AtomicUsize>, peak: Arc<AtomicUsize>) -> String {
+    async fn spawn_slow_server(
+        delay: Duration,
+        in_flight: Arc<AtomicUsize>,
+        peak: Arc<AtomicUsize>,
+    ) -> String {
         let (url, _) = spawn_server(move |mut stream| {
             let (in_flight, peak) = (in_flight.clone(), peak.clone());
             async move {
@@ -2233,7 +2663,11 @@ mod connection_tests {
                     peak.fetch_max(now, Ordering::SeqCst);
                     tokio::time::sleep(delay).await;
                     in_flight.fetch_sub(1, Ordering::SeqCst);
-                    if stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.is_err() {
+                    if stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                 }
@@ -2252,16 +2686,21 @@ mod connection_tests {
     }
 
     async fn fire(client: &HyperClient, urls: &[String], each: usize) {
-        let requests = urls.iter().flat_map(|u| std::iter::repeat_n(u.clone(), each)).map(|u| {
-            let client = client.clone();
-            tokio::spawn(async move { client.get_text(&u).await })
-        });
+        let requests = urls
+            .iter()
+            .flat_map(|u| std::iter::repeat_n(u.clone(), each))
+            .map(|u| {
+                let client = client.clone();
+                tokio::spawn(async move { client.get_text(&u).await })
+            });
         for r in futures_join(requests.collect()).await {
             assert_eq!(r.unwrap().unwrap(), "ok");
         }
     }
 
-    async fn futures_join<T>(handles: Vec<tokio::task::JoinHandle<T>>) -> Vec<Result<T, tokio::task::JoinError>> {
+    async fn futures_join<T>(
+        handles: Vec<tokio::task::JoinHandle<T>>,
+    ) -> Vec<Result<T, tokio::task::JoinError>> {
         let mut out = Vec::with_capacity(handles.len());
         for h in handles {
             out.push(h.await);
@@ -2277,21 +2716,30 @@ mod connection_tests {
         let client = HyperClient::with_config(&limited(2, 40));
         fire(&client, &[url], 6).await;
 
-        assert_eq!(peak.load(Ordering::SeqCst), 2, "at most max_connections_per_host in flight");
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            2,
+            "at most max_connections_per_host in flight"
+        );
     }
 
     #[tokio::test]
     async fn requests_across_hosts_are_capped_in_total() {
         let in_flight = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
-        let a = spawn_slow_server(Duration::from_millis(100), in_flight.clone(), peak.clone()).await;
+        let a =
+            spawn_slow_server(Duration::from_millis(100), in_flight.clone(), peak.clone()).await;
         let b = spawn_slow_server(Duration::from_millis(100), in_flight, peak.clone()).await;
 
         // Each host may take 3, but only 3 in total.
         let client = HyperClient::with_config(&limited(3, 3));
         fire(&client, &[a, b], 4).await;
 
-        assert_eq!(peak.load(Ordering::SeqCst), 3, "at most max_total_connections in flight at once");
+        assert_eq!(
+            peak.load(Ordering::SeqCst),
+            3,
+            "at most max_total_connections in flight at once"
+        );
     }
 
     #[tokio::test]
@@ -2313,8 +2761,14 @@ mod connection_tests {
         let hog = tokio::spawn(async move { busy.get_text(&hog_url).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let err = client.get_text(&url).await.expect_err("no connection should come free");
-        assert!(matches!(err, KineticaError::Connection(ref m) if m.contains("free connection")), "got {err:?}");
+        let err = client
+            .get_text(&url)
+            .await
+            .expect_err("no connection should come free");
+        assert!(
+            matches!(err, KineticaError::Connection(ref m) if m.contains("free connection")),
+            "got {err:?}"
+        );
         hog.abort();
     }
 
@@ -2332,7 +2786,9 @@ mod connection_tests {
             if head.starts_with(b"GET /slow") {
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
-            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
         })
         .await;
 
@@ -2342,7 +2798,9 @@ mod connection_tests {
         let hog = tokio::spawn(async move { busy.get_text(&slow_url).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        let pong = client.get_text_with_timeout(&url, Duration::from_secs(2)).await;
+        let pong = client
+            .get_text_with_timeout(&url, Duration::from_secs(2))
+            .await;
         assert_eq!(pong.expect("health check has its own pool"), "ok");
         hog.abort();
     }
@@ -2363,7 +2821,10 @@ mod connection_tests {
             .await
             .expect_err("a 500 is an error");
 
-        assert_eq!(err.to_string(), "HTTP error: 500 Internal Server Error - boom");
+        assert_eq!(
+            err.to_string(),
+            "HTTP error: 500 Internal Server Error - boom"
+        );
     }
 
     #[test]
@@ -2395,7 +2856,10 @@ mod connection_tests {
     #[test]
     fn defaults_match_the_documented_values() {
         let config = HttpClientConfig::default();
-        assert_eq!(config.request_timeout, None, "no request timeout by default");
+        assert_eq!(
+            config.request_timeout, None,
+            "no request timeout by default"
+        );
         assert_eq!(config.connect_timeout, Some(Duration::from_millis(5_000)));
         assert_eq!(config.max_retries, 3, "three retries by default");
     }
@@ -2414,23 +2878,48 @@ mod authorization_tests {
         assert_eq!(decode_mime("dXNl\r\ncjpw YXNz").unwrap(), b"user:pass");
         assert_eq!(decode_mime("YWI6Yw==").unwrap(), b"ab:c");
         assert_eq!(decode_mime("YWI6Y2Q=").unwrap(), b"ab:cd");
-        assert_eq!(decode_mime("YWI6Yw").unwrap(), b"ab:c", "padding may be left out");
-        assert_eq!(decode_mime("YWI6Yw=!").unwrap_err(), "Base64 padding '=' is misplaced");
-        assert_eq!(decode_mime("YWI6Y").unwrap_err(), "Base64 text ends with a lone character");
-        assert_eq!(decode_mime("YWI6Yw==QQ").unwrap_err(), "Base64 text continues after its padding, at character 9");
+        assert_eq!(
+            decode_mime("YWI6Yw").unwrap(),
+            b"ab:c",
+            "padding may be left out"
+        );
+        assert_eq!(
+            decode_mime("YWI6Yw=!").unwrap_err(),
+            "Base64 padding '=' is misplaced"
+        );
+        assert_eq!(
+            decode_mime("YWI6Y").unwrap_err(),
+            "Base64 text ends with a lone character"
+        );
+        assert_eq!(
+            decode_mime("YWI6Yw==QQ").unwrap_err(),
+            "Base64 text continues after its padding, at character 9"
+        );
         assert_eq!(decode_mime("YWI6Yw== !").unwrap(), b"ab:c");
     }
 
     #[test]
     fn an_oauth_token_wins_over_credentials() {
-        assert_eq!(authorization_header("tok", "user", "pass").as_deref(), Some("Bearer tok"));
+        assert_eq!(
+            authorization_header("tok", "user", "pass").as_deref(),
+            Some("Bearer tok")
+        );
     }
 
     #[test]
     fn credentials_are_sent_as_basic_when_either_is_set() {
-        assert_eq!(authorization_header("", "user", "pass").as_deref(), Some("Basic dXNlcjpwYXNz"));
-        assert_eq!(authorization_header("", "user", "").as_deref(), Some("Basic dXNlcjo="));
-        assert_eq!(authorization_header("", "", "pass").as_deref(), Some("Basic OnBhc3M="));
+        assert_eq!(
+            authorization_header("", "user", "pass").as_deref(),
+            Some("Basic dXNlcjpwYXNz")
+        );
+        assert_eq!(
+            authorization_header("", "user", "").as_deref(),
+            Some("Basic dXNlcjo=")
+        );
+        assert_eq!(
+            authorization_header("", "", "pass").as_deref(),
+            Some("Basic OnBhc3M=")
+        );
     }
 
     #[test]
@@ -2442,10 +2931,22 @@ mod authorization_tests {
     #[test]
     fn credentials_are_base64_of_their_utf8_without_line_breaks() {
         // Each length of final group: 0, 1 and 2 bytes left over.
-        assert_eq!(authorization_header("", "ab", "c").as_deref(), Some("Basic YWI6Yw=="));
-        assert_eq!(authorization_header("", "ab", "cd").as_deref(), Some("Basic YWI6Y2Q="));
-        assert_eq!(authorization_header("", "ab", "cde").as_deref(), Some("Basic YWI6Y2Rl"));
-        assert_eq!(authorization_header("", "ü", "ß").as_deref(), Some("Basic w7w6w58="));
+        assert_eq!(
+            authorization_header("", "ab", "c").as_deref(),
+            Some("Basic YWI6Yw==")
+        );
+        assert_eq!(
+            authorization_header("", "ab", "cd").as_deref(),
+            Some("Basic YWI6Y2Q=")
+        );
+        assert_eq!(
+            authorization_header("", "ab", "cde").as_deref(),
+            Some("Basic YWI6Y2Rl")
+        );
+        assert_eq!(
+            authorization_header("", "ü", "ß").as_deref(),
+            Some("Basic w7w6w58=")
+        );
         let long = authorization_header("", &"u".repeat(60), &"p".repeat(60)).unwrap();
         assert!(!long.contains('\n') && !long.contains('\r'));
     }

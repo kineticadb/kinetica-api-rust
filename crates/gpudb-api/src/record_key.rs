@@ -1,8 +1,8 @@
-use std::io::Cursor;
-use std::sync::LazyLock;
+use chrono::{Datelike, Months, NaiveDate, Timelike};
 use murmur3::murmur3_x64_128;
 use regex::Regex;
-use chrono::{Datelike, Timelike, NaiveDate, Months};
+use std::io::Cursor;
+use std::sync::LazyLock;
 
 use crate::errors::KineticaError;
 use crate::record_key_builder::is_unsigned_long;
@@ -18,9 +18,8 @@ const MAX_SUPPORTED_YEAR: i32 = 2900;
 // `^...$` takes the whole text, a trailing newline included.
 
 /// Date: `YYYY-MM-DD`
-static DATE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^([0-9]{4})-([0-9]{2})-([0-9]{2})$").unwrap()
-});
+static DATE_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([0-9]{4})-([0-9]{2})-([0-9]{2})$").unwrap());
 
 /// IPv4: a dotted quad of one to three digits each
 static IPV4_REGEX: LazyLock<Regex> = LazyLock::new(|| {
@@ -30,18 +29,22 @@ static IPV4_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 /// Datetime: `YYYY-MM-DD H:MM:SS[.mmm]`, one space between date and time, a
 /// one- or two-digit hour, and exactly three digits of milliseconds
 static DATETIME_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^([0-9]{4})-([0-9]{2})-([0-9]{2}) ([0-9]{1,2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{3}))?$").unwrap()
+    Regex::new(
+        r"^([0-9]{4})-([0-9]{2})-([0-9]{2}) ([0-9]{1,2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{3}))?$",
+    )
+    .unwrap()
 });
 
 /// Time: `H:MM:SS[.mmm]`, a one- or two-digit hour, and exactly three digits
 /// of milliseconds
-static TIME_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^([0-9]{1,2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{3}))?$").unwrap()
-});
+static TIME_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([0-9]{1,2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{3}))?$").unwrap());
 
 /// The number a regex group of at most four ASCII digits spells.
 fn digits(group: &str) -> i32 {
-    group.bytes().fold(0, |n, digit| n * 10 + i32::from(digit - b'0'))
+    group
+        .bytes()
+        .fold(0, |n, digit| n * 10 + i32::from(digit - b'0'))
 }
 
 /// Pre-compiled regex for UUID parsing (8-4-4-4-12 hex format).
@@ -189,7 +192,9 @@ impl RecordKey {
     }
 
     pub fn route(&self, routing_table: &[i32]) -> usize {
-        if routing_table.is_empty() { return 0; }
+        if routing_table.is_empty() {
+            return 0;
+        }
         let hash = self.routing_hash as i64;
         let index = (hash % (routing_table.len() as i64)).unsigned_abs() as usize;
         (routing_table[index] - 1) as usize
@@ -201,15 +206,21 @@ impl RecordKey {
         self.routing_hash = (h128 & 0xFFFFFFFFFFFFFFFF) as u64;
     }
 
-    pub fn push_i32(&mut self, v: i32) { self.buffer.extend_from_slice(&v.to_le_bytes()); }
-    pub fn push_i64(&mut self, v: i64) { self.buffer.extend_from_slice(&v.to_le_bytes()); }
+    pub fn push_i32(&mut self, v: i32) {
+        self.buffer.extend_from_slice(&v.to_le_bytes());
+    }
+    pub fn push_i64(&mut self, v: i64) {
+        self.buffer.extend_from_slice(&v.to_le_bytes());
+    }
 
     pub fn push_f32(&mut self, v: f32) {
-        self.buffer.extend_from_slice(&canonicalize_f32_key(v).to_le_bytes());
+        self.buffer
+            .extend_from_slice(&canonicalize_f32_key(v).to_le_bytes());
     }
 
     pub fn push_f64(&mut self, v: f64) {
-        self.buffer.extend_from_slice(&canonicalize_f64_key(v).to_le_bytes());
+        self.buffer
+            .extend_from_slice(&canonicalize_f64_key(v).to_le_bytes());
     }
 
     /// Appends a null value of a type whose encoding is `width` bytes wide:
@@ -236,8 +247,12 @@ impl RecordKey {
     pub fn push_char(&mut self, val: &str, length: usize) {
         let bytes = val.as_bytes();
         let len = bytes.len().min(length);
-        for _ in 0..(length - len) { self.buffer.push(0); }
-        for i in (0..len).rev() { self.buffer.push(bytes[i]); } // Match Go's reversed packing
+        for _ in 0..(length - len) {
+            self.buffer.push(0);
+        }
+        for i in (0..len).rev() {
+            self.buffer.push(bytes[i]);
+        } // Match Go's reversed packing
     }
 
     pub fn push_string(&mut self, val: &str) {
@@ -273,8 +288,11 @@ impl RecordKey {
         };
 
         // Parentheses fix bit-shift generic ambiguity
-        let packed: i32 = ((y - 1900) << 21) | (m << 17) | (d << 12) |
-            ((dt.ordinal() as i32) << 3) | (dt.weekday().number_from_sunday() as i32);
+        let packed: i32 = ((y - 1900) << 21)
+            | (m << 17)
+            | (d << 12)
+            | ((dt.ordinal() as i32) << 3)
+            | (dt.weekday().number_from_sunday() as i32);
         self.push_i32(packed);
     }
 
@@ -368,7 +386,9 @@ impl RecordKey {
         };
         let Some(rolled) = date
             .and_hms_opt(0, 0, 0)
-            .and_then(|midnight| midnight.checked_add_signed(chrono::Duration::seconds(hour * 3600 + min * 60 + sec)))
+            .and_then(|midnight| {
+                midnight.checked_add_signed(chrono::Duration::seconds(hour * 3600 + min * 60 + sec))
+            })
             .map(|date_time| date_time.date())
         else {
             self.push_i64(0);
@@ -435,15 +455,15 @@ impl RecordKey {
             let group3 = u16::from_str_radix(&c[3], 16).unwrap_or(0); // 4 hex digits
             let group4 = u16::from_str_radix(&c[4], 16).unwrap_or(0); // 4 hex digits
             let group5_first = u16::from_str_radix(&c[5], 16).unwrap_or(0); // 4 hex digits
-            let group5_last = u32::from_str_radix(&c[6], 16).unwrap_or(0);  // 8 hex digits
+            let group5_last = u32::from_str_radix(&c[6], 16).unwrap_or(0); // 8 hex digits
 
             // Write in the specific order (little-endian within each group)
-            self.buffer.extend_from_slice(&group5_last.to_le_bytes());   // Bytes 0-3
-            self.buffer.extend_from_slice(&group5_first.to_le_bytes());  // Bytes 4-5
-            self.buffer.extend_from_slice(&group4.to_le_bytes());        // Bytes 6-7
-            self.buffer.extend_from_slice(&group3.to_le_bytes());        // Bytes 8-9
-            self.buffer.extend_from_slice(&group2.to_le_bytes());        // Bytes 10-11
-            self.buffer.extend_from_slice(&group1.to_le_bytes());        // Bytes 12-15
+            self.buffer.extend_from_slice(&group5_last.to_le_bytes()); // Bytes 0-3
+            self.buffer.extend_from_slice(&group5_first.to_le_bytes()); // Bytes 4-5
+            self.buffer.extend_from_slice(&group4.to_le_bytes()); // Bytes 6-7
+            self.buffer.extend_from_slice(&group3.to_le_bytes()); // Bytes 8-9
+            self.buffer.extend_from_slice(&group2.to_le_bytes()); // Bytes 10-11
+            self.buffer.extend_from_slice(&group1.to_le_bytes()); // Bytes 12-15
         } else {
             // Invalid UUID - write 16 zero bytes
             for _ in 0..16 {
@@ -476,7 +496,9 @@ impl RecordKey {
         }
 
         // Twenty digits at most, so the value fits a u128.
-        let value = val.bytes().fold(0u128, |n, digit| n * 10 + u128::from(digit - b'0'));
+        let value = val
+            .bytes()
+            .fold(0u128, |n, digit| n * 10 + u128::from(digit - b'0'));
         self.buffer.extend_from_slice(&(value as u64).to_le_bytes());
         Ok(())
     }
@@ -505,8 +527,8 @@ impl RecordKey {
     /// precision of up to 18 takes 8 bytes and a wider one 12, both two's
     /// complement.
     pub fn push_decimal(&mut self, val: &str, precision: usize, scale: usize) {
-        let unscaled = crate::big_decimal::parse_decimal_value(val, precision, scale)
-            .unwrap_or_default();
+        let unscaled =
+            crate::big_decimal::parse_decimal_value(val, precision, scale).unwrap_or_default();
         if precision <= 18 {
             let (low, _) = crate::big_decimal::low_bits(&unscaled, 64);
             self.push_i64(low as i64);
@@ -628,7 +650,10 @@ mod tests {
 
         // The boundaries themselves are in range
         for good in ["1000-01-01", "2900-12-31"] {
-            assert!(key_with(|k| k.push_date(good)).is_valid, "{good} should be accepted");
+            assert!(
+                key_with(|k| k.push_date(good)).is_valid,
+                "{good} should be accepted"
+            );
         }
     }
 
@@ -670,7 +695,10 @@ mod tests {
 
         let march_first = NaiveDate::from_ymd_opt(2020, 3, 1).unwrap();
         assert_eq!((packed >> 3) & 0x1ff, march_first.ordinal() as i32);
-        assert_eq!(packed & 0x7, march_first.weekday().number_from_sunday() as i32);
+        assert_eq!(
+            packed & 0x7,
+            march_first.weekday().number_from_sunday() as i32
+        );
     }
 
     #[test]
@@ -754,13 +782,37 @@ mod tests {
         ("0", "0000000000000000", 3478107235931676136),
         ("1", "0100000000000000", 1967286128051477038),
         ("256", "0001000000000000", 8985795910368437836),
-        ("9223372036854775807", "ffffffffffffff7f", -336274049380840307),
-        ("9223372036854775808", "0000000000000080", 1756303889014446759),
-        ("18446744073709551615", "ffffffffffffffff", 7895661345696739197),
+        (
+            "9223372036854775807",
+            "ffffffffffffff7f",
+            -336274049380840307,
+        ),
+        (
+            "9223372036854775808",
+            "0000000000000080",
+            1756303889014446759,
+        ),
+        (
+            "18446744073709551615",
+            "ffffffffffffffff",
+            7895661345696739197,
+        ),
         // Twenty digits above u64::MAX keep their low 64 bits.
-        ("18446744073709551616", "0000000000000000", 3478107235931676136),
-        ("99999999999999999999", "ffff0f632d5ec76b", -874268977331904208),
-        ("00000000000000000001", "0100000000000000", 1967286128051477038),
+        (
+            "18446744073709551616",
+            "0000000000000000",
+            3478107235931676136,
+        ),
+        (
+            "99999999999999999999",
+            "ffff0f632d5ec76b",
+            -874268977331904208,
+        ),
+        (
+            "00000000000000000001",
+            "0100000000000000",
+            1967286128051477038,
+        ),
     ];
 
     #[test]
@@ -779,7 +831,15 @@ mod tests {
     #[test]
     fn a_ulong_that_is_not_digits_is_refused() {
         // The last is two Arabic-Indic digits, which the server refuses.
-        for value in ["", "abc", "+5", "-1", " 1", "123456789012345678901", "\u{661}\u{662}"] {
+        for value in [
+            "",
+            "abc",
+            "+5",
+            "-1",
+            " 1",
+            "123456789012345678901",
+            "\u{661}\u{662}",
+        ] {
             let mut key = RecordKey::new(8);
             let err = key.push_ulong(value).unwrap_err();
             assert_eq!(
@@ -808,19 +868,49 @@ mod tests {
         ("time", "12:00:00.1234", "00000000", false),
         ("time", "\u{661}\u{662}:00:00", "00000000", false),
         ("time", "12:00:00\n", "00000000", false),
-        ("datetime", "2020-06-15 12:30:45.123", "40a7f6683df60c0f", true),
+        (
+            "datetime",
+            "2020-06-15 12:30:45.123",
+            "40a7f6683df60c0f",
+            true,
+        ),
         ("datetime", "2020-06-15 1:30:45", "40a70068bdf00c0f", true),
-        ("datetime", "2020-06-15  12:30:45", "0000000000000000", false),
-        ("datetime", "2020-06-15\t12:30:45", "0000000000000000", false),
+        (
+            "datetime",
+            "2020-06-15  12:30:45",
+            "0000000000000000",
+            false,
+        ),
+        (
+            "datetime",
+            "2020-06-15\t12:30:45",
+            "0000000000000000",
+            false,
+        ),
         ("datetime", "2020-12-31 24:00:00", "c001000000fc190f", true),
         ("datetime", "2020-06-15 23:99:99", "60a80018c7fb0c0f", true),
         ("datetime", "2020-02-30 12:00:00", "203d000000e6050f", true),
-        ("datetime", "2020-06-15 12:30:45.5", "0000000000000000", false),
+        (
+            "datetime",
+            "2020-06-15 12:30:45.5",
+            "0000000000000000",
+            false,
+        ),
         ("datetime", "2020-06-15 99:00:00", "c0ab000080f10c0f", true),
-        ("datetime", "\u{662}020-06-15 12:00:00", "0000000000000000", false),
+        (
+            "datetime",
+            "\u{662}020-06-15 12:00:00",
+            "0000000000000000",
+            false,
+        ),
         ("date", "2020-06-15", "3af50c0f", true),
         ("date", "2020-13-40", "43811a0f", true),
-        ("date", "\u{662}\u{660}\u{662}\u{660}-06-15", "00000000", false),
+        (
+            "date",
+            "\u{662}\u{660}\u{662}\u{660}-06-15",
+            "00000000",
+            false,
+        ),
         ("ipv4", "10.0.0.1", "0100000a", true),
         ("ipv4", "255.255.255.255", "ffffffff", true),
         ("ipv4", "999.1.1.1", "00000000", false),
@@ -840,7 +930,11 @@ mod tests {
                 _ => unreachable!(),
             });
             let hex: String = key.bytes().iter().map(|b| format!("{b:02x}")).collect();
-            assert_eq!((hex.as_str(), key.is_valid), (bytes, valid), "{kind} {value:?}");
+            assert_eq!(
+                (hex.as_str(), key.is_valid),
+                (bytes, valid),
+                "{kind} {value:?}"
+            );
         }
     }
 }

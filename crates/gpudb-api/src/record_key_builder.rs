@@ -1,14 +1,20 @@
-use crate::KineticaError;
 use crate::bulk_inserter_common::ShardKeyValue;
 use crate::generic_record::Type;
-use crate::text_format::{double_to_string, float_to_string};
 use crate::record_key::RecordKey;
+use crate::text_format::{double_to_string, float_to_string};
+use crate::KineticaError;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-pub struct KineticaType { pub columns: Vec<Column> }
+pub struct KineticaType {
+    pub columns: Vec<Column>,
+}
 #[derive(Clone)]
-pub struct Column { pub name: String, pub data_type: String, pub properties: Vec<String> }
+pub struct Column {
+    pub name: String,
+    pub data_type: String,
+    pub properties: Vec<String>,
+}
 
 /// A `decimal` column's precision where its property gives none.
 const DEFAULT_DECIMAL_PRECISION: usize = 18;
@@ -47,8 +53,13 @@ pub enum ShardColumnType {
     Ipv4,
     Uuid,
     Ulong,
-    Decimal { precision: usize, scale: usize },
-    Char { length: usize },
+    Decimal {
+        precision: usize,
+        scale: usize,
+    },
+    Char {
+        length: usize,
+    },
     /// Anything else, hashed as a string. This is the encoding for `string`
     /// columns and the fallback for a type the server adds that this client
     /// does not know yet.
@@ -73,9 +84,14 @@ impl ShardColumnType {
             let what = col
                 .properties
                 .iter()
-                .find(|p| *p == "json" || *p == "wkt" || p.starts_with("array") || p.starts_with("vector"))
+                .find(|p| {
+                    *p == "json" || *p == "wkt" || p.starts_with("array") || p.starts_with("vector")
+                })
                 .unwrap_or(&col.data_type);
-            Err(KineticaError::Config(format!("Cannot use column <{}> as a key; type/property <{what}>", col.name)))
+            Err(KineticaError::Config(format!(
+                "Cannot use column <{}> as a key; type/property <{what}>",
+                col.name
+            )))
         };
 
         if has("boolean") {
@@ -162,10 +178,8 @@ impl ShardColumnType {
             })
             .and_then(|(p, s)| Some((p.parse().ok()?, s.parse().ok()?)));
 
-        let (precision, scale) = precision_and_scale.unwrap_or((
-            DEFAULT_DECIMAL_PRECISION,
-            DEFAULT_DECIMAL_SCALE,
-        ));
+        let (precision, scale) =
+            precision_and_scale.unwrap_or((DEFAULT_DECIMAL_PRECISION, DEFAULT_DECIMAL_SCALE));
         Self::Decimal { precision, scale }
     }
 
@@ -185,11 +199,16 @@ impl ShardColumnType {
             | Self::Ulong
             | Self::String => 8,
             Self::Uuid => 16,
-            Self::Decimal { precision, .. } => if precision > 18 { 12 } else { 8 },
+            Self::Decimal { precision, .. } => {
+                if precision > 18 {
+                    12
+                } else {
+                    8
+                }
+            }
             Self::Char { length } => length,
         }
     }
-
 }
 
 /// The message for a record whose key cannot be built.
@@ -342,7 +361,8 @@ pub(crate) fn add_shard_value(
             let number = match *value {
                 ShardKeyValue::Boolean(_) => {
                     return Err(UnshardableValue(
-                        "Unsupported key value type: bool. Expected a number or decimal text.".to_string(),
+                        "Unsupported key value type: bool. Expected a number or decimal text."
+                            .to_string(),
                     ))
                 }
                 ShardKeyValue::Int(v) => Some(v.to_string()),
@@ -356,9 +376,13 @@ pub(crate) fn add_shard_value(
                 _ => None,
             };
             let text = match number {
-                Some(number) => Cow::Owned(crate::big_decimal::number_text_at_scale(&number, scale).ok_or_else(
-                    || UnshardableValue(format!("{number} has more decimal places than the column's scale of {scale}")),
-                )?),
+                Some(number) => Cow::Owned(
+                    crate::big_decimal::number_text_at_scale(&number, scale).ok_or_else(|| {
+                        UnshardableValue(format!(
+                            "{number} has more decimal places than the column's scale of {scale}"
+                        ))
+                    })?,
+                ),
                 None => Cow::Borrowed(text()?),
             };
             // Then the column is validated, and the text encoded
@@ -486,7 +510,10 @@ impl RecordKeyBuilder {
         // the two would hash PRIMARY KEY(a,b), SHARD KEY(a) on (a,b) and target
         // the wrong rank.
         let columns_with = |property: &str| -> Vec<usize> {
-            table_type.columns.iter().enumerate()
+            table_type
+                .columns
+                .iter()
+                .enumerate()
                 .filter(|(_, col)| col.properties.iter().any(|p| p == property))
                 .map(|(i, _)| i)
                 .collect()
@@ -509,7 +536,12 @@ impl RecordKeyBuilder {
             .map(|&idx| table_type.columns[idx].name.clone())
             .collect();
 
-        Ok(Self { shard_indices, shard_types, buffer_size, shard_column_names })
+        Ok(Self {
+            shard_indices,
+            shard_types,
+            buffer_size,
+            shard_column_names,
+        })
     }
 
     /// Builds the key builder for records of `record_type`.
@@ -545,7 +577,9 @@ impl RecordKeyBuilder {
         &self,
         shard_values: &[(&str, ShardKeyValue<'_>)],
     ) -> Result<Option<RecordKey>, KineticaError> {
-        if self.shard_indices.is_empty() { return Ok(None); }
+        if self.shard_indices.is_empty() {
+            return Ok(None);
+        }
 
         let mut key = RecordKey::new(self.buffer_size);
 
@@ -557,7 +591,8 @@ impl RecordKeyBuilder {
                 Some(&shard_values[i].1)
             } else {
                 // Slow path: linear search
-                shard_values.iter()
+                shard_values
+                    .iter()
                     .find(|(name, _)| *name == col_name)
                     .map(|(_, v)| v)
             };
@@ -589,7 +624,10 @@ impl RecordKeyBuilder {
             // Every value arrives as text here; the shared dispatch's string
             // handling is what turns it into the column's encoding.
             let ty = self.shard_types[i];
-            let value = routing_map.get(col_name).map(String::as_str).unwrap_or_default();
+            let value = routing_map
+                .get(col_name)
+                .map(String::as_str)
+                .unwrap_or_default();
             let parsed = parse_shard_value(ty, value).unwrap_or(ShardKeyValue::Null);
             // A parsed value is always of a type its column accepts, but a
             // ulong's text may still not be digits; that fails before writing
@@ -612,7 +650,10 @@ impl RecordKeyBuilder {
     /// columns, a value its column's type does not accept, and a UUID that
     /// does not read as one, which an ingest would write as zero: nothing will
     /// substitute a usable value for one given expressly to be looked up.
-    pub fn build(&self, key_values: &[ShardKeyValue<'_>]) -> Result<Option<RecordKey>, KineticaError> {
+    pub fn build(
+        &self,
+        key_values: &[ShardKeyValue<'_>],
+    ) -> Result<Option<RecordKey>, KineticaError> {
         if self.shard_indices.is_empty() {
             return Ok(None);
         }
@@ -755,14 +796,18 @@ impl RecordKeyBuilder {
                     };
                     result.push(if truth { '1' } else { '0' });
                 }
-                ShardColumnType::Int | ShardColumnType::Int8 | ShardColumnType::Int16 => match *value {
-                    ShardKeyValue::Int(v) => result.push_str(&v.to_string()),
-                    ShardKeyValue::Int8(v) => result.push_str(&v.to_string()),
-                    ShardKeyValue::Int16(v) => result.push_str(&v.to_string()),
-                    _ => return Err(cast("i32")),
-                },
+                ShardColumnType::Int | ShardColumnType::Int8 | ShardColumnType::Int16 => {
+                    match *value {
+                        ShardKeyValue::Int(v) => result.push_str(&v.to_string()),
+                        ShardKeyValue::Int8(v) => result.push_str(&v.to_string()),
+                        ShardKeyValue::Int16(v) => result.push_str(&v.to_string()),
+                        _ => return Err(cast("i32")),
+                    }
+                }
                 ShardColumnType::Long | ShardColumnType::Timestamp => match *value {
-                    ShardKeyValue::Long(v) | ShardKeyValue::Timestamp(v) => result.push_str(&v.to_string()),
+                    ShardKeyValue::Long(v) | ShardKeyValue::Timestamp(v) => {
+                        result.push_str(&v.to_string())
+                    }
                     _ => return Err(cast("i64")),
                 },
             }
@@ -786,11 +831,18 @@ mod shard_dispatch_tests {
     fn col(name: &str, data_type: &str, props: &[&str]) -> Column {
         let mut properties: Vec<String> = props.iter().map(|p| (*p).to_string()).collect();
         properties.push("shard_key".to_string());
-        Column { name: name.to_string(), data_type: data_type.to_string(), properties }
+        Column {
+            name: name.to_string(),
+            data_type: data_type.to_string(),
+            properties,
+        }
     }
 
     fn builder_for(data_type: &str, props: &[&str]) -> RecordKeyBuilder {
-        RecordKeyBuilder::new(&KineticaType { columns: vec![col("k", data_type, props)] }).expect("shardable key")
+        RecordKeyBuilder::new(&KineticaType {
+            columns: vec![col("k", data_type, props)],
+        })
+        .expect("shardable key")
     }
 
     // Every shard-key type, as (data_type, properties, width in bytes).
@@ -819,7 +871,10 @@ mod shard_dispatch_tests {
     fn a_null_value_encodes_as_zero_bytes() {
         for &(data_type, props, width) in ALL_KEY_TYPES {
             let b = builder_for(data_type, props);
-            let key = b.build_typed(&[("k", ShardKeyValue::Null)]).expect("built").expect("key");
+            let key = b
+                .build_typed(&[("k", ShardKeyValue::Null)])
+                .expect("built")
+                .expect("key");
             assert_eq!(key.bytes(), vec![0u8; width], "{data_type} {props:?}");
         }
     }
@@ -828,7 +883,10 @@ mod shard_dispatch_tests {
     fn a_value_the_record_does_not_supply_encodes_as_null() {
         for &(data_type, props, width) in ALL_KEY_TYPES {
             let b = builder_for(data_type, props);
-            let key = b.build_typed(&[("other", ShardKeyValue::Int(1))]).expect("built").expect("key");
+            let key = b
+                .build_typed(&[("other", ShardKeyValue::Int(1))])
+                .expect("built")
+                .expect("key");
             assert_eq!(key.bytes(), vec![0u8; width], "{data_type} {props:?}");
         }
     }
@@ -837,8 +895,14 @@ mod shard_dispatch_tests {
     fn a_null_string_is_not_the_empty_string() {
         // A null writes a zero long; the empty string writes its hash.
         let b = builder_for("string", &[]);
-        let null = b.build_typed(&[("k", ShardKeyValue::Null)]).expect("built").expect("key");
-        let empty = b.build_typed(&[("k", ShardKeyValue::String(""))]).expect("built").expect("key");
+        let null = b
+            .build_typed(&[("k", ShardKeyValue::Null)])
+            .expect("built")
+            .expect("key");
+        let empty = b
+            .build_typed(&[("k", ShardKeyValue::String(""))])
+            .expect("built")
+            .expect("key");
         assert_ne!(null.bytes(), empty.bytes());
     }
 
@@ -847,15 +911,20 @@ mod shard_dispatch_tests {
     fn routes_alike(data_type: &str, props: &[&str], typed: ShardKeyValue<'_>) {
         let b = builder_for(data_type, props);
 
-        let ingest = b.build_typed(&[("k", typed)]).expect("built").expect("ingest key");
+        let ingest = b
+            .build_typed(&[("k", typed)])
+            .expect("built")
+            .expect("ingest key");
         let lookup = b.build(&[typed]).expect("lookup key").expect("keyed");
 
         assert_eq!(
-            ingest.bytes(), lookup.bytes(),
+            ingest.bytes(),
+            lookup.bytes(),
             "{data_type}: ingest and look-up encoded {typed:?} differently"
         );
         assert_eq!(
-            ingest.routing_hash(), lookup.routing_hash(),
+            ingest.routing_hash(),
+            lookup.routing_hash(),
             "{data_type}: ingest and look-up would route {typed:?} to different ranks"
         );
         assert_eq!(
@@ -887,10 +956,21 @@ mod shard_dispatch_tests {
         let b = builder_for("string", &["decimal(30,4)"]);
         assert_eq!(b.buffer_size, 12);
 
-        let lookup = b.build(&[ShardKeyValue::Decimal("123.45")]).expect("lookup key").expect("keyed");
-        assert_eq!(lookup.bytes().len(), 12, "look-up must fill the reserved width");
+        let lookup = b
+            .build(&[ShardKeyValue::Decimal("123.45")])
+            .expect("lookup key")
+            .expect("keyed");
+        assert_eq!(
+            lookup.bytes().len(),
+            12,
+            "look-up must fill the reserved width"
+        );
 
-        routes_alike("string", &["decimal(30,4)"], ShardKeyValue::Decimal("123.45"));
+        routes_alike(
+            "string",
+            &["decimal(30,4)"],
+            ShardKeyValue::Decimal("123.45"),
+        );
     }
 
     /// The regression guard for the two above: the numeric encoding and the
@@ -901,7 +981,13 @@ mod shard_dispatch_tests {
     fn the_old_string_fallback_really_did_encode_differently() {
         for (ty, text) in [
             (ShardColumnType::Ulong, "18446744073709551615"),
-            (ShardColumnType::Decimal { precision: 18, scale: 4 }, "12345.6789"),
+            (
+                ShardColumnType::Decimal {
+                    precision: 18,
+                    scale: 4,
+                },
+                "12345.6789",
+            ),
         ] {
             let mut correct = RecordKey::new(16);
             add_shard_value(&mut correct, ty, Some(&ShardKeyValue::String(text))).expect("text");
@@ -911,7 +997,8 @@ mod shard_dispatch_tests {
             fallback.push_string(text);
 
             assert_ne!(
-                correct.bytes(), fallback.bytes(),
+                correct.bytes(),
+                fallback.bytes(),
                 "{ty:?}: numeric encoding and string hash coincide, so these \
                  tests would not detect the regression they exist for"
             );
@@ -929,12 +1016,24 @@ mod shard_dispatch_tests {
         routes_alike("float", &[], ShardKeyValue::Float(1.5));
         routes_alike("double", &[], ShardKeyValue::Double(2.25));
         routes_alike("boolean", &[], ShardKeyValue::Boolean(true));
-        routes_alike("timestamp", &[], ShardKeyValue::Timestamp(1_600_000_000_000));
+        routes_alike(
+            "timestamp",
+            &[],
+            ShardKeyValue::Timestamp(1_600_000_000_000),
+        );
         routes_alike("date", &[], ShardKeyValue::Date("2020-06-15"));
-        routes_alike("datetime", &[], ShardKeyValue::DateTime("2020-06-15 12:30:45.123"));
+        routes_alike(
+            "datetime",
+            &[],
+            ShardKeyValue::DateTime("2020-06-15 12:30:45.123"),
+        );
         routes_alike("time", &[], ShardKeyValue::Time("12:30:45.123"));
         routes_alike("ipv4", &[], ShardKeyValue::Ipv4("192.168.1.100"));
-        routes_alike("uuid", &[], ShardKeyValue::Uuid("123e4567-e89b-12d3-a456-426614174000"));
+        routes_alike(
+            "uuid",
+            &[],
+            ShardKeyValue::Uuid("123e4567-e89b-12d3-a456-426614174000"),
+        );
         routes_alike("string", &[], ShardKeyValue::String("hello"));
         routes_alike("string", &["char16"], ShardKeyValue::String("hello"));
     }
@@ -944,7 +1043,13 @@ mod shard_dispatch_tests {
     #[test]
     fn decimal_and_char_carry_their_parameters() {
         let b = builder_for("string", &["decimal(30,6)"]);
-        assert_eq!(b.shard_types[0], ShardColumnType::Decimal { precision: 30, scale: 6 });
+        assert_eq!(
+            b.shard_types[0],
+            ShardColumnType::Decimal {
+                precision: 30,
+                scale: 6
+            }
+        );
 
         let b = builder_for("string", &["char32"]);
         assert_eq!(b.shard_types[0], ShardColumnType::Char { length: 32 });
@@ -957,15 +1062,33 @@ mod shard_dispatch_tests {
 
     #[test]
     fn a_decimal_property_is_read() {
-        assert_eq!(resolved("string", &["decimal(10,2)"]), ShardColumnType::Decimal { precision: 10, scale: 2 });
+        assert_eq!(
+            resolved("string", &["decimal(10,2)"]),
+            ShardColumnType::Decimal {
+                precision: 10,
+                scale: 2
+            }
+        );
         // The `decimal` prefix is matched case-sensitively.
-        assert_eq!(resolved("string", &["DECIMAL(27,8)"]), ShardColumnType::String);
+        assert_eq!(
+            resolved("string", &["DECIMAL(27,8)"]),
+            ShardColumnType::String
+        );
         // The pattern must match the whole property; anything else, a bare
         // "decimal" included, gets the defaults.
-        for other in ["decimal", "decimal(10, 2)", "decimal(10)", "decimal(a,b)", "decimal(10,2)x"] {
+        for other in [
+            "decimal",
+            "decimal(10, 2)",
+            "decimal(10)",
+            "decimal(a,b)",
+            "decimal(10,2)x",
+        ] {
             assert_eq!(
                 resolved("string", &[other]),
-                ShardColumnType::Decimal { precision: 18, scale: 4 },
+                ShardColumnType::Decimal {
+                    precision: 18,
+                    scale: 4
+                },
                 "{other}"
             );
         }
@@ -975,9 +1098,18 @@ mod shard_dispatch_tests {
     fn sub_type_properties_take_their_order_of_precedence() {
         // Date is checked before the char sizes, and ipv4 after them,
         // whatever order the server lists the properties in.
-        assert_eq!(resolved("string", &["char16", "date"]), ShardColumnType::Date);
-        assert_eq!(resolved("string", &["ipv4", "char16"]), ShardColumnType::Char { length: 16 });
-        assert_eq!(resolved("int", &["int16", "boolean"]), ShardColumnType::Boolean);
+        assert_eq!(
+            resolved("string", &["char16", "date"]),
+            ShardColumnType::Date
+        );
+        assert_eq!(
+            resolved("string", &["ipv4", "char16"]),
+            ShardColumnType::Char { length: 16 }
+        );
+        assert_eq!(
+            resolved("int", &["int16", "boolean"]),
+            ShardColumnType::Boolean
+        );
         // Only the char sizes from 1 to 256, in powers of two, are char types.
         assert_eq!(resolved("string", &["char3"]), ShardColumnType::String);
     }
@@ -992,13 +1124,18 @@ mod shard_dispatch_tests {
             ("bytes", &["vector(8)"][..], "vector(8)"),
             ("bytes", &[][..], "bytes"),
         ] {
-            let err = RecordKeyBuilder::new(&KineticaType { columns: vec![col("k", data_type, props)] })
-                .err()
-                .unwrap_or_else(|| panic!("{data_type} {props:?} was accepted as a key"));
+            let err = RecordKeyBuilder::new(&KineticaType {
+                columns: vec![col("k", data_type, props)],
+            })
+            .err()
+            .unwrap_or_else(|| panic!("{data_type} {props:?} was accepted as a key"));
             let KineticaError::Config(msg) = err else {
                 panic!("{data_type} {props:?}: expected a configuration error");
             };
-            assert_eq!(msg, format!("Cannot use column <k> as a key; type/property <{named}>"));
+            assert_eq!(
+                msg,
+                format!("Cannot use column <k> as a key; type/property <{named}>")
+            );
         }
     }
 
@@ -1007,8 +1144,16 @@ mod shard_dispatch_tests {
         let b = RecordKeyBuilder::new(&KineticaType {
             columns: vec![
                 col("k", "int", &[]),
-                Column { name: "j".into(), data_type: "string".into(), properties: vec!["json".into()] },
-                Column { name: "b".into(), data_type: "bytes".into(), properties: vec![] },
+                Column {
+                    name: "j".into(),
+                    data_type: "string".into(),
+                    properties: vec!["json".into()],
+                },
+                Column {
+                    name: "b".into(),
+                    data_type: "bytes".into(),
+                    properties: vec![],
+                },
             ],
         })
         .expect("only k is a key");
@@ -1024,7 +1169,13 @@ mod shard_dispatch_tests {
         assert_eq!(resolved("string", &[]), ShardColumnType::String);
         // A hand-built type may name the sub-type itself.
         assert_eq!(resolved("int8", &[]), ShardColumnType::Int8);
-        assert_eq!(resolved("decimal", &[]), ShardColumnType::Decimal { precision: 18, scale: 4 });
+        assert_eq!(
+            resolved("decimal", &[]),
+            ShardColumnType::Decimal {
+                precision: 18,
+                scale: 4
+            }
+        );
     }
 
     #[test]
@@ -1038,7 +1189,10 @@ mod shard_dispatch_tests {
     fn lookup_error(data_type: &str, props: &[&str], value: ShardKeyValue<'_>) -> String {
         match builder_for(data_type, props).build(&[value]) {
             Err(KineticaError::Config(message)) => message,
-            other => panic!("{data_type} {props:?} {value:?}: expected a failure, got {:?}", other.map(|k| k.is_some())),
+            other => panic!(
+                "{data_type} {props:?} {value:?}: expected a failure, got {:?}",
+                other.map(|k| k.is_some())
+            ),
         }
     }
 
@@ -1063,11 +1217,19 @@ mod shard_dispatch_tests {
             "1.234 has more decimal places than the column's scale of 2"
         );
         assert_eq!(
-            lookup_error("string", &["decimal(10,2)"], ShardKeyValue::Double(f64::NAN)),
+            lookup_error(
+                "string",
+                &["decimal(10,2)"],
+                ShardKeyValue::Double(f64::NAN)
+            ),
             "A decimal cannot hold NaN"
         );
         assert_eq!(
-            lookup_error("string", &["decimal(10,2)"], ShardKeyValue::Float(f32::NEG_INFINITY)),
+            lookup_error(
+                "string",
+                &["decimal(10,2)"],
+                ShardKeyValue::Float(f32::NEG_INFINITY)
+            ),
             "A decimal cannot hold -inf"
         );
         // The column is checked even for a null
@@ -1086,8 +1248,12 @@ mod shard_dispatch_tests {
             lookup_error("string", &["uuid"], ShardKeyValue::Uuid("not-a-uuid")),
             "Value 'not-a-uuid' could not be parsed as a UUID!"
         );
-        assert!(builder_for("string", &["uuid"]).build_typed(&[("k", ShardKeyValue::Uuid("not-a-uuid"))]).is_ok());
-        assert!(builder_for("string", &["date"]).build(&[ShardKeyValue::Date("not-a-date")]).is_ok());
+        assert!(builder_for("string", &["uuid"])
+            .build_typed(&[("k", ShardKeyValue::Uuid("not-a-uuid"))])
+            .is_ok());
+        assert!(builder_for("string", &["date"])
+            .build(&[ShardKeyValue::Date("not-a-date")])
+            .is_ok());
     }
 
     // Text that is not an unsigned long fails both paths, where other
@@ -1095,7 +1261,9 @@ mod shard_dispatch_tests {
     #[test]
     fn a_ulong_that_is_not_digits_fails_ingest_and_lookup() {
         let b = builder_for("string", &["ulong"]);
-        let err = b.build_typed(&[("k", ShardKeyValue::Ulong("-1"))]).expect_err("-1 accepted");
+        let err = b
+            .build_typed(&[("k", ShardKeyValue::Ulong("-1"))])
+            .expect_err("-1 accepted");
         assert_eq!(err.message(), UNSHARDABLE_VALUE_MESSAGE);
         assert_eq!(
             lookup_error("string", &["ulong"], ShardKeyValue::Ulong("-1")),
@@ -1103,14 +1271,19 @@ mod shard_dispatch_tests {
         );
 
         // The lenient map path keys it as a null, which is eight zero bytes.
-        let key = b.build_from_map(&HashMap::from([("k".to_string(), "-1".to_string())])).unwrap();
+        let key = b
+            .build_from_map(&HashMap::from([("k".to_string(), "-1".to_string())]))
+            .unwrap();
         assert_eq!(key.bytes(), &[0u8; 8]);
     }
 
     #[test]
     fn a_lookup_null_is_keyed_as_zero_bytes() {
         for &(data_type, props, width) in ALL_KEY_TYPES {
-            let key = builder_for(data_type, props).build(&[ShardKeyValue::Null]).expect("built").expect("key");
+            let key = builder_for(data_type, props)
+                .build(&[ShardKeyValue::Null])
+                .expect("built")
+                .expect("key");
             assert_eq!(key.bytes(), vec![0u8; width], "{data_type} {props:?}");
         }
     }
@@ -1118,7 +1291,11 @@ mod shard_dispatch_tests {
     #[test]
     fn a_table_without_a_key_has_no_lookup_key() {
         let b = RecordKeyBuilder::new(&KineticaType {
-            columns: vec![Column { name: "a".into(), data_type: "int".into(), properties: vec![] }],
+            columns: vec![Column {
+                name: "a".into(),
+                data_type: "int".into(),
+                properties: vec![],
+            }],
         })
         .unwrap();
         assert!(!b.has_key());
@@ -1150,10 +1327,16 @@ mod shard_dispatch_tests {
             ("string", &["datetime"][..], ShardKeyValue::Timestamp(1)),
             ("string", &["ulong"][..], ShardKeyValue::Long(1)),
             ("string", &["char8"][..], ShardKeyValue::Int(1)),
-            ("string", &["decimal(10,2)"][..], ShardKeyValue::Boolean(true)),
+            (
+                "string",
+                &["decimal(10,2)"][..],
+                ShardKeyValue::Boolean(true),
+            ),
         ] {
             let b = builder_for(data_type, props);
-            let err = b.build_typed(&[("k", value)]).expect_err("wrong type accepted");
+            let err = b
+                .build_typed(&[("k", value)])
+                .expect_err("wrong type accepted");
             assert_eq!(
                 err.to_string(),
                 "API error: Unable to calculate shard/primary key; please check data for \
@@ -1178,7 +1361,10 @@ mod shard_dispatch_tests {
             ("string", &["decimal(10,2)"][..], ShardKeyValue::Double(1.5)),
         ] {
             let b = builder_for(data_type, props);
-            assert!(b.build_typed(&[("k", value)]).is_ok(), "{data_type} {props:?} {value:?}");
+            assert!(
+                b.build_typed(&[("k", value)]).is_ok(),
+                "{data_type} {props:?} {value:?}"
+            );
         }
     }
 
@@ -1191,13 +1377,27 @@ mod shard_dispatch_tests {
     #[test]
     fn a_decimal_number_is_keyed_by_its_text() {
         let text = |t| decimal_key(&["decimal(10,2)"], ShardKeyValue::Decimal(t)).unwrap();
-        assert_eq!(decimal_key(&["decimal(10,2)"], ShardKeyValue::Double(1.5)).unwrap(), text("1.5"));
-        assert_eq!(decimal_key(&["decimal(10,2)"], ShardKeyValue::Int(7)).unwrap(), text("7"));
-        assert_eq!(decimal_key(&["decimal(10,2)"], ShardKeyValue::Long(-7)).unwrap(), text("-7"));
+        assert_eq!(
+            decimal_key(&["decimal(10,2)"], ShardKeyValue::Double(1.5)).unwrap(),
+            text("1.5")
+        );
+        assert_eq!(
+            decimal_key(&["decimal(10,2)"], ShardKeyValue::Int(7)).unwrap(),
+            text("7")
+        );
+        assert_eq!(
+            decimal_key(&["decimal(10,2)"], ShardKeyValue::Long(-7)).unwrap(),
+            text("-7")
+        );
         // A number that cannot be put at the scale without rounding is
         // refused, as are a NaN and an infinity.
-        for v in [ShardKeyValue::Double(1.234), ShardKeyValue::Float(0.1), ShardKeyValue::Double(f64::NAN),
-                  ShardKeyValue::Double(f64::INFINITY), ShardKeyValue::Float(f32::NEG_INFINITY)] {
+        for v in [
+            ShardKeyValue::Double(1.234),
+            ShardKeyValue::Float(0.1),
+            ShardKeyValue::Double(f64::NAN),
+            ShardKeyValue::Double(f64::INFINITY),
+            ShardKeyValue::Float(f32::NEG_INFINITY),
+        ] {
             assert!(decimal_key(&["decimal(10,2)"], v).is_err(), "{v:?}");
         }
     }
@@ -1207,9 +1407,18 @@ mod shard_dispatch_tests {
         // No trailing zeros are stripped from a number with no decimal point:
         // 100 is keyed as the text "100" is, not as 1.
         let hundred = decimal_key(&["decimal(10,0)"], ShardKeyValue::Decimal("100")).unwrap();
-        assert_eq!(decimal_key(&["decimal(10,0)"], ShardKeyValue::Int(100)).unwrap(), hundred);
-        assert_eq!(decimal_key(&["decimal(10,0)"], ShardKeyValue::Double(100.0)).unwrap(), hundred);
-        assert_ne!(decimal_key(&["decimal(10,0)"], ShardKeyValue::Decimal("1")).unwrap(), hundred);
+        assert_eq!(
+            decimal_key(&["decimal(10,0)"], ShardKeyValue::Int(100)).unwrap(),
+            hundred
+        );
+        assert_eq!(
+            decimal_key(&["decimal(10,0)"], ShardKeyValue::Double(100.0)).unwrap(),
+            hundred
+        );
+        assert_ne!(
+            decimal_key(&["decimal(10,0)"], ShardKeyValue::Decimal("1")).unwrap(),
+            hundred
+        );
     }
 
     #[test]
@@ -1321,19 +1530,29 @@ mod build_expression_tests {
     fn key_col(name: &str, data_type: &str, props: &[&str]) -> Column {
         let mut properties: Vec<String> = props.iter().map(|p| (*p).to_string()).collect();
         properties.push("shard_key".to_string());
-        Column { name: name.to_string(), data_type: data_type.to_string(), properties }
+        Column {
+            name: name.to_string(),
+            data_type: data_type.to_string(),
+            properties,
+        }
     }
 
     fn builder(columns: Vec<Column>) -> RecordKeyBuilder {
         RecordKeyBuilder::new(&KineticaType { columns }).expect("shardable key")
     }
 
-    fn expr(data_type: &str, props: &[&str], value: ShardKeyValue<'_>) -> Result<Option<String>, KineticaError> {
+    fn expr(
+        data_type: &str,
+        props: &[&str],
+        value: ShardKeyValue<'_>,
+    ) -> Result<Option<String>, KineticaError> {
         builder(vec![key_col("k", data_type, props)]).build_expression(&[value])
     }
 
     fn written(data_type: &str, props: &[&str], value: ShardKeyValue<'_>) -> String {
-        expr(data_type, props, value).expect("expression").expect("keyed")
+        expr(data_type, props, value)
+            .expect("expression")
+            .expect("keyed")
     }
 
     fn cast_message(found: &str, expected: &str) -> String {
@@ -1344,15 +1563,23 @@ mod build_expression_tests {
     fn terms_are_joined_with_and_in_key_order() {
         let b = builder(vec![
             key_col("name_sk", "string", &[]),
-            Column { name: "other".into(), data_type: "int".into(), properties: vec![] },
+            Column {
+                name: "other".into(),
+                data_type: "int".into(),
+                properties: vec![],
+            },
             key_col("value_sk", "int", &[]),
         ]);
         assert_eq!(
-            b.build_expression(&[ShardKeyValue::String("abc"), ShardKeyValue::Int(7)]).unwrap().as_deref(),
+            b.build_expression(&[ShardKeyValue::String("abc"), ShardKeyValue::Int(7)])
+                .unwrap()
+                .as_deref(),
             Some("name_sk = \"abc\" and value_sk = 7")
         );
         assert_eq!(
-            b.build_expression(&[ShardKeyValue::Null, ShardKeyValue::Int(7)]).unwrap().as_deref(),
+            b.build_expression(&[ShardKeyValue::Null, ShardKeyValue::Int(7)])
+                .unwrap()
+                .as_deref(),
             Some("is_null(name_sk) and value_sk = 7"),
             "a null is is_null(column)"
         );
@@ -1360,7 +1587,11 @@ mod build_expression_tests {
 
     #[test]
     fn a_table_without_a_key_has_no_expression() {
-        let b = builder(vec![Column { name: "a".into(), data_type: "int".into(), properties: vec![] }]);
+        let b = builder(vec![Column {
+            name: "a".into(),
+            data_type: "int".into(),
+            properties: vec![],
+        }]);
         assert_eq!(b.build_expression(&[ShardKeyValue::Int(1)]).unwrap(), None);
     }
 
@@ -1369,7 +1600,11 @@ mod build_expression_tests {
     #[test]
     fn the_value_count_must_match_the_key_exactly() {
         let b = builder(vec![key_col("a", "int", &[]), key_col("b", "int", &[])]);
-        for v in [vec![ShardKeyValue::Int(1)], vec![ShardKeyValue::Int(1); 3], vec![]] {
+        for v in [
+            vec![ShardKeyValue::Int(1)],
+            vec![ShardKeyValue::Int(1); 3],
+            vec![],
+        ] {
             let err = b.build_expression(&v).unwrap_err();
             assert_eq!(
                 err.to_string(),
@@ -1382,11 +1617,26 @@ mod build_expression_tests {
     // single-quoted — and take any text.
     #[test]
     fn text_values_are_double_quoted_with_quotes_doubled() {
-        for (ty, props) in [("string", &[][..]), ("string", &["char16"][..]), ("date", &[]),
-                            ("datetime", &[]), ("decimal", &[]), ("ipv4", &[]),
-                            ("time", &[]), ("uuid", &[])] {
-            assert_eq!(written(ty, props, ShardKeyValue::String("a\"b'c")), "k = \"a\"\"b'c\"", "{ty} {props:?}");
-            assert_eq!(written(ty, props, ShardKeyValue::Uuid("x")), "k = \"x\"", "{ty} {props:?}");
+        for (ty, props) in [
+            ("string", &[][..]),
+            ("string", &["char16"][..]),
+            ("date", &[]),
+            ("datetime", &[]),
+            ("decimal", &[]),
+            ("ipv4", &[]),
+            ("time", &[]),
+            ("uuid", &[]),
+        ] {
+            assert_eq!(
+                written(ty, props, ShardKeyValue::String("a\"b'c")),
+                "k = \"a\"\"b'c\"",
+                "{ty} {props:?}"
+            );
+            assert_eq!(
+                written(ty, props, ShardKeyValue::Uuid("x")),
+                "k = \"x\"",
+                "{ty} {props:?}"
+            );
         }
     }
 
@@ -1405,30 +1655,66 @@ mod build_expression_tests {
             ("double", ShardKeyValue::Float(1.0), "f32", "f64"),
             ("double", ShardKeyValue::Boolean(true), "bool", "f64"),
         ] {
-            assert_eq!(expr(ty, &[], value).unwrap_err().to_string(), cast_message(from, to), "{ty} {value:?}");
+            assert_eq!(
+                expr(ty, &[], value).unwrap_err().to_string(),
+                cast_message(from, to),
+                "{ty} {value:?}"
+            );
         }
     }
 
     #[test]
     fn numbers_are_written_in_their_shortest_form() {
         assert_eq!(written("int", &[], ShardKeyValue::Int(42)), "k = 42");
-        assert_eq!(written("int8", &[], ShardKeyValue::Int(300)), "k = 300", "no range check");
-        assert_eq!(written("int16", &[], ShardKeyValue::Int16(-1234)), "k = -1234");
+        assert_eq!(
+            written("int8", &[], ShardKeyValue::Int(300)),
+            "k = 300",
+            "no range check"
+        );
+        assert_eq!(
+            written("int16", &[], ShardKeyValue::Int16(-1234)),
+            "k = -1234"
+        );
         assert_eq!(written("int", &[], ShardKeyValue::Int8(7)), "k = 7");
-        assert_eq!(written("long", &[], ShardKeyValue::Long(9_876_543_210)), "k = 9876543210");
-        assert_eq!(written("timestamp", &[], ShardKeyValue::Timestamp(1_600_000_000_000)), "k = 1600000000000");
+        assert_eq!(
+            written("long", &[], ShardKeyValue::Long(9_876_543_210)),
+            "k = 9876543210"
+        );
+        assert_eq!(
+            written(
+                "timestamp",
+                &[],
+                ShardKeyValue::Timestamp(1_600_000_000_000)
+            ),
+            "k = 1600000000000"
+        );
         assert_eq!(written("float", &[], ShardKeyValue::Float(1.5)), "k = 1.5");
-        assert_eq!(written("float", &[], ShardKeyValue::Float(1e10)), "k = 1.0E10");
-        assert_eq!(written("double", &[], ShardKeyValue::Double(2.0)), "k = 2.0");
-        assert_eq!(written("double", &[], ShardKeyValue::Double(1e-5)), "k = 1.0E-5");
-        assert_eq!(written("double", &[], ShardKeyValue::Double(f64::NAN)), "k = NaN");
+        assert_eq!(
+            written("float", &[], ShardKeyValue::Float(1e10)),
+            "k = 1.0E10"
+        );
+        assert_eq!(
+            written("double", &[], ShardKeyValue::Double(2.0)),
+            "k = 2.0"
+        );
+        assert_eq!(
+            written("double", &[], ShardKeyValue::Double(1e-5)),
+            "k = 1.0E-5"
+        );
+        assert_eq!(
+            written("double", &[], ShardKeyValue::Double(f64::NAN)),
+            "k = NaN"
+        );
     }
 
     // Any value, written out as text, once that is seen to be the text of an
     // unsigned long.
     #[test]
     fn ulong_takes_any_value_that_reads_as_an_unsigned_long() {
-        assert_eq!(written("ulong", &[], ShardKeyValue::Ulong("18446744073709551615")), "k = 18446744073709551615");
+        assert_eq!(
+            written("ulong", &[], ShardKeyValue::Ulong("18446744073709551615")),
+            "k = 18446744073709551615"
+        );
         assert_eq!(written("ulong", &[], ShardKeyValue::Long(5)), "k = 5");
         for (value, text) in [
             (ShardKeyValue::Ulong("1 or 1=1"), "1 or 1=1"),
@@ -1460,7 +1746,11 @@ mod build_expression_tests {
             (ShardKeyValue::String("false"), "1"),
             (ShardKeyValue::String("0"), "1"),
         ] {
-            assert_eq!(written("boolean", &[], value), format!("k = {literal}"), "{value:?}");
+            assert_eq!(
+                written("boolean", &[], value),
+                format!("k = {literal}"),
+                "{value:?}"
+            );
         }
     }
 }
@@ -1480,7 +1770,9 @@ mod shard_column_selection_tests {
     }
 
     fn shard_columns(columns: Vec<Column>) -> Vec<String> {
-        RecordKeyBuilder::new(&KineticaType { columns }).expect("shardable key").shard_column_names
+        RecordKeyBuilder::new(&KineticaType { columns })
+            .expect("shardable key")
+            .shard_column_names
     }
 
     #[test]
@@ -1502,19 +1794,30 @@ mod shard_column_selection_tests {
 
     #[test]
     fn primary_key_is_used_when_there_is_no_shard_key() {
-        let cols = vec![col("a", &["primary_key"]), col("b", &["primary_key"]), col("c", &[])];
+        let cols = vec![
+            col("a", &["primary_key"]),
+            col("b", &["primary_key"]),
+            col("c", &[]),
+        ];
         assert_eq!(shard_columns(cols), vec!["a", "b"]);
     }
 
     #[test]
     fn shard_key_without_primary_key() {
-        let cols = vec![col("a", &[]), col("b", &["shard_key"]), col("c", &["shard_key"])];
+        let cols = vec![
+            col("a", &[]),
+            col("b", &["shard_key"]),
+            col("c", &["shard_key"]),
+        ];
         assert_eq!(shard_columns(cols), vec!["b", "c"]);
     }
 
     #[test]
     fn no_key_columns_means_no_shard_key() {
-        let b = RecordKeyBuilder::new(&KineticaType { columns: vec![col("a", &[])] }).expect("shardable key");
+        let b = RecordKeyBuilder::new(&KineticaType {
+            columns: vec![col("a", &[])],
+        })
+        .expect("shardable key");
         assert!(b.shard_indices.is_empty());
         assert_eq!(b.buffer_size, 0);
     }

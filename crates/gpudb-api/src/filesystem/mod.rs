@@ -55,46 +55,33 @@
 //! # }
 //! ```
 
-mod types;
-mod options;
-mod listeners;
-mod file_operation;
-mod uploader;
 mod downloader;
+mod file_operation;
 mod handler;
 mod ingest;
+mod listeners;
+mod options;
+mod types;
+mod uploader;
 
 // Re-export public types
 pub use types::{
-    KifsFileInfo,
-    KifsDirectoryInfo,
-    OperationResult,
-    MultiPartUploadInfo,
-    MultiPartDownloadInfo,
-    MultiPartOperation,
-    OpMode,
+    KifsDirectoryInfo, KifsFileInfo, MultiPartDownloadInfo, MultiPartOperation,
+    MultiPartUploadInfo, OpMode, OperationResult,
 };
 
-pub use options::{
-    UploadOptions,
-    DownloadOptions,
-    KifsFileHandlerOptions,
-};
+pub use options::{DownloadOptions, KifsFileHandlerOptions, UploadOptions};
 
 pub use listeners::{
-    FileUploadListener,
-    FileDownloadListener,
-    FnUploadListener,
-    FnDownloadListener,
-    NoOpUploadListener,
-    NoOpDownloadListener,
+    FileDownloadListener, FileUploadListener, FnDownloadListener, FnUploadListener,
+    NoOpDownloadListener, NoOpUploadListener,
 };
 
 pub use handler::KifsFileHandler;
 
 pub use ingest::{
-    ingest_option, table_creation_option, ErrorHandlingMode, FileType, IngestOptions, IngestResult, PartitionType,
-    TableCreationOptions, TypeInferenceMode,
+    ingest_option, table_creation_option, ErrorHandlingMode, FileType, IngestOptions, IngestResult,
+    PartitionType, TableCreationOptions, TypeInferenceMode,
 };
 
 /// Separator character between a KiFS directory and KiFS file name.

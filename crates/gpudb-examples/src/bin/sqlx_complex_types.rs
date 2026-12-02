@@ -25,7 +25,8 @@
 #[cfg(feature = "sqlx")]
 mod example {
     use gpudb_api::sqlx_support::{
-        KineticaArray, KineticaJson, KineticaPool, KineticaPoolOptions, KineticaText, KineticaVector,
+        KineticaArray, KineticaJson, KineticaPool, KineticaPoolOptions, KineticaText,
+        KineticaVector,
     };
     use serde::{Deserialize, Serialize};
     use serde_json::json;
@@ -56,7 +57,12 @@ mod example {
     }
 
     fn meta(author: &str, lang: &str, year: i32, draft: Option<bool>) -> Meta {
-        Meta { author: author.into(), lang: lang.into(), year, draft }
+        Meta {
+            author: author.into(),
+            lang: lang.into(),
+            year,
+            draft,
+        }
     }
 
     fn articles() -> Vec<Article> {
@@ -123,15 +129,21 @@ mod example {
         // Clean up and close the pool whatever happens: the server keeps the
         // session of a connection that is not closed for minutes.
         let outcome = demonstrate(&pool).await;
-        let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")).execute(&pool).await;
+        let _ = sqlx::query(&format!("DROP SCHEMA IF EXISTS {SCHEMA} CASCADE"))
+            .execute(&pool)
+            .await;
         pool.close().await;
         println!("\nDropped the schema and closed the pool");
         outcome
     }
 
     async fn demonstrate(pool: &KineticaPool) -> Result<(), Error> {
-        sqlx::query(&format!("DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")).execute(pool).await?;
-        sqlx::query(&format!("CREATE SCHEMA {SCHEMA}")).execute(pool).await?;
+        sqlx::query(&format!("DROP SCHEMA IF EXISTS {SCHEMA} CASCADE"))
+            .execute(pool)
+            .await?;
+        sqlx::query(&format!("CREATE SCHEMA {SCHEMA}"))
+            .execute(pool)
+            .await?;
         sqlx::query(&format!(
             "CREATE TABLE {TABLE} (
                 id INT,
@@ -160,31 +172,37 @@ mod example {
     async fn insert(pool: &KineticaPool) -> Result<(), Error> {
         println!("--- INSERT ---");
         for article in articles() {
-            sqlx::query(&format!("INSERT INTO {TABLE} VALUES ($1, $2, $3, $4, $5, $6)"))
-                .bind(KineticaText(article.id))
-                .bind(KineticaText(article.title))
-                // Any Serialize value, bound as JSON
-                .bind(KineticaJson(&article.meta))
-                .bind(KineticaArray(article.tags.iter().map(|t| t.to_string()).collect()))
-                .bind(KineticaArray(article.ratings.clone()))
-                // A plain INSERT takes the vector's floats themselves
-                .bind(KineticaVector(article.embedding.to_vec()))
-                .execute(pool)
-                .await?;
+            sqlx::query(&format!(
+                "INSERT INTO {TABLE} VALUES ($1, $2, $3, $4, $5, $6)"
+            ))
+            .bind(KineticaText(article.id))
+            .bind(KineticaText(article.title))
+            // Any Serialize value, bound as JSON
+            .bind(KineticaJson(&article.meta))
+            .bind(KineticaArray(
+                article.tags.iter().map(|t| t.to_string()).collect(),
+            ))
+            .bind(KineticaArray(article.ratings.clone()))
+            // A plain INSERT takes the vector's floats themselves
+            .bind(KineticaVector(article.embedding.to_vec()))
+            .execute(pool)
+            .await?;
         }
         println!("Inserted {} articles", articles().len());
 
         // A vector may also be inserted as text, through VECTOR($n, dims), and
         // a SQL NULL stands for a missing document, array or vector.
-        sqlx::query(&format!("INSERT INTO {TABLE} VALUES ($1, $2, $3, $4, $5, VECTOR($6, 3))"))
-            .bind(KineticaText(6))
-            .bind(KineticaText("Untitled"))
-            .bind(None::<KineticaJson<Meta>>)
-            .bind(None::<KineticaArray<String>>)
-            .bind(None::<KineticaArray<f64>>)
-            .bind(KineticaText([0.0f32, 0.0, 1.0].as_slice()))
-            .execute(pool)
-            .await?;
+        sqlx::query(&format!(
+            "INSERT INTO {TABLE} VALUES ($1, $2, $3, $4, $5, VECTOR($6, 3))"
+        ))
+        .bind(KineticaText(6))
+        .bind(KineticaText("Untitled"))
+        .bind(None::<KineticaJson<Meta>>)
+        .bind(None::<KineticaArray<String>>)
+        .bind(None::<KineticaArray<f64>>)
+        .bind(KineticaText([0.0f32, 0.0, 1.0].as_slice()))
+        .execute(pool)
+        .await?;
         println!("Inserted article 6: no metadata, no tags, a vector written as text\n");
         Ok(())
     }
@@ -197,23 +215,30 @@ mod example {
         println!("--- SELECT ---");
 
         // Every column reads back through its wrapper
-        let row = sqlx::query(&format!("SELECT title, meta, tags, ratings, embedding FROM {TABLE} WHERE id = $1"))
-            .bind(KineticaText(5))
-            .fetch_one(pool)
-            .await?;
+        let row = sqlx::query(&format!(
+            "SELECT title, meta, tags, ratings, embedding FROM {TABLE} WHERE id = $1"
+        ))
+        .bind(KineticaText(5))
+        .fetch_one(pool)
+        .await?;
         let title: String = row.get("title");
         let meta: KineticaJson<Meta> = row.get("meta");
         let tags: KineticaArray<String> = row.get("tags");
         let ratings: KineticaArray<f64> = row.get("ratings");
         let embedding: KineticaVector = row.get("embedding");
-        println!("Article 5: {title:?}, {:?}, tags {:?}, ratings {:?}, embedding {:?}", meta.0, tags.0, ratings.0, embedding.0);
+        println!(
+            "Article 5: {title:?}, {:?}, tags {:?}, ratings {:?}, embedding {:?}",
+            meta.0, tags.0, ratings.0, embedding.0
+        );
 
         // Filter on a document's fields: the JSON path may be a parameter
-        let rows = sqlx::query(&format!("SELECT id FROM {TABLE} WHERE JSON_VALUE(meta, $1) = $2 ORDER BY id"))
-            .bind(KineticaText("$.author"))
-            .bind(KineticaText("ana"))
-            .fetch_all(pool)
-            .await?;
+        let rows = sqlx::query(&format!(
+            "SELECT id FROM {TABLE} WHERE JSON_VALUE(meta, $1) = $2 ORDER BY id"
+        ))
+        .bind(KineticaText("$.author"))
+        .bind(KineticaText("ana"))
+        .fetch_all(pool)
+        .await?;
         println!("By ana: {:?}", ids(&rows));
 
         // JSON functions
@@ -233,15 +258,19 @@ mod example {
 
         // Filter on arrays. ARRAY_CONTAINS takes a string parameter; for
         // numbers, bind a one-element array to ARRAY_CONTAINS_ANY.
-        let rows = sqlx::query(&format!("SELECT id FROM {TABLE} WHERE ARRAY_CONTAINS(tags, $1) ORDER BY id"))
-            .bind(KineticaText("rust"))
-            .fetch_all(pool)
-            .await?;
+        let rows = sqlx::query(&format!(
+            "SELECT id FROM {TABLE} WHERE ARRAY_CONTAINS(tags, $1) ORDER BY id"
+        ))
+        .bind(KineticaText("rust"))
+        .fetch_all(pool)
+        .await?;
         println!("Tagged rust: {:?}", ids(&rows));
-        let rows = sqlx::query(&format!("SELECT id FROM {TABLE} WHERE ARRAY_CONTAINS_ANY(ratings, $1) ORDER BY id"))
-            .bind(KineticaArray(vec![5.0]))
-            .fetch_all(pool)
-            .await?;
+        let rows = sqlx::query(&format!(
+            "SELECT id FROM {TABLE} WHERE ARRAY_CONTAINS_ANY(ratings, $1) ORDER BY id"
+        ))
+        .bind(KineticaArray(vec![5.0]))
+        .fetch_all(pool)
+        .await?;
         println!("Rated 5.0 at least once: {:?}", ids(&rows));
 
         // Array functions; the arrays they compute arrive as JSON text,
@@ -314,18 +343,25 @@ mod example {
         println!("Published {} draft", done.rows_affected());
 
         // Replace whole arrays
-        let done = sqlx::query(&format!("UPDATE {TABLE} SET tags = $1, ratings = $2 WHERE id = $3"))
-            .bind(KineticaArray(vec!["untitled".to_string()]))
-            .bind(KineticaArray(vec![1.0, 2.0]))
-            .bind(KineticaText(6))
-            .execute(pool)
-            .await?;
-        println!("Gave article 6 tags and ratings: {} row", done.rows_affected());
+        let done = sqlx::query(&format!(
+            "UPDATE {TABLE} SET tags = $1, ratings = $2 WHERE id = $3"
+        ))
+        .bind(KineticaArray(vec!["untitled".to_string()]))
+        .bind(KineticaArray(vec![1.0, 2.0]))
+        .bind(KineticaText(6))
+        .execute(pool)
+        .await?;
+        println!(
+            "Gave article 6 tags and ratings: {} row",
+            done.rows_affected()
+        );
 
-        let row = sqlx::query(&format!("SELECT meta, tags, embedding FROM {TABLE} WHERE id = $1"))
-            .bind(KineticaText(5))
-            .fetch_one(pool)
-            .await?;
+        let row = sqlx::query(&format!(
+            "SELECT meta, tags, embedding FROM {TABLE} WHERE id = $1"
+        ))
+        .bind(KineticaText(5))
+        .fetch_one(pool)
+        .await?;
         println!(
             "Article 5 now: {:?}, tags {:?}, embedding {:?}\n",
             row.get::<KineticaJson<Meta>, _>("meta").0,
@@ -343,28 +379,42 @@ mod example {
         println!("--- DELETE ---");
 
         // By a document's field
-        let done = sqlx::query(&format!("DELETE FROM {TABLE} WHERE JSON_VALUE(meta, '$.year') < $1"))
-            .bind(KineticaText("2024"))
-            .execute(pool)
-            .await?;
-        println!("Deleted {} article(s) from before 2024", done.rows_affected());
+        let done = sqlx::query(&format!(
+            "DELETE FROM {TABLE} WHERE JSON_VALUE(meta, '$.year') < $1"
+        ))
+        .bind(KineticaText("2024"))
+        .execute(pool)
+        .await?;
+        println!(
+            "Deleted {} article(s) from before 2024",
+            done.rows_affected()
+        );
 
         // By an array's contents
-        let done = sqlx::query(&format!("DELETE FROM {TABLE} WHERE ARRAY_CONTAINS(tags, $1)"))
-            .bind(KineticaText("untitled"))
-            .execute(pool)
-            .await?;
+        let done = sqlx::query(&format!(
+            "DELETE FROM {TABLE} WHERE ARRAY_CONTAINS(tags, $1)"
+        ))
+        .bind(KineticaText("untitled"))
+        .execute(pool)
+        .await?;
         println!("Deleted {} untitled article(s)", done.rows_affected());
 
         // By distance from a vector
-        let done = sqlx::query(&format!("DELETE FROM {TABLE} WHERE COSINE_DISTANCE(embedding, $1) > $2"))
-            .bind(KineticaText([1.0f32, 0.2, 0.0].as_slice()))
-            .bind(KineticaText(0.05))
-            .execute(pool)
-            .await?;
-        println!("Deleted {} article(s) far from the probe", done.rows_affected());
+        let done = sqlx::query(&format!(
+            "DELETE FROM {TABLE} WHERE COSINE_DISTANCE(embedding, $1) > $2"
+        ))
+        .bind(KineticaText([1.0f32, 0.2, 0.0].as_slice()))
+        .bind(KineticaText(0.05))
+        .execute(pool)
+        .await?;
+        println!(
+            "Deleted {} article(s) far from the probe",
+            done.rows_affected()
+        );
 
-        let rows = sqlx::query(&format!("SELECT id FROM {TABLE} ORDER BY id")).fetch_all(pool).await?;
+        let rows = sqlx::query(&format!("SELECT id FROM {TABLE} ORDER BY id"))
+            .fetch_all(pool)
+            .await?;
         println!("Left: {:?}", ids(&rows));
         Ok(())
     }
@@ -382,7 +432,9 @@ mod example {
         .execute(pool)
         .await;
         if let Err(e) = created {
-            if e.as_database_error().is_some_and(|d| d.message().contains("text search is disabled")) {
+            if e.as_database_error()
+                .is_some_and(|d| d.message().contains("text search is disabled"))
+            {
                 println!("Text search is off on this server (enable_text_search); skipped");
                 return Ok(());
             }
@@ -398,11 +450,17 @@ mod example {
         }
 
         // A key of the document, an element of its array, and a combination
-        for query in ["author:ana", "tags:rust", "tags:rust AND lang:en -author:dev"] {
-            let rows = sqlx::query(&format!("SELECT id FROM {table} WHERE text_match(meta, $1) ORDER BY id"))
-                .bind(KineticaText(query))
-                .fetch_all(pool)
-                .await?;
+        for query in [
+            "author:ana",
+            "tags:rust",
+            "tags:rust AND lang:en -author:dev",
+        ] {
+            let rows = sqlx::query(&format!(
+                "SELECT id FROM {table} WHERE text_match(meta, $1) ORDER BY id"
+            ))
+            .bind(KineticaText(query))
+            .fetch_all(pool)
+            .await?;
             println!("{query:<36} -> {:?}", ids(&rows));
         }
 
@@ -416,7 +474,12 @@ mod example {
         .await?;
         println!("Ranked for tags rust or vectors:");
         for row in &rows {
-            println!("  {} {:?} scores {:.4}", row.get::<i32, _>("id"), row.get::<String, _>("title"), row.get::<f64, _>("score"));
+            println!(
+                "  {} {:?} scores {:.4}",
+                row.get::<i32, _>("id"),
+                row.get::<String, _>("title"),
+                row.get::<f64, _>("score")
+            );
         }
 
         // Kinetica 7.2.3.21 crashes on an UPDATE of a JSON(text_search)
@@ -429,14 +492,22 @@ mod example {
         sqlx::query(&format!("INSERT INTO {table} VALUES ($1, $2, $3)"))
             .bind(KineticaText(5))
             .bind(KineticaText("Vector search"))
-            .bind(KineticaJson(json!({"author": "eve", "lang": "en", "tags": ["vectors"]})))
+            .bind(KineticaJson(
+                json!({"author": "eve", "lang": "en", "tags": ["vectors"]}),
+            ))
             .execute(pool)
             .await?;
-        let rows = sqlx::query(&format!("SELECT id FROM {table} WHERE text_match(meta, $1) ORDER BY id"))
-            .bind(KineticaText("author:eve"))
-            .fetch_all(pool)
-            .await?;
-        println!("Replaced {} document; by eve now: {:?}", done.rows_affected(), ids(&rows));
+        let rows = sqlx::query(&format!(
+            "SELECT id FROM {table} WHERE text_match(meta, $1) ORDER BY id"
+        ))
+        .bind(KineticaText("author:eve"))
+        .fetch_all(pool)
+        .await?;
+        println!(
+            "Replaced {} document; by eve now: {:?}",
+            done.rows_affected(),
+            ids(&rows)
+        );
         Ok(())
     }
 

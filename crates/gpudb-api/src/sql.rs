@@ -74,14 +74,16 @@
 //! # }
 //! ```
 
-use crate::{ExecuteSqlRequest, RawExecuteSqlResponse, Kinetica, KineticaError};
+use crate::{ExecuteSqlRequest, Kinetica, KineticaError, RawExecuteSqlResponse};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 // Re-exported so existing `crate::sql::` paths keep working after the parser moved.
-pub use crate::sql_insert_parser::{parse_insert_statement, parse_sql_value_to_record_value, ParsedInsert};
+pub use crate::sql_insert_parser::{
+    parse_insert_statement, parse_sql_value_to_record_value, ParsedInsert,
+};
 
 /// Error type for SQL operations
 #[derive(Debug, Clone)]
@@ -681,13 +683,14 @@ impl Row {
     /// # }
     /// ```
     pub fn get<T: DeserializeOwned>(&self, column: &str) -> SqlOpResult<T> {
-        let value = self.values.get(column)
+        let value = self
+            .values
+            .get(column)
             .ok_or_else(|| SqlError::ColumnNotFound(column.to_string()))?;
 
-        serde_json::from_value(value.clone())
-            .map_err(|e| SqlError::TypeConversion(format!(
-                "Failed to convert column '{column}': {e}"
-            )))
+        serde_json::from_value(value.clone()).map_err(|e| {
+            SqlError::TypeConversion(format!("Failed to convert column '{column}': {e}"))
+        })
     }
 
     /// Get a column value as an Option, returning None if the value is null.
@@ -708,7 +711,9 @@ impl Row {
     /// # }
     /// ```
     pub fn get_opt<T: DeserializeOwned>(&self, column: &str) -> SqlOpResult<Option<T>> {
-        let value = self.values.get(column)
+        let value = self
+            .values
+            .get(column)
             .ok_or_else(|| SqlError::ColumnNotFound(column.to_string()))?;
 
         if value.is_null() {
@@ -717,14 +722,15 @@ impl Row {
 
         serde_json::from_value(value.clone())
             .map(Some)
-            .map_err(|e| SqlError::TypeConversion(format!(
-                "Failed to convert column '{column}': {e}"
-            )))
+            .map_err(|e| {
+                SqlError::TypeConversion(format!("Failed to convert column '{column}': {e}"))
+            })
     }
 
     /// Get the raw JSON value for a column
     pub fn get_raw(&self, column: &str) -> SqlOpResult<&Value> {
-        self.values.get(column)
+        self.values
+            .get(column)
             .ok_or_else(|| SqlError::ColumnNotFound(column.to_string()))
     }
 
@@ -740,7 +746,9 @@ impl Row {
 
     /// Check if a column value is null
     pub fn is_null(&self, column: &str) -> SqlOpResult<bool> {
-        let value = self.values.get(column)
+        let value = self
+            .values
+            .get(column)
             .ok_or_else(|| SqlError::ColumnNotFound(column.to_string()))?;
         Ok(value.is_null())
     }
@@ -868,13 +876,16 @@ impl SqlResult {
             return Ok(());
         }
 
-        let data: HashMap<String, Vec<Value>> = serde_json::from_str(&self.response.json_encoded_response)?;
+        let data: HashMap<String, Vec<Value>> =
+            serde_json::from_str(&self.response.json_encoded_response)?;
 
         // Filter out metadata fields - Kinetica includes column_headers and column_datatypes
         // which are not data columns
         let filtered: HashMap<String, Vec<Value>> = data
             .into_iter()
-            .filter(|(key, _)| key.starts_with("column_") && key != "column_headers" && key != "column_datatypes")
+            .filter(|(key, _)| {
+                key.starts_with("column_") && key != "column_headers" && key != "column_datatypes"
+            })
             .collect();
 
         self.parsed_data = Some(filtered);
@@ -904,9 +915,10 @@ impl SqlResult {
         if let Some(data) = &self.parsed_data {
             let names: Vec<String> = data.keys().cloned().collect();
             // Apply mapping if available
-            Ok(names.into_iter().map(|name| {
-                self.column_mapping.get(&name).cloned().unwrap_or(name)
-            }).collect())
+            Ok(names
+                .into_iter()
+                .map(|name| self.column_mapping.get(&name).cloned().unwrap_or(name))
+                .collect())
         } else {
             Ok(Vec::new())
         }
@@ -932,11 +944,15 @@ impl SqlResult {
 
         if let Some(data) = &self.parsed_data {
             if let Some(values) = data.get(&col_name) {
-                return values.iter()
-                    .map(|v| serde_json::from_value(v.clone())
-                        .map_err(|e| SqlError::TypeConversion(format!(
-                            "Failed to convert column '{name}': {e}"
-                        ))))
+                return values
+                    .iter()
+                    .map(|v| {
+                        serde_json::from_value(v.clone()).map_err(|e| {
+                            SqlError::TypeConversion(format!(
+                                "Failed to convert column '{name}': {e}"
+                            ))
+                        })
+                    })
                     .collect();
             }
         }
@@ -983,12 +999,16 @@ impl SqlResult {
         if let Some(data) = &self.parsed_data {
             if let Some(values) = data.get(&col_name) {
                 if row >= values.len() {
-                    return Err(SqlError::RowIndexOutOfBounds { index: row, len: values.len() });
+                    return Err(SqlError::RowIndexOutOfBounds {
+                        index: row,
+                        len: values.len(),
+                    });
                 }
-                return serde_json::from_value(values[row].clone())
-                    .map_err(|e| SqlError::TypeConversion(format!(
+                return serde_json::from_value(values[row].clone()).map_err(|e| {
+                    SqlError::TypeConversion(format!(
                         "Failed to convert row {row} column '{column}': {e}"
-                    )));
+                    ))
+                });
             }
         }
 
@@ -1025,7 +1045,11 @@ impl SqlResult {
                 for (col, values) in data {
                     if let Some(val) = values.get(i) {
                         // Apply column mapping
-                        let col_name = self.column_mapping.get(col).cloned().unwrap_or_else(|| col.clone());
+                        let col_name = self
+                            .column_mapping
+                            .get(col)
+                            .cloned()
+                            .unwrap_or_else(|| col.clone());
                         row_data.insert(col_name, val.clone());
                     }
                 }
@@ -1063,8 +1087,7 @@ impl SqlResult {
         rows.into_iter()
             .map(|row| {
                 let json = serde_json::to_value(row.values)?;
-                serde_json::from_value(json)
-                    .map_err(|e| SqlError::TypeConversion(e.to_string()))
+                serde_json::from_value(json).map_err(|e| SqlError::TypeConversion(e.to_string()))
             })
             .collect()
     }
@@ -1177,7 +1200,8 @@ impl SqlClient {
     /// # }
     /// ```
     pub async fn execute(&self, sql: &str) -> SqlOpResult<SqlResult> {
-        self.execute_with_options(sql, 0, self.default_limit, None).await
+        self.execute_with_options(sql, 0, self.default_limit, None)
+            .await
     }
 
     /// Execute a raw SQL string with custom limit and offset
@@ -1193,7 +1217,12 @@ impl SqlClient {
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn execute_paged(&self, sql: &str, offset: i64, limit: i64) -> SqlOpResult<SqlResult> {
+    pub async fn execute_paged(
+        &self,
+        sql: &str,
+        offset: i64,
+        limit: i64,
+    ) -> SqlOpResult<SqlResult> {
         self.execute_with_options(sql, offset, limit, None).await
     }
 
@@ -1338,7 +1367,10 @@ impl SqlClient {
             let data: HashMap<String, Vec<Value>> =
                 serde_json::from_str(&first_result.response.json_encoded_response)?;
             for (key, values) in data {
-                if key.starts_with("column_") && key != "column_headers" && key != "column_datatypes" {
+                if key.starts_with("column_")
+                    && key != "column_headers"
+                    && key != "column_datatypes"
+                {
                     all_json_data.entry(key).or_default().extend(values);
                 }
             }
@@ -1356,7 +1388,8 @@ impl SqlClient {
                 self.fetch_next_page(pt, offset, page_size).await?
             } else {
                 // Fall back to offset/limit on original query
-                self.execute_with_options(sql, offset, page_size, None).await?
+                self.execute_with_options(sql, offset, page_size, None)
+                    .await?
             };
 
             // Parse and accumulate this page's data
@@ -1364,7 +1397,10 @@ impl SqlClient {
                 let data: HashMap<String, Vec<Value>> =
                     serde_json::from_str(&page_result.response.json_encoded_response)?;
                 for (key, values) in data {
-                    if key.starts_with("column_") && key != "column_headers" && key != "column_datatypes" {
+                    if key.starts_with("column_")
+                        && key != "column_headers"
+                        && key != "column_datatypes"
+                    {
                         all_json_data.entry(key).or_default().extend(values);
                     }
                 }
@@ -1462,7 +1498,8 @@ impl SqlClient {
                 self.fetch_next_page(pt, offset, page_size).await?
             } else {
                 // Fall back to offset/limit on original query
-                self.execute_with_options(sql, offset, page_size, None).await?
+                self.execute_with_options(sql, offset, page_size, None)
+                    .await?
             };
 
             let rows_in_page = page_result.row_count().unwrap_or(0) as i64;
@@ -1615,13 +1652,17 @@ impl InsertBatcher {
         // Get or create buffer for this table
         if !self.table_buffers.contains_key(&parsed.table_name) {
             let record_type = Arc::new(
-                crate::Type::from_table(&self.kinetica, &parsed.table_name).await
-                    .map_err(SqlError::Kinetica)?
+                crate::Type::from_table(&self.kinetica, &parsed.table_name)
+                    .await
+                    .map_err(SqlError::Kinetica)?,
             );
-            self.table_buffers.insert(parsed.table_name.clone(), TableBuffer {
-                record_type,
-                records: Vec::with_capacity(self.batch_size),
-            });
+            self.table_buffers.insert(
+                parsed.table_name.clone(),
+                TableBuffer {
+                    record_type,
+                    records: Vec::with_capacity(self.batch_size),
+                },
+            );
         }
 
         let buffer = self.table_buffers.get_mut(&parsed.table_name).unwrap();
@@ -1632,9 +1673,15 @@ impl InsertBatcher {
 
             for (col_name, value_str) in parsed.columns.iter().zip(row_values.iter()) {
                 let not_found = || SqlError::ColumnNotFound(col_name.clone());
-                let col = buffer.record_type.get_column_by_name(col_name).ok_or_else(not_found)?;
-                let value = parse_sql_value_to_record_value(value_str, col).map_err(SqlError::Parse)?;
-                record.set_by_name(col_name, value).map_err(|_| not_found())?;
+                let col = buffer
+                    .record_type
+                    .get_column_by_name(col_name)
+                    .ok_or_else(not_found)?;
+                let value =
+                    parse_sql_value_to_record_value(value_str, col).map_err(SqlError::Parse)?;
+                record
+                    .set_by_name(col_name, value)
+                    .map_err(|_| not_found())?;
             }
 
             buffer.records.push(record);
@@ -1666,10 +1713,14 @@ impl InsertBatcher {
             self.num_workers,
             self.options.clone(),
             schema_str,
-        ).await.map_err(SqlError::Kinetica)?;
+        )
+        .await
+        .map_err(SqlError::Kinetica)?;
 
         for record in records {
-            inserter.insert(Arc::new(record)).map_err(|e| SqlError::Kinetica(e.into()))?;
+            inserter
+                .insert(Arc::new(record))
+                .map_err(|e| SqlError::Kinetica(e.into()))?;
         }
 
         inserter.close().await.map_err(SqlError::Kinetica)?;
@@ -1700,7 +1751,8 @@ impl InsertBatcher {
 
     /// Statistics so far; throughput counts both inserted and updated records.
     pub(crate) fn stats(&self) -> BatchingStats {
-        let elapsed_ms = self.start_time
+        let elapsed_ms = self
+            .start_time
             .map(|t| t.elapsed().as_millis() as u64)
             .unwrap_or(0);
         let total_records = self.total_records_inserted + self.total_records_updated;
@@ -1783,7 +1835,13 @@ impl BatchingSqlClient {
         options: crate::BulkInserterOptions,
     ) -> Self {
         Self {
-            batcher: InsertBatcher::new(kinetica, batch_size, num_workers, Some(options), SqlHints::new()),
+            batcher: InsertBatcher::new(
+                kinetica,
+                batch_size,
+                num_workers,
+                Some(options),
+                SqlHints::new(),
+            ),
         }
     }
 
@@ -1872,7 +1930,9 @@ impl BatchingSqlClient {
         let result = if hints.is_empty() {
             client.execute(sql).await?
         } else {
-            client.execute_with_options(sql, 0, -9999, Some(hints.to_options_map())).await?
+            client
+                .execute_with_options(sql, 0, -9999, Some(hints.to_options_map()))
+                .await?
         };
         Ok(Some(result))
     }
@@ -1955,7 +2015,10 @@ mod tests {
     #[test]
     fn test_row_type_conversion_error() {
         let mut values = HashMap::new();
-        values.insert("name".to_string(), Value::String("not a number".to_string()));
+        values.insert(
+            "name".to_string(),
+            Value::String("not a number".to_string()),
+        );
 
         let row = Row::new(values);
         let result: SqlOpResult<i64> = row.get("name");
@@ -2037,7 +2100,8 @@ mod tests {
     #[test]
     fn test_sql_result_column() {
         let response = RawExecuteSqlResponse {
-            json_encoded_response: r#"{"column_1": [1, 2, 3], "column_2": ["a", "b", "c"]}"#.to_string(),
+            json_encoded_response: r#"{"column_1": [1, 2, 3], "column_2": ["a", "b", "c"]}"#
+                .to_string(),
             ..Default::default()
         };
 
@@ -2053,7 +2117,8 @@ mod tests {
     #[test]
     fn test_sql_result_rows() {
         let response = RawExecuteSqlResponse {
-            json_encoded_response: r#"{"column_1": [1, 2], "column_2": ["Alice", "Bob"]}"#.to_string(),
+            json_encoded_response: r#"{"column_1": [1, 2], "column_2": ["Alice", "Bob"]}"#
+                .to_string(),
             ..Default::default()
         };
 
@@ -2138,7 +2203,8 @@ mod tests {
         }
 
         let response = RawExecuteSqlResponse {
-            json_encoded_response: r#"{"column_1": [1, 2], "column_2": ["Alice", "Bob"]}"#.to_string(),
+            json_encoded_response: r#"{"column_1": [1, 2], "column_2": ["Alice", "Bob"]}"#
+                .to_string(),
             ..Default::default()
         };
 
@@ -2146,8 +2212,20 @@ mod tests {
         let records: Vec<Record> = result.deserialize().unwrap();
 
         assert_eq!(records.len(), 2);
-        assert_eq!(records[0], Record { column_1: 1, column_2: "Alice".to_string() });
-        assert_eq!(records[1], Record { column_1: 2, column_2: "Bob".to_string() });
+        assert_eq!(
+            records[0],
+            Record {
+                column_1: 1,
+                column_2: "Alice".to_string()
+            }
+        );
+        assert_eq!(
+            records[1],
+            Record {
+                column_1: 2,
+                column_2: "Bob".to_string()
+            }
+        );
     }
 
     // ========================================================================
@@ -2168,10 +2246,16 @@ mod tests {
 
         assert!(!hints.is_empty());
         assert_eq!(hints.get_update_on_existing_pk(), Some(true));
-        assert_eq!(hints.to_inline_hint(), "/* KI_HINT_UPDATE_ON_EXISTING_PK */");
+        assert_eq!(
+            hints.to_inline_hint(),
+            "/* KI_HINT_UPDATE_ON_EXISTING_PK */"
+        );
 
         let options = hints.to_options_map();
-        assert_eq!(options.get("update_on_existing_pk"), Some(&"true".to_string()));
+        assert_eq!(
+            options.get("update_on_existing_pk"),
+            Some(&"true".to_string())
+        );
     }
 
     #[test]
@@ -2205,9 +2289,18 @@ mod tests {
             .parallel_execution(false);
 
         let options = hints.to_options_map();
-        assert_eq!(options.get("distributed_operations"), Some(&"true".to_string()));
-        assert_eq!(options.get("cost_based_optimization"), Some(&"false".to_string()));
-        assert_eq!(options.get("parallel_execution"), Some(&"false".to_string()));
+        assert_eq!(
+            options.get("distributed_operations"),
+            Some(&"true".to_string())
+        );
+        assert_eq!(
+            options.get("cost_based_optimization"),
+            Some(&"false".to_string())
+        );
+        assert_eq!(
+            options.get("parallel_execution"),
+            Some(&"false".to_string())
+        );
     }
 
     #[test]
@@ -2219,7 +2312,10 @@ mod tests {
 
         let options = hints.to_options_map();
         assert_eq!(options.get("ttl"), Some(&"60".to_string()));
-        assert_eq!(options.get("paging_table"), Some(&"my_paging_table".to_string()));
+        assert_eq!(
+            options.get("paging_table"),
+            Some(&"my_paging_table".to_string())
+        );
         assert_eq!(options.get("paging_table_ttl"), Some(&"30".to_string()));
     }
 
@@ -2239,14 +2335,18 @@ mod tests {
         let mut options = HashMap::new();
         options.insert("existing_key".to_string(), "existing_value".to_string());
 
-        let hints = SqlHints::new()
-            .update_on_existing_pk(true)
-            .ttl(60);
+        let hints = SqlHints::new().update_on_existing_pk(true).ttl(60);
 
         hints.merge_into(&mut options);
 
-        assert_eq!(options.get("existing_key"), Some(&"existing_value".to_string()));
-        assert_eq!(options.get("update_on_existing_pk"), Some(&"true".to_string()));
+        assert_eq!(
+            options.get("existing_key"),
+            Some(&"existing_value".to_string())
+        );
+        assert_eq!(
+            options.get("update_on_existing_pk"),
+            Some(&"true".to_string())
+        );
         assert_eq!(options.get("ttl"), Some(&"60".to_string()));
     }
 
@@ -2262,8 +2362,14 @@ mod tests {
 
         // But they should appear in options map
         let options = hints.to_options_map();
-        assert_eq!(options.get("update_on_existing_pk"), Some(&"false".to_string()));
-        assert_eq!(options.get("ignore_existing_pk"), Some(&"false".to_string()));
+        assert_eq!(
+            options.get("update_on_existing_pk"),
+            Some(&"false".to_string())
+        );
+        assert_eq!(
+            options.get("ignore_existing_pk"),
+            Some(&"false".to_string())
+        );
     }
 
     #[test]

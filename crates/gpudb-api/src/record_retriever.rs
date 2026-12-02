@@ -142,23 +142,38 @@ impl RecordRetrieverOptions {
 pub trait RetrievedRecord: Sized + Send + 'static {
     /// Decodes records of `record_type`. A failure reads "Could not decode
     /// object: ...".
-    fn decode_records(record_type: &Arc<Type>, encoded: &[ByteBuf]) -> Result<Vec<Self>, KineticaError>;
+    fn decode_records(
+        record_type: &Arc<Type>,
+        encoded: &[ByteBuf],
+    ) -> Result<Vec<Self>, KineticaError>;
 }
 
 impl RetrievedRecord for GenericRecord {
-    fn decode_records(record_type: &Arc<Type>, encoded: &[ByteBuf]) -> Result<Vec<Self>, KineticaError> {
+    fn decode_records(
+        record_type: &Arc<Type>,
+        encoded: &[ByteBuf],
+    ) -> Result<Vec<Self>, KineticaError> {
         GenericRecord::decode_all(record_type, encoded)
     }
 }
 
 impl<T: DeserializeOwned + Send + 'static> RetrievedRecord for T {
-    fn decode_records(record_type: &Arc<Type>, encoded: &[ByteBuf]) -> Result<Vec<Self>, KineticaError> {
-        let could_not_decode = |e: &dyn std::fmt::Display| KineticaError::Api(format!("Could not decode object: {e}"));
-        let schema: serde_avro_fast::Schema =
-            record_type.schema_string().parse().map_err(|e| could_not_decode(&e))?;
+    fn decode_records(
+        record_type: &Arc<Type>,
+        encoded: &[ByteBuf],
+    ) -> Result<Vec<Self>, KineticaError> {
+        let could_not_decode =
+            |e: &dyn std::fmt::Display| KineticaError::Api(format!("Could not decode object: {e}"));
+        let schema: serde_avro_fast::Schema = record_type
+            .schema_string()
+            .parse()
+            .map_err(|e| could_not_decode(&e))?;
         encoded
             .iter()
-            .map(|record| serde_avro_fast::from_datum_slice(&record[..], &schema).map_err(|e| could_not_decode(&e)))
+            .map(|record| {
+                serde_avro_fast::from_datum_slice(&record[..], &schema)
+                    .map_err(|e| could_not_decode(&e))
+            })
             .collect()
     }
 }
@@ -241,7 +256,8 @@ fn had_connection_failure(error: &KineticaError) -> bool {
 /// full whose response was lost. A look-up changes nothing, so trying it again
 /// on another cluster is safe.
 fn is_failover_trigger(error: &KineticaError) -> bool {
-    matches!(error, KineticaError::Exit(_) | KineticaError::Http(_)) || had_connection_failure(error)
+    matches!(error, KineticaError::Exit(_) | KineticaError::Http(_))
+        || had_connection_failure(error)
 }
 
 /// Object that permits efficient retrieval of records from GPUdb, with support
@@ -327,7 +343,11 @@ impl RecordRetriever<GenericRecord> {
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn new(kinetica: Arc<Kinetica>, table_name: &str, record_type: Arc<Type>) -> Result<Self, KineticaError> {
+    pub async fn new(
+        kinetica: Arc<Kinetica>,
+        table_name: &str,
+        record_type: Arc<Type>,
+    ) -> Result<Self, KineticaError> {
         Self::create(kinetica, table_name, record_type, None, None).await
     }
 
@@ -338,7 +358,14 @@ impl RecordRetriever<GenericRecord> {
         record_type: Arc<Type>,
         options: RecordRetrieverOptions,
     ) -> Result<Self, KineticaError> {
-        Self::create(kinetica, table_name, record_type, None, Some(options.options)).await
+        Self::create(
+            kinetica,
+            table_name,
+            record_type,
+            None,
+            Some(options.options),
+        )
+        .await
     }
 
     /// Creates a retriever with the given worker list.
@@ -442,25 +469,28 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         };
 
         // If no worker list is given, use the rank URLs the connection has
-        // already resolved, which is the route the bulk inserter takes.
+        // determined for its current cluster, which is the route the bulk
+        // inserter takes: acquired rather than read from the snapshot the
+        // connection holds, so that the first retriever built after connecting
+        // or after a fail-over does not start on unverified addresses and
+        // rebuild on its first retrieval.
         //
-        // Those URLs were filtered through the user's hostname regex when the
-        // cluster was discovered, and they already carry the empty slots for
-        // ranks removed from the cluster. Building from them therefore honors
-        // set_hostname_regex — and it avoids a second /show/system/properties
-        // round trip that could itself fail.
+        // Those URLs were filtered through the user's hostname regex, checked
+        // to answer, and carry the empty slots for ranks removed from the
+        // cluster.
         //
         // Note passing `None` does *not* disable multi-head; it is the default
         // behavior. To decline multi-head for one retriever, pass
         // `WorkerList::empty()`.
-        let worker_list = match workers {
-            Some(workers) => workers,
+        let (worker_list, last_multi_head_snapshot) = match workers {
+            Some(workers) => (workers, kinetica.current_multi_head_snapshot()),
             None => {
-                let workers = WorkerList::from_cluster(&kinetica);
+                let snapshot = kinetica.acquire_multi_head_snapshot(false).await;
+                let workers = WorkerList::from_snapshot(snapshot.as_deref());
                 if workers.is_empty() {
                     info!("No worker rank URLs available for record retrieval; using head node instead.");
                 }
-                workers
+                (workers, snapshot)
             }
         };
 
@@ -476,7 +506,6 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
             Vec::new()
         };
 
-        let last_multi_head_snapshot = kinetica.current_multi_head_snapshot();
         let retriever = Self {
             kinetica,
             table_name: table_name.to_string(),
@@ -571,7 +600,9 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         worker_list
             .iter()
             .map(|opt_url| {
-                opt_url.as_ref().map(|url| crate::gpudb::append_path_to_url(url, "/get/records"))
+                opt_url
+                    .as_ref()
+                    .map(|url| crate::gpudb::append_path_to_url(url, "/get/records"))
             })
             .collect()
     }
@@ -587,7 +618,9 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         old_cluster_switch_count: usize,
     ) -> Result<(), KineticaError> {
         let _monitor = self.monitor.lock().await;
-        self.kinetica.switch_url(old_url, old_cluster_switch_count).await?;
+        self.kinetica
+            .switch_url(old_url, old_cluster_switch_count)
+            .await?;
 
         // Record where the connection ended up
         self.set_current_head_node_url(self.kinetica.url());
@@ -606,9 +639,13 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
     /// when the shard version changed.
     ///
     /// Returns whether the shard mapping was updated.
-    async fn update_worker_queues(&self, do_reconstruct_worker_urls: bool) -> Result<bool, KineticaError> {
+    async fn update_worker_queues(
+        &self,
+        do_reconstruct_worker_urls: bool,
+    ) -> Result<bool, KineticaError> {
         let _monitor = self.monitor.lock().await;
-        self.update_worker_queues_locked(do_reconstruct_worker_urls, true).await
+        self.update_worker_queues_locked(do_reconstruct_worker_urls, true)
+            .await
     }
 
     /// [`Self::update_worker_queues`], for a caller holding `monitor`.
@@ -622,9 +659,11 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         &self,
         do_reconstruct_worker_urls: bool,
         publish_shard_mapping: bool,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, KineticaError>> + Send + '_>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, KineticaError>> + Send + '_>>
+    {
         Box::pin(async move {
-            let reconstruct_worker_urls = do_reconstruct_worker_urls && self.routing.load().multi_head_enabled;
+            let reconstruct_worker_urls =
+                do_reconstruct_worker_urls && self.routing.load().multi_head_enabled;
             debug!("Reconstruct worker URLs?: {reconstruct_worker_urls}");
 
             // Get the latest shard mapping information; this request may fail over
@@ -646,13 +685,15 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
             };
 
             let new_shard_version = shard_info.version;
-            let shard_mapping_changed = self.shard_version.load(Ordering::SeqCst) != new_shard_version;
+            let shard_mapping_changed =
+                self.shard_version.load(Ordering::SeqCst) != new_shard_version;
 
             if !shard_mapping_changed {
                 // Also check whether the connection moved to another cluster, or
                 // re-probed this one, since the URLs were last built
                 let current_snapshot = self.kinetica.current_multi_head_snapshot();
-                let unchanged = same_snapshot(&current_snapshot, &self.last_multi_head_snapshot.lock());
+                let unchanged =
+                    same_snapshot(&current_snapshot, &self.last_multi_head_snapshot.lock());
                 if unchanged {
                     debug!("Same cluster and shard version");
                     if reconstruct_worker_urls {
@@ -668,14 +709,18 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
             }
 
             // Save the new shard version and when it was updated
-            self.shard_version.store(new_shard_version, Ordering::SeqCst);
+            self.shard_version
+                .store(new_shard_version, Ordering::SeqCst);
             self.shard_update_time.store(now_millis(), Ordering::SeqCst);
 
             // Record the new shard mapping, and publish it unless the caller is
             // about to publish a routing state of its own
             *self.pending_routing_table.lock() = Some(shard_info.rank.clone());
             if publish_shard_mapping {
-                let new_routing = self.routing.load().with_routing_table(Some(shard_info.rank));
+                let new_routing = self
+                    .routing
+                    .load()
+                    .with_routing_table(Some(shard_info.rank));
                 self.routing.store(Arc::new(new_routing));
             }
 
@@ -684,7 +729,8 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
             self.set_current_cluster_switch_count(self.kinetica.num_cluster_switches());
 
             if reconstruct_worker_urls {
-                self.reconstruct_worker_urls_locked(shard_mapping_changed).await?;
+                self.reconstruct_worker_urls_locked(shard_mapping_changed)
+                    .await?;
             }
 
             debug!("Returning true");
@@ -699,7 +745,10 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
     /// before answering; `false` after a cluster change, which the switch
     /// already probed. Returns whether the URLs were rebuilt. The caller holds
     /// `monitor`.
-    async fn reconstruct_worker_urls_locked(&self, topology_may_have_moved: bool) -> Result<bool, KineticaError> {
+    async fn reconstruct_worker_urls_locked(
+        &self,
+        topology_may_have_moved: bool,
+    ) -> Result<bool, KineticaError> {
         // A caller-supplied empty list is authoritative and never replaced; see
         // the matching note in the bulk inserter's rebuild.
         {
@@ -715,7 +764,10 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
 
         // Ask the connection for the current cluster's addresses, and build
         // from that same answer
-        let snapshot = self.kinetica.acquire_multi_head_snapshot(topology_may_have_moved).await;
+        let snapshot = self
+            .kinetica
+            .acquire_multi_head_snapshot(topology_may_have_moved)
+            .await;
         let new_worker_list = WorkerList::from_snapshot(snapshot.as_deref());
 
         // Two lists are equal when they name the same ranks, holes included
@@ -765,6 +817,19 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
     /// Decides where a retrieval goes and builds its filter: returns whether
     /// to look up on a worker, the filter, and whether key values were given.
     ///
+    /// Whether the retriever's options ask the server to sort what a lookup
+    /// returns, which only the head node does: a non-empty `sort_by`, or a
+    /// non-empty `order_by` for a read by column. A sort order given with no
+    /// sort column asks for nothing and routes nothing.
+    fn sorts(&self) -> bool {
+        let options = self.options.read();
+        ["sort_by", "order_by"].iter().any(|option| {
+            options
+                .get(*option)
+                .is_some_and(|columns| !columns.is_empty())
+        })
+    }
+
     /// No key values (an empty slice) reads via the head node, unless the
     /// table is replicated and, for `get_by_key`, an expression is given. Key
     /// values must be given for a keyed table; they become a filter, joined
@@ -775,8 +840,14 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         key_values: &[ShardKeyValue<'_>],
         expression: Option<&str>,
         check_expression_for_replicated: bool,
+        pinned: bool,
     ) -> Result<(bool, Option<String>, bool), KineticaError> {
-        let mut do_worker_lookup = routing.multi_head_enabled;
+        // A worker rank does not sort, and refuses a request that asks it to;
+        // a sorted lookup goes to the head node whatever the table. A page
+        // already pinned to a rank keeps it, so a sort set partway through a
+        // lookup fails at the rank rather than silently reordering the pages
+        // that remain.
+        let mut do_worker_lookup = routing.multi_head_enabled && (pinned || !self.sorts());
         let mut composite_expression = expression.map(str::to_string);
         let key_values_specified = !key_values.is_empty();
 
@@ -880,10 +951,7 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         // we are recovering from; report it and carry on to the retry decision
         // with the queues left unchanged.
         debug!("Updating worker queues");
-        let updated_worker_queues = match self
-            .update_worker_queues(true)
-            .await
-        {
+        let updated_worker_queues = match self.update_worker_queues(true).await {
             Ok(updated) => updated,
             Err(rebuild_err) => {
                 warn!(
@@ -951,7 +1019,8 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         expression: Option<&str>,
         offset: i64,
     ) -> Result<GetRecordsResponse<R>, KineticaError> {
-        self.get_by_key_page(key_values, expression, offset, END_OF_SET, None).await
+        self.get_by_key_page(key_values, expression, offset, END_OF_SET, None)
+            .await
     }
 
     /// Makes a lookup whose records are read a page at a time; see
@@ -990,25 +1059,13 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         expression: Option<&str>,
         page_size: i64,
     ) -> Result<Lookup<'_, 'k, R>, KineticaError> {
-        let routing = self.routing.load_full();
-        // The pages of a replicated table must all come from one rank, as each
-        // holds the table in its own order; drawn at random per lookup, so
-        // lookups spread over the ranks
-        let replicated_worker_lookup = routing.multi_head_enabled
-            && self.table_replicated
-            && (!key_values.is_empty() || expression.is_some_and(|e| !e.is_empty()));
-        let worker = if replicated_worker_lookup {
-            Some(Self::live_worker_url_for(&routing, rand::rng().random(), "")?)
-        } else {
-            None
-        };
         Ok(Lookup {
             retriever: self,
             key_values: key_values.to_vec(),
             expression: expression.map(str::to_string),
             page_size: if page_size > 0 { page_size } else { END_OF_SET },
-            routing,
-            worker,
+            routing: None,
+            worker: None,
             page: std::collections::VecDeque::new(),
             offset: 0,
             started: false,
@@ -1038,8 +1095,8 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         // and an ArcSwap guard is not Send.
         let routing = self.routing.load_full();
 
-        let (do_worker_lookup, composite_expression, key_values_specified) =
-            self.prepare_retrieval_params(&routing, key_values, expression, true)?;
+        let (do_worker_lookup, composite_expression, key_values_specified) = self
+            .prepare_retrieval_params(&routing, key_values, expression, true, pinned.is_some())?;
 
         // Create the options for the key lookup; first include general options
         let mut retrieval_options = self.options.read().clone();
@@ -1067,7 +1124,14 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         let current_count_cluster_switches = self.current_cluster_switch_count();
 
         let result = self
-            .try_get_by_key(&routing, do_worker_lookup, key_values, &request, composite_expression.as_deref(), pinned)
+            .try_get_by_key(
+                &routing,
+                do_worker_lookup,
+                key_values,
+                &request,
+                composite_expression.as_deref(),
+                pinned,
+            )
             .await;
 
         match result {
@@ -1111,18 +1175,20 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
                     // Keep the original failure if the retry also fails. It is the
                     // diagnosis; the retry's own failure is usually a consequence
                     // of it, and replacing it loses the only useful message.
-                    return Box::pin(self.get_by_key_page(key_values, expression, offset, limit, None))
-                        .await
-                        .map_err(|retry_err| {
-                            KineticaError::caused(
-                                format!(
-                                    "{}; the retry after recovery also failed: {}",
-                                    e.message(),
-                                    retry_err.message()
-                                ),
-                                e,
-                            )
-                        });
+                    return Box::pin(
+                        self.get_by_key_page(key_values, expression, offset, limit, None),
+                    )
+                    .await
+                    .map_err(|retry_err| {
+                        KineticaError::caused(
+                            format!(
+                                "{}; the retry after recovery also failed: {}",
+                                e.message(),
+                                retry_err.message()
+                            ),
+                            e,
+                        )
+                    });
                 }
 
                 Err(KineticaError::caused(e.message(), e))
@@ -1152,7 +1218,9 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
                 None => self.select_worker_url(routing, key_values, composite_expression)?,
             };
             debug!("Retrieving records from <{url}> with <{expression_text}>");
-            self.kinetica.get_records_from_url(url.as_str(), request).await?
+            self.kinetica
+                .get_records_from_url(url.as_str(), request)
+                .await?
         };
 
         // Check if shard re-balancing is under way at the server; if so, we
@@ -1212,8 +1280,15 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         expression: Option<&str>,
         offset: i64,
     ) -> Result<GetRecordsByColumnResponse, KineticaError> {
-        self.by_column(columns, key_values, expression, offset, RecordEncoding::Binary, decode_by_column)
-            .await
+        self.by_column(
+            columns,
+            key_values,
+            expression,
+            offset,
+            RecordEncoding::Binary,
+            decode_by_column,
+        )
+        .await
     }
 
     /// Retrieves specific columns, handing the server's response back as it
@@ -1259,7 +1334,8 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         offset: i64,
         encoding: RecordEncoding,
     ) -> Result<RawGetRecordsByColumnResponse, KineticaError> {
-        self.by_column(columns, key_values, expression, offset, encoding, Ok).await
+        self.by_column(columns, key_values, expression, offset, encoding, Ok)
+            .await
     }
 
     /// The routing, recovery and retry the by-column retrievals share, with
@@ -1281,7 +1357,7 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         let routing = self.routing.load_full();
 
         let (do_worker_lookup, composite_expression, _) =
-            self.prepare_retrieval_params(&routing, key_values, expression, false)?;
+            self.prepare_retrieval_params(&routing, key_values, expression, true, false)?;
 
         // Create the options for the key lookup; first include general options
         let mut retrieval_options = self.options.read().clone();
@@ -1305,7 +1381,14 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         let current_count_cluster_switches = self.current_cluster_switch_count();
 
         let result = self
-            .try_by_column(&routing, do_worker_lookup, key_values, &request, composite_expression.as_deref(), finish)
+            .try_by_column(
+                &routing,
+                do_worker_lookup,
+                key_values,
+                &request,
+                composite_expression.as_deref(),
+                finish,
+            )
             .await;
 
         match result {
@@ -1337,7 +1420,11 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
                     .await
                     .map_err(|retry_err| {
                         KineticaError::caused(
-                            format!("{}; the retry after recovery also failed: {}", e.message(), retry_err.message()),
+                            format!(
+                                "{}; the retry after recovery also failed: {}",
+                                e.message(),
+                                retry_err.message()
+                            ),
                             e,
                         )
                     });
@@ -1366,7 +1453,9 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
             let url = self.select_worker_url(routing, key_values, composite_expression)?;
             debug!("Retrieving records from <{url}/bycolumn> with <{expression_text}>");
             let bycolumn_url = crate::gpudb::append_path_to_url(&url, "/bycolumn").to_string();
-            self.kinetica.get_records_by_column_from_url(&bycolumn_url, request).await?
+            self.kinetica
+                .get_records_by_column_from_url(&bycolumn_url, request)
+                .await?
         };
 
         // Check if shard re-balancing is under way at the server; if so, we
@@ -1429,7 +1518,11 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
     /// Returns the URL of the live worker rank chosen for `expression` with
     /// `salt`, for lookups that are not routed by a shard key: the same rank
     /// for the same salt and expression while the live ranks stay the same.
-    fn live_worker_url_for(routing: &RetrieverRouting, salt: u64, expression: &str) -> Result<Url, KineticaError> {
+    fn live_worker_url_for(
+        routing: &RetrieverRouting,
+        salt: u64,
+        expression: &str,
+    ) -> Result<Url, KineticaError> {
         if routing.live_worker_indices.is_empty() {
             return Err(KineticaError::Api(format!(
                 "No live worker rank is available for record retrieval; all {} \
@@ -1448,9 +1541,14 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
     /// Returns the URL of the worker rank at `worker_index`, as produced by
     /// the shard mapping. Fails for an index past either end of the worker
     /// list, and for the empty slot a removed rank leaves behind.
-    fn live_worker_url(routing: &RetrieverRouting, worker_index: isize) -> Result<Url, KineticaError> {
+    fn live_worker_url(
+        routing: &RetrieverRouting,
+        worker_index: isize,
+    ) -> Result<Url, KineticaError> {
         let count = routing.worker_urls.len();
-        let slot = usize::try_from(worker_index).ok().and_then(|i| routing.worker_urls.get(i));
+        let slot = usize::try_from(worker_index)
+            .ok()
+            .and_then(|i| routing.worker_urls.get(i));
         match slot {
             Some(Some(url)) => Ok(url.clone()),
             Some(None) => Err(KineticaError::Api(format!(
@@ -1469,7 +1567,7 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
 /// single pass; made by [`RecordRetriever::lookup`].
 ///
 /// On a replicated table every page is taken from one worker rank, drawn at
-/// random when the lookup is made: each rank holds the whole table in an order
+/// random with the first page: each rank holds the whole table in an order
 /// of its own, so a page from another rank could repeat or skip records. If
 /// the cluster or the shard mapping changes during the pass (the rank leaving
 /// the cluster, a fail-over, a new shard mapping), the lookup fails rather
@@ -1484,10 +1582,11 @@ pub struct Lookup<'a, 'k, R = GenericRecord> {
     key_values: Vec<ShardKeyValue<'k>>,
     expression: Option<String>,
     page_size: i64,
-    /// The routing the lookup was made against, which a pinned lookup must
-    /// still be reading from
-    routing: Arc<RetrieverRouting>,
-    /// The rank every page comes from, for a lookup on a replicated table
+    /// The routing the lookup's first page was read against, which a pinned
+    /// lookup must still be reading from; `None` until that read
+    routing: Option<Arc<RetrieverRouting>>,
+    /// The rank every page comes from, for a lookup on a replicated table;
+    /// drawn with the first page
     worker: Option<Url>,
     page: std::collections::VecDeque<R>,
     offset: i64,
@@ -1525,8 +1624,33 @@ impl<R: RetrievedRecord> Lookup<'_, '_, R> {
     }
 
     async fn read_page(&mut self) -> Result<(), KineticaError> {
-        if let Some(worker) = &self.worker {
-            if !Arc::ptr_eq(&self.retriever.routing.load_full(), &self.routing) {
+        if !self.started {
+            // The pages of a replicated table must all come from one rank, as
+            // each holds the table in its own order; drawn at random per
+            // lookup, so lookups spread over the ranks. Drawn with the first
+            // page rather than when the lookup is made, so a routing rebuild
+            // before the first read does not fail a lookup that has read
+            // nothing from anywhere yet.
+            let routing = self.retriever.routing.load_full();
+            let replicated_worker_lookup = routing.multi_head_enabled
+                && !self.retriever.sorts()
+                && self.retriever.table_replicated
+                && (!self.key_values.is_empty()
+                    || self.expression.as_deref().is_some_and(|e| !e.is_empty()));
+            self.worker = if replicated_worker_lookup {
+                Some(RecordRetriever::<R>::live_worker_url_for(
+                    &routing,
+                    rand::rng().random(),
+                    "",
+                )?)
+            } else {
+                None
+            };
+            self.routing = Some(routing);
+        } else if let (Some(worker), Some(routing)) = (&self.worker, &self.routing) {
+            // A rank drawn for this lookup is only right against the routing
+            // it was drawn from
+            if !Arc::ptr_eq(&self.retriever.routing.load_full(), routing) {
                 return Err(KineticaError::Api(format!(
                     "The lookup cannot go on from rank <{worker}>: the cluster or shard mapping changed during it"
                 )));
@@ -1534,7 +1658,13 @@ impl<R: RetrievedRecord> Lookup<'_, '_, R> {
         }
         let response = self
             .retriever
-            .get_by_key_page(&self.key_values, self.expression.as_deref(), self.offset, self.page_size, self.worker.as_ref())
+            .get_by_key_page(
+                &self.key_values,
+                self.expression.as_deref(),
+                self.offset,
+                self.page_size,
+                self.worker.as_ref(),
+            )
             .await?;
         let read = response.data.len() as i64;
         self.started = true;
@@ -1546,7 +1676,9 @@ impl<R: RetrievedRecord> Lookup<'_, '_, R> {
             self.offset - read,
             response.has_more_records,
             self.total,
-            self.worker.as_ref().map_or("the routing of each page".to_string(), Url::to_string)
+            self.worker
+                .as_ref()
+                .map_or("the routing of each page".to_string(), Url::to_string)
         );
         self.page = response.data.into();
         Ok(())
@@ -1564,10 +1696,11 @@ fn rank_choice(salt: u64, expression: &str, count: usize) -> usize {
     (hasher.finish() % count as u64) as usize
 }
 
-
 /// Types a by-column response by the dynamic schema it carries, which is what
 /// [`RecordRetriever::get_columns_by_key`] returns.
-fn decode_by_column(response: RawGetRecordsByColumnResponse) -> Result<GetRecordsByColumnResponse, KineticaError> {
+fn decode_by_column(
+    response: RawGetRecordsByColumnResponse,
+) -> Result<GetRecordsByColumnResponse, KineticaError> {
     let data_type = Arc::new(Type::from_dynamic_schema(
         &response.response_schema_str,
         &response.binary_encoded_response,
@@ -1605,12 +1738,23 @@ mod tests {
     #[test]
     fn a_replicated_lookups_rank_follows_its_expression() {
         assert_eq!(rank_choice(7, "id > 0", 4), rank_choice(7, "id > 0", 4));
-        let by_expression: std::collections::HashSet<usize> =
-            (0..64).map(|i| rank_choice(7, &format!("id > {i}"), 4)).collect();
-        assert!(by_expression.len() > 1, "expressions spread over the ranks: {by_expression:?}");
-        let by_salt: std::collections::HashSet<usize> = (0..64).map(|salt| rank_choice(salt, "id > 0", 4)).collect();
-        assert!(by_salt.len() > 1, "retrievers spread an expression over the ranks: {by_salt:?}");
-        assert!((0..64).all(|i| rank_choice(i, "x", 3) < 3), "always a live rank");
+        let by_expression: std::collections::HashSet<usize> = (0..64)
+            .map(|i| rank_choice(7, &format!("id > {i}"), 4))
+            .collect();
+        assert!(
+            by_expression.len() > 1,
+            "expressions spread over the ranks: {by_expression:?}"
+        );
+        let by_salt: std::collections::HashSet<usize> =
+            (0..64).map(|salt| rank_choice(salt, "id > 0", 4)).collect();
+        assert!(
+            by_salt.len() > 1,
+            "retrievers spread an expression over the ranks: {by_salt:?}"
+        );
+        assert!(
+            (0..64).all(|i| rank_choice(i, "x", 3) < 3),
+            "always a live rank"
+        );
     }
 
     #[test]
@@ -1620,8 +1764,14 @@ mod tests {
             .set_expression("id > 100")
             .set_fast_index_lookup(true);
 
-        assert_eq!(options.options.get("expression"), Some(&"id > 100".to_string()));
-        assert_eq!(options.options.get("fast_index_lookup"), Some(&"true".to_string()));
+        assert_eq!(
+            options.options.get("expression"),
+            Some(&"id > 100".to_string())
+        );
+        assert_eq!(
+            options.options.get("fast_index_lookup"),
+            Some(&"true".to_string())
+        );
     }
 
     // The names are the server's, not Rust's: a renamed variant must not
@@ -1644,9 +1794,15 @@ mod tests {
     // full (`Http`) fails over: a look-up is safe to try on another cluster.
     #[test]
     fn exits_connection_and_http_failures_trigger_failover() {
-        assert!(is_failover_trigger(&KineticaError::Exit("Kinetica is exiting".into())));
-        assert!(is_failover_trigger(&KineticaError::Connection("refused".into())));
-        assert!(is_failover_trigger(&KineticaError::Http("Failed to read response".into())));
+        assert!(is_failover_trigger(&KineticaError::Exit(
+            "Kinetica is exiting".into()
+        )));
+        assert!(is_failover_trigger(&KineticaError::Connection(
+            "refused".into()
+        )));
+        assert!(is_failover_trigger(&KineticaError::Http(
+            "Failed to read response".into()
+        )));
     }
 
     // An ordinary server error such as a bad filter does not fail over.
@@ -1666,7 +1822,9 @@ mod tests {
     // and a submit failure are reported.
     #[test]
     fn only_a_connection_failure_is_swallowed_by_the_shard_refresh() {
-        assert!(had_connection_failure(&KineticaError::Connection("refused".into())));
+        assert!(had_connection_failure(&KineticaError::Connection(
+            "refused".into()
+        )));
         for e in [
             KineticaError::Exit("Kinetica is exiting".into()),
             KineticaError::Http("Failed to read response".into()),
@@ -1699,11 +1857,8 @@ mod retriever_routing_tests {
     /// merely rejected.
     #[test]
     fn live_worker_indices_name_only_occupied_slots() {
-        let routing = RetrieverRouting::new(
-            true,
-            vec![Some(url(9192)), None, Some(url(9194))],
-            None,
-        );
+        let routing =
+            RetrieverRouting::new(true, vec![Some(url(9192)), None, Some(url(9194))], None);
 
         assert_eq!(routing.live_worker_indices, vec![0, 2]);
     }
@@ -1713,11 +1868,8 @@ mod retriever_routing_tests {
     /// wrong host.
     #[test]
     fn a_removed_rank_keeps_its_slot_in_the_url_list() {
-        let routing = RetrieverRouting::new(
-            true,
-            vec![Some(url(9192)), None, Some(url(9194))],
-            None,
-        );
+        let routing =
+            RetrieverRouting::new(true, vec![Some(url(9192)), None, Some(url(9194))], None);
 
         assert_eq!(routing.worker_urls.len(), 3);
         assert!(routing.worker_urls[1].is_none());
@@ -1776,14 +1928,16 @@ mod server_tests {
     use crate::generic_record::{Column, ColumnType, RecordValue};
     use crate::gpudb::fake_server::{self, address, cluster_properties, encode, FakeServer};
     use crate::{
-        AdminShowShardsResponse, KineticaOptions, RawGetRecordsByColumnResponse, RawGetRecordsResponse,
-        ShowTableResponse,
+        AdminShowShardsResponse, KineticaOptions, RawGetRecordsByColumnResponse,
+        RawGetRecordsResponse, ShowTableResponse,
     };
     use parking_lot::Mutex;
 
     fn options() -> KineticaOptions {
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0);
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0);
         options
     }
 
@@ -1793,8 +1947,16 @@ mod server_tests {
             Type::new(
                 "",
                 vec![
-                    Column::with_properties("id", ColumnType::Integer, vec!["primary_key".to_string()]),
-                    Column::with_properties("name", ColumnType::String, vec!["nullable".to_string()]),
+                    Column::with_properties(
+                        "id",
+                        ColumnType::Integer,
+                        vec!["primary_key".to_string()],
+                    ),
+                    Column::with_properties(
+                        "name",
+                        ColumnType::String,
+                        vec!["nullable".to_string()],
+                    ),
                 ],
             )
             .unwrap(),
@@ -1813,18 +1975,32 @@ mod server_tests {
             table_name: "t".to_string(),
             type_name: "t_type".to_string(),
             type_schema: record_type().schema_string().to_string(),
-            records_binary: rows.iter().map(|r| ByteBuf::from(encode(&schema, r))).collect(),
+            records_binary: rows
+                .iter()
+                .map(|r| ByteBuf::from(encode(&schema, r)))
+                .collect(),
             records_json: Vec::new(),
             total_number_of_records: rows.len() as i64,
             has_more_records: false,
-            info: info.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            info: info
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
         };
         encode(&crate::generated::GET_RECORDS_RESPONSE_SCHEMA, &response)
     }
 
     fn shards_response(version: i64) -> Vec<u8> {
-        let response = AdminShowShardsResponse { version, rank: vec![1; 16], tom: Vec::new(), info: HashMap::new() };
-        encode(&crate::generated::ADMIN_SHOW_SHARDS_RESPONSE_SCHEMA, &response)
+        let response = AdminShowShardsResponse {
+            version,
+            rank: vec![1; 16],
+            tom: Vec::new(),
+            info: HashMap::new(),
+        };
+        encode(
+            &crate::generated::ADMIN_SHOW_SHARDS_RESPONSE_SCHEMA,
+            &response,
+        )
     }
 
     fn table_response(descriptions: &[&str]) -> Vec<u8> {
@@ -1843,7 +2019,11 @@ mod server_tests {
     /// Serves the table from `head`: `/show/table` with `descriptions`,
     /// `/admin/show/shards` with every shard on rank 1 (failing after the
     /// first answer if `shards_fail_later`), and `/get/records` with `rows`.
-    fn serve_table(head: &FakeServer, descriptions: &'static [&'static str], shards_fail_later: bool) -> Requests {
+    fn serve_table(
+        head: &FakeServer,
+        descriptions: &'static [&'static str],
+        shards_fail_later: bool,
+    ) -> Requests {
         let requests: Requests = Arc::default();
         let received = requests.clone();
         let shard_answers = Arc::new(AtomicUsize::new(0));
@@ -1858,7 +2038,11 @@ mod server_tests {
                 }
             } else if path.ends_with("/get/records") {
                 received.lock().push(
-                    serde_avro_fast::from_datum_slice(body, &crate::generated::GET_RECORDS_REQUEST_SCHEMA).unwrap(),
+                    serde_avro_fast::from_datum_slice(
+                        body,
+                        &crate::generated::GET_RECORDS_REQUEST_SCHEMA,
+                    )
+                    .unwrap(),
                 );
                 Some(Ok(records_response(&[Row { id: 1, name: None }], &[])))
             } else {
@@ -1869,7 +2053,11 @@ mod server_tests {
     }
 
     /// Serves `/get/records` from a worker with `rows` and `info`.
-    fn serve_records(worker: &FakeServer, rows: Vec<(i32, Option<&'static str>)>, info: &'static [(&'static str, &'static str)]) -> Requests {
+    fn serve_records(
+        worker: &FakeServer,
+        rows: Vec<(i32, Option<&'static str>)>,
+        info: &'static [(&'static str, &'static str)],
+    ) -> Requests {
         let requests: Requests = Arc::default();
         let received = requests.clone();
         *worker.behavior.handler.lock() = Some(Arc::new(move |path: &str, body: &[u8]| {
@@ -1877,9 +2065,19 @@ mod server_tests {
                 return None;
             }
             received.lock().push(
-                serde_avro_fast::from_datum_slice(body, &crate::generated::GET_RECORDS_REQUEST_SCHEMA).unwrap(),
+                serde_avro_fast::from_datum_slice(
+                    body,
+                    &crate::generated::GET_RECORDS_REQUEST_SCHEMA,
+                )
+                .unwrap(),
             );
-            let rows: Vec<Row> = rows.iter().map(|(id, name)| Row { id: *id, name: name.map(str::to_string) }).collect();
+            let rows: Vec<Row> = rows
+                .iter()
+                .map(|(id, name)| Row {
+                    id: *id,
+                    name: name.map(str::to_string),
+                })
+                .collect();
             Some(Ok(records_response(&rows, info)))
         }));
         requests
@@ -1889,7 +2087,43 @@ mod server_tests {
         let workers: Vec<String> = workers.iter().map(|w| address(w)).collect();
         let workers: Vec<&str> = workers.iter().map(String::as_str).collect();
         *head.behavior.properties.lock() = cluster_properties(&address(head), &workers);
-        Arc::new(Kinetica::new(vec![head.url.to_string()], options()).await.expect("client"))
+        Arc::new(
+            Kinetica::new(vec![head.url.to_string()], options())
+                .await
+                .expect("client"),
+        )
+    }
+
+    // A retriever built without a worker list waits for the connection's
+    // capability check of the cluster, so it starts on checked addresses.
+    #[tokio::test]
+    async fn a_retriever_built_without_a_list_waits_for_the_clusters_check() {
+        let head = fake_server::start("127.0.0.29").await;
+        let worker = fake_server::start("127.0.0.30").await;
+        serve_table(&head, &[], false);
+        let k = connect(&head, &[&worker]).await;
+        assert!(
+            k.cluster_info().unwrap().is_probe_owed(),
+            "the arrival owes a check"
+        );
+        let reads = head.behavior.count("/show/system/properties");
+
+        let retriever = RecordRetriever::new(k.clone(), "t", record_type())
+            .await
+            .expect("retriever");
+        assert!(
+            !k.cluster_info().unwrap().is_probe_owed(),
+            "the check ran first"
+        );
+        assert_eq!(
+            head.behavior.count("/show/system/properties"),
+            reads + 1,
+            "once"
+        );
+        assert!(
+            retriever.is_doing_worker_lookup(),
+            "built on the checked worker"
+        );
     }
 
     // A lookup the server refuses fails with the server's message, with no
@@ -1900,12 +2134,18 @@ mod server_tests {
         let worker = fake_server::start("127.0.0.64").await;
         serve_table(&head, &[], false);
         *worker.behavior.handler.lock() = Some(Arc::new(|path: &str, _: &[u8]| {
-            path.ends_with("/get/records").then(|| Err("Table t is locked".to_string()))
+            path.ends_with("/get/records")
+                .then(|| Err("Table t is locked".to_string()))
         }));
         let k = connect(&head, &[&worker]).await;
-        let retriever = RecordRetriever::new(k, "t", record_type()).await.expect("retriever");
+        let retriever = RecordRetriever::new(k, "t", record_type())
+            .await
+            .expect("retriever");
 
-        let err = retriever.get_by_key(&[ShardKeyValue::Int(7)], None).await.unwrap_err();
+        let err = retriever
+            .get_by_key(&[ShardKeyValue::Int(7)], None)
+            .await
+            .unwrap_err();
         assert_eq!(err.message(), "Table t is locked");
         assert_eq!(err.to_string(), "Table t is locked");
     }
@@ -1926,7 +2166,11 @@ mod server_tests {
             if path.ends_with("/show/table") {
                 Some(Ok(table_response(&[])))
             } else if path.ends_with("/admin/show/shards") {
-                Some(Ok(shards_response(if mapping.load(Ordering::SeqCst) { 2 } else { 1 })))
+                Some(Ok(shards_response(if mapping.load(Ordering::SeqCst) {
+                    2
+                } else {
+                    1
+                })))
             } else {
                 None
             }
@@ -1938,7 +2182,11 @@ mod server_tests {
                 return None;
             }
             received.lock().push(
-                serde_avro_fast::from_datum_slice(body, &crate::generated::GET_RECORDS_REQUEST_SCHEMA).unwrap(),
+                serde_avro_fast::from_datum_slice(
+                    body,
+                    &crate::generated::GET_RECORDS_REQUEST_SCHEMA,
+                )
+                .unwrap(),
             );
             if !changed.swap(true, Ordering::SeqCst) {
                 return Some(Err("Shard is being moved".to_string()));
@@ -1947,7 +2195,9 @@ mod server_tests {
         }));
         let k = connect(&head, &[&worker]).await;
 
-        let retriever = RecordRetriever::new(k, "t", record_type()).await.expect("retriever");
+        let retriever = RecordRetriever::new(k, "t", record_type())
+            .await
+            .expect("retriever");
         retriever
             .get_by_key_with_offset(&[ShardKeyValue::Int(7)], None, 20)
             .await
@@ -1962,25 +2212,43 @@ mod server_tests {
         let head = fake_server::start("127.0.0.51").await;
         let worker = fake_server::start("127.0.0.52").await;
         let head_requests = serve_table(&head, &[], false);
-        let worker_requests = serve_records(&worker, vec![(7, Some("seven"))], &[("note", "dropped")]);
+        let worker_requests =
+            serve_records(&worker, vec![(7, Some("seven"))], &[("note", "dropped")]);
         let k = connect(&head, &[&worker]).await;
 
-        let retriever = RecordRetriever::new(k, "t", record_type()).await.expect("retriever");
-        let result = retriever.get_by_key(&[ShardKeyValue::Int(7)], None).await.expect("records");
+        let retriever = RecordRetriever::new(k, "t", record_type())
+            .await
+            .expect("retriever");
+        let result = retriever
+            .get_by_key(&[ShardKeyValue::Int(7)], None)
+            .await
+            .expect("records");
 
         assert_eq!(result.table_name, "t");
         assert_eq!(result.type_name, "t_type");
         assert_eq!(result.total_number_of_records, 1);
         assert_eq!(result.data.len(), 1);
         assert_eq!(result.data[0].get(0), Some(&RecordValue::Int(7)));
-        assert_eq!(result.data[0].get(1), Some(&RecordValue::String("seven".to_string())));
-        assert!(result.info.is_empty(), "the retriever leaves the info empty");
+        assert_eq!(
+            result.data[0].get(1),
+            Some(&RecordValue::String("seven".to_string()))
+        );
+        assert!(
+            result.info.is_empty(),
+            "the retriever leaves the info empty"
+        );
 
         assert!(head_requests.lock().is_empty());
         let sent = worker_requests.lock();
         assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].options.get("expression").map(String::as_str), Some("id = 7"));
-        assert_eq!(sent[0].options.get("fast_index_lookup").map(String::as_str), Some("true"));
+        assert_eq!(
+            sent[0].options.get("expression").map(String::as_str),
+            Some("id = 7")
+        );
+        assert_eq!(
+            sent[0].options.get("fast_index_lookup").map(String::as_str),
+            Some("true")
+        );
         assert_eq!((sent[0].offset, sent[0].limit), (0, END_OF_SET));
     }
 
@@ -1992,10 +2260,25 @@ mod server_tests {
         serve_records(&worker, vec![(7, None), (8, Some("eight"))], &[]);
         let k = connect(&head, &[&worker]).await;
 
-        let retriever = RecordRetriever::<Row>::new_typed(k, "t", record_type(), None, None).await.expect("retriever");
-        let rows = retriever.get_by_key(&[ShardKeyValue::Int(7)], Some("name is null")).await.expect("records").data;
+        let retriever = RecordRetriever::<Row>::new_typed(k, "t", record_type(), None, None)
+            .await
+            .expect("retriever");
+        let rows = retriever
+            .get_by_key(&[ShardKeyValue::Int(7)], Some("name is null"))
+            .await
+            .expect("records")
+            .data;
 
-        assert_eq!(rows, [Row { id: 7, name: None }, Row { id: 8, name: Some("eight".to_string()) }]);
+        assert_eq!(
+            rows,
+            [
+                Row { id: 7, name: None },
+                Row {
+                    id: 8,
+                    name: Some("eight".to_string())
+                }
+            ]
+        );
     }
 
     #[tokio::test]
@@ -2005,9 +2288,14 @@ mod server_tests {
         serve_table(&head, &[], false);
         let worker_requests = serve_records(&worker, Vec::new(), &[]);
         let k = connect(&head, &[&worker]).await;
-        let retriever = RecordRetriever::new(k, "t", record_type()).await.expect("retriever");
+        let retriever = RecordRetriever::new(k, "t", record_type())
+            .await
+            .expect("retriever");
 
-        let err = retriever.get_by_key(&[ShardKeyValue::Long(7)], None).await.unwrap_err();
+        let err = retriever
+            .get_by_key(&[ShardKeyValue::Long(7)], None)
+            .await
+            .unwrap_err();
 
         assert_eq!(
             err.to_string(),
@@ -2026,9 +2314,14 @@ mod server_tests {
         serve_table(&head, &[], true);
         serve_records(&worker, vec![(7, None)], &[("data_rerouted", "true")]);
         let k = connect(&head, &[&worker]).await;
-        let retriever = RecordRetriever::new(k, "t", record_type()).await.expect("retriever");
+        let retriever = RecordRetriever::new(k, "t", record_type())
+            .await
+            .expect("retriever");
 
-        let err = retriever.get_by_key(&[ShardKeyValue::Int(7)], None).await.unwrap_err();
+        let err = retriever
+            .get_by_key(&[ShardKeyValue::Int(7)], None)
+            .await
+            .unwrap_err();
 
         assert!(err.to_string().contains("shards unavailable"), "got {err}");
     }
@@ -2045,15 +2338,35 @@ mod server_tests {
         let first_requests = serve_records(&first, vec![(1, None)], &[]);
         let second_requests = serve_records(&second, vec![(1, None)], &[]);
         let k = connect(&head, &[&first, &second]).await;
-        let retriever = RecordRetriever::new(k, "t", record_type()).await.expect("retriever");
+        let retriever = RecordRetriever::new(k, "t", record_type())
+            .await
+            .expect("retriever");
 
-        retriever.get_by_key(&[], Some("id > 0")).await.expect("first page");
-        retriever.get_by_key_with_offset(&[], Some("id > 0"), 1).await.expect("second page");
-        let (first_count, second_count) = (first_requests.lock().len(), second_requests.lock().len());
-        assert!(matches!((first_count, second_count), (2, 0) | (0, 2)), "{first_count} and {second_count}");
+        retriever
+            .get_by_key(&[], Some("id > 0"))
+            .await
+            .expect("first page");
+        retriever
+            .get_by_key_with_offset(&[], Some("id > 0"), 1)
+            .await
+            .expect("second page");
+        let (first_count, second_count) =
+            (first_requests.lock().len(), second_requests.lock().len());
+        assert!(
+            matches!((first_count, second_count), (2, 0) | (0, 2)),
+            "{first_count} and {second_count}"
+        );
         {
-            let sent = if first_count == 2 { first_requests.lock() } else { second_requests.lock() };
-            assert_eq!(sent[0].options.get("fast_index_lookup"), None, "no key, no fast index lookup");
+            let sent = if first_count == 2 {
+                first_requests.lock()
+            } else {
+                second_requests.lock()
+            };
+            assert_eq!(
+                sent[0].options.get("fast_index_lookup"),
+                None,
+                "no key, no fast index lookup"
+            );
         }
 
         retriever.get_by_key(&[], None).await.expect("all records");
@@ -2072,18 +2385,33 @@ mod server_tests {
         let first_requests = serve_records(&first, vec![(1, None)], &[]);
         let second_requests = serve_records(&second, vec![(1, None)], &[]);
         let k = connect(&head, &[&first, &second]).await;
-        let retriever = RecordRetriever::new(k, "t", record_type()).await.expect("retriever");
+        let retriever = RecordRetriever::new(k, "t", record_type())
+            .await
+            .expect("retriever");
 
         for (page, other) in (0..8).map(|i| (i as i64, format!("id > {}", 100 + i))) {
-            retriever.get_by_key_with_offset(&[], Some("id > 0"), page).await.expect("a page of the lookup");
-            retriever.get_by_key(&[], Some(&other)).await.expect("another lookup in between");
+            retriever
+                .get_by_key_with_offset(&[], Some("id > 0"), page)
+                .await
+                .expect("a page of the lookup");
+            retriever
+                .get_by_key(&[], Some(&other))
+                .await
+                .expect("another lookup in between");
         }
 
         let on = |requests: &Requests| {
-            requests.lock().iter().filter(|r| r.options.get("expression").map(String::as_str) == Some("id > 0")).count()
+            requests
+                .lock()
+                .iter()
+                .filter(|r| r.options.get("expression").map(String::as_str) == Some("id > 0"))
+                .count()
         };
         let (on_first, on_second) = (on(&first_requests), on(&second_requests));
-        assert!(matches!((on_first, on_second), (8, 0) | (0, 8)), "{on_first} and {on_second}");
+        assert!(
+            matches!((on_first, on_second), (8, 0) | (0, 8)),
+            "{on_first} and {on_second}"
+        );
     }
 
     /// A `/get/records` answer holding `rows` out of `total`.
@@ -2093,7 +2421,10 @@ mod server_tests {
             table_name: "t".to_string(),
             type_name: "t_type".to_string(),
             type_schema: record_type().schema_string().to_string(),
-            records_binary: rows.iter().map(|r| ByteBuf::from(encode(&schema, r))).collect(),
+            records_binary: rows
+                .iter()
+                .map(|r| ByteBuf::from(encode(&schema, r)))
+                .collect(),
             records_json: Vec::new(),
             total_number_of_records: total,
             has_more_records: has_more,
@@ -2112,14 +2443,165 @@ mod server_tests {
             if !path.ends_with("/get/records") {
                 return previous.as_ref().and_then(|handle| handle(path, body));
             }
-            let request: GetRecordsRequest =
-                serde_avro_fast::from_datum_slice(body, &crate::generated::GET_RECORDS_REQUEST_SCHEMA).unwrap();
-            let end = if request.limit > 0 { (request.offset + request.limit).min(count) } else { count };
-            let rows: Vec<Row> = (request.offset..end).map(|id| Row { id: id as i32, name: None }).collect();
+            let request: GetRecordsRequest = serde_avro_fast::from_datum_slice(
+                body,
+                &crate::generated::GET_RECORDS_REQUEST_SCHEMA,
+            )
+            .unwrap();
+            let end = if request.limit > 0 {
+                (request.offset + request.limit).min(count)
+            } else {
+                count
+            };
+            let rows: Vec<Row> = (request.offset..end)
+                .map(|id| Row {
+                    id: id as i32,
+                    name: None,
+                })
+                .collect();
             received.lock().push(request);
             Some(Ok(page_response(&rows, count, end < count)))
         }));
         requests
+    }
+
+    // A lookup that asks the server to sort its records goes to the head
+    // node whatever the table: a worker rank does not sort. Neither the key's
+    // rank nor a pinned rank applies to it.
+    #[tokio::test]
+    async fn a_sorted_lookup_goes_to_the_head_node() {
+        // A keyed lookup on a sharded table
+        let head = fake_server::start("127.0.0.38").await;
+        let worker = fake_server::start("127.0.0.39").await;
+        let head_requests = serve_table(&head, &[], false);
+        let worker_requests = serve_records(&worker, vec![(7, Some("seven"))], &[]);
+        let k = connect(&head, &[&worker]).await;
+        let retriever = RecordRetriever::new(k, "t", record_type())
+            .await
+            .expect("retriever");
+        retriever.set_options(HashMap::from([("sort_by".to_string(), "name".to_string())]));
+        retriever
+            .get_by_key(&[ShardKeyValue::Int(7)], None)
+            .await
+            .expect("records");
+        assert!(worker_requests.lock().is_empty(), "not the key's rank");
+        {
+            let sent = head_requests.lock();
+            assert_eq!(sent.len(), 1, "the head node");
+            assert_eq!(
+                sent[0].options.get("sort_by").map(String::as_str),
+                Some("name")
+            );
+            assert_eq!(
+                sent[0].options.get("expression").map(String::as_str),
+                Some("id = 7")
+            );
+        }
+
+        // An expression lookup on a replicated table, read a page at a time
+        let head = fake_server::start("127.0.0.40").await;
+        let worker = fake_server::start("127.0.0.44").await;
+        let head_requests = serve_table(&head, &["REPLICATED"], false);
+        let worker_requests = serve_pages(&worker, 6);
+        let k = connect(&head, &[&worker]).await;
+        let retriever = RecordRetriever::new(k, "t", record_type())
+            .await
+            .expect("retriever");
+        retriever.set_options(HashMap::from([("sort_by".to_string(), "name".to_string())]));
+        let mut lookup = retriever.lookup(&[], Some("id >= 0"), 2).expect("lookup");
+        lookup.next().await.expect("the first page");
+        assert!(worker_requests.lock().is_empty(), "no pinned rank");
+        assert_eq!(head_requests.lock().len(), 1, "the head node");
+
+        // A sort set partway through a lookup does not move its pages to the
+        // head node: the pinned rank keeps them, and refuses the sort itself
+        retriever.set_options(HashMap::new());
+        let mut lookup = retriever.lookup(&[], Some("id >= 0"), 2).expect("lookup");
+        lookup.next().await.expect("the first page");
+        assert_eq!(worker_requests.lock().len(), 1, "pinned to the worker");
+        retriever.set_options(HashMap::from([("sort_by".to_string(), "name".to_string())]));
+        for _ in 0..2 {
+            lookup.next().await.expect("the next page");
+        }
+        assert_eq!(
+            worker_requests.lock().len(),
+            2,
+            "the next page stays on the pinned rank"
+        );
+        assert_eq!(head_requests.lock().len(), 1, "not the head node");
+    }
+
+    // A read by column with neither key values nor an expression goes to the
+    // head node whatever the table, as a read of records does; one with an
+    // expression on a replicated table goes to a worker rank, unless it asks
+    // for an order.
+    #[tokio::test]
+    async fn a_column_read_without_keys_or_expression_goes_to_the_head_node() {
+        let head = fake_server::start("127.0.0.45").await;
+        let worker = fake_server::start("127.0.0.46").await;
+        serve_table(&head, &["REPLICATED"], false);
+        let columns = || {
+            Arc::new(|path: &str, _: &[u8]| {
+                path.ends_with("/get/records/bycolumn").then(|| {
+                    Ok(encode(
+                        &crate::generated::GET_RECORDS_BY_COLUMN_RESPONSE_SCHEMA,
+                        &RawGetRecordsByColumnResponse {
+                            table_name: "t".to_string(),
+                            response_schema_str: String::new(),
+                            binary_encoded_response: ByteBuf::new(),
+                            json_encoded_response: "{}".to_string(),
+                            total_number_of_records: 0,
+                            has_more_records: false,
+                            info: HashMap::new(),
+                        },
+                    ))
+                })
+            })
+        };
+        let previous = head.behavior.handler.lock().clone().unwrap();
+        let head_columns = columns();
+        *head.behavior.handler.lock() = Some(Arc::new(move |path: &str, body: &[u8]| {
+            head_columns(path, body).or_else(|| previous(path, body))
+        }));
+        *worker.behavior.handler.lock() = Some(columns());
+        let k = connect(&head, &[&worker]).await;
+        let retriever = RecordRetriever::new(k, "t", record_type())
+            .await
+            .expect("retriever");
+        let reads = |server: &FakeServer| server.behavior.count("/get/records/bycolumn");
+
+        retriever
+            .get_columns_by_key_raw(vec!["id".to_string()], &[], None, RecordEncoding::Json)
+            .await
+            .expect("columns");
+        assert_eq!((reads(&head), reads(&worker)), (1, 0), "the head node");
+
+        retriever
+            .get_columns_by_key_raw(
+                vec!["id".to_string()],
+                &[],
+                Some("id > 2"),
+                RecordEncoding::Json,
+            )
+            .await
+            .expect("columns");
+        assert_eq!((reads(&head), reads(&worker)), (1, 1), "a worker rank");
+
+        retriever.set_options(HashMap::from([("order_by".to_string(), "id".to_string())]));
+        retriever
+            .get_columns_by_key_raw(
+                vec!["id".to_string()],
+                &[],
+                Some("id > 2"),
+                RecordEncoding::Json,
+            )
+            .await
+            .expect("columns");
+        assert_eq!(
+            (reads(&head), reads(&worker)),
+            (2, 1),
+            "ordered: the head node"
+        );
     }
 
     // A lookup reads its records a page at a time, of the size asked for,
@@ -2131,7 +2613,9 @@ mod server_tests {
         serve_table(&head, &[], false);
         let requests = serve_pages(&head, 25);
         let k = connect(&head, &[&worker]).await;
-        let retriever = RecordRetriever::new(k, "t", record_type()).await.expect("retriever");
+        let retriever = RecordRetriever::new(k, "t", record_type())
+            .await
+            .expect("retriever");
 
         let mut lookup = retriever.lookup(&[], Some("id >= 0"), 10).expect("lookup");
         assert_eq!(lookup.size().await.expect("size"), 25);
@@ -2144,8 +2628,16 @@ mod server_tests {
         }
         assert_eq!(ids, (0..25).collect::<Vec<_>>());
         assert!(lookup.next().await.expect("after the end").is_none());
-        let pages: Vec<(i64, i64)> = requests.lock().iter().map(|r| (r.offset, r.limit)).collect();
-        assert_eq!(pages, [(0, 10), (10, 10), (20, 10)], "the first page read once, for the size and the records");
+        let pages: Vec<(i64, i64)> = requests
+            .lock()
+            .iter()
+            .map(|r| (r.offset, r.limit))
+            .collect();
+        assert_eq!(
+            pages,
+            [(0, 10), (10, 10), (20, 10)],
+            "the first page read once, for the size and the records"
+        );
     }
 
     // On a replicated table every page of a lookup comes from one worker,
@@ -2158,21 +2650,32 @@ mod server_tests {
         serve_table(&head, &["REPLICATED"], false);
         let (first_requests, second_requests) = (serve_pages(&first, 6), serve_pages(&second, 6));
         let k = connect(&head, &[&first, &second]).await;
-        let retriever = RecordRetriever::new(k, "t", record_type()).await.expect("retriever");
+        let retriever = RecordRetriever::new(k, "t", record_type())
+            .await
+            .expect("retriever");
 
         let mut lookup = retriever.lookup(&[], Some("id >= 0"), 2).expect("lookup");
         let mut read = 0;
         while lookup.next().await.expect("record").is_some() {
             read += 1;
-            retriever.get_by_key(&[], Some(&format!("id > {read}"))).await.expect("another lookup");
+            retriever
+                .get_by_key(&[], Some(&format!("id > {read}")))
+                .await
+                .expect("another lookup");
         }
         assert_eq!(read, 6);
         let of_lookup = |requests: &Requests| -> Vec<i64> {
-            requests.lock().iter().filter(|r| r.limit == 2).map(|r| r.offset).collect()
+            requests
+                .lock()
+                .iter()
+                .filter(|r| r.limit == 2)
+                .map(|r| r.offset)
+                .collect()
         };
         let (on_first, on_second) = (of_lookup(&first_requests), of_lookup(&second_requests));
         assert!(
-            (on_first == [0, 2, 4] && on_second.is_empty()) || (on_second == [0, 2, 4] && on_first.is_empty()),
+            (on_first == [0, 2, 4] && on_second.is_empty())
+                || (on_second == [0, 2, 4] && on_first.is_empty()),
             "{on_first:?} and {on_second:?}"
         );
     }
@@ -2191,7 +2694,11 @@ mod server_tests {
             if path.ends_with("/show/table") {
                 Some(Ok(table_response(&["REPLICATED"])))
             } else if path.ends_with("/admin/show/shards") {
-                Some(Ok(shards_response(if mapping.load(Ordering::SeqCst) { 2 } else { 1 })))
+                Some(Ok(shards_response(if mapping.load(Ordering::SeqCst) {
+                    2
+                } else {
+                    1
+                })))
             } else {
                 None
             }
@@ -2202,25 +2709,108 @@ mod server_tests {
                 if !path.ends_with("/get/records") {
                     return None;
                 }
-                let request: GetRecordsRequest =
-                    serde_avro_fast::from_datum_slice(body, &crate::generated::GET_RECORDS_REQUEST_SCHEMA).unwrap();
+                let request: GetRecordsRequest = serde_avro_fast::from_datum_slice(
+                    body,
+                    &crate::generated::GET_RECORDS_REQUEST_SCHEMA,
+                )
+                .unwrap();
                 if request.options.get("expression").map(String::as_str) == Some("id > 100")
                     && !changed.swap(true, Ordering::SeqCst)
                 {
                     return Some(Err("Shard is being moved".to_string()));
                 }
-                let rows: Vec<Row> = (request.offset..(request.offset + 1).min(3)).map(|id| Row { id: id as i32, name: None }).collect();
+                let rows: Vec<Row> = (request.offset..(request.offset + 1).min(3))
+                    .map(|id| Row {
+                        id: id as i32,
+                        name: None,
+                    })
+                    .collect();
                 Some(Ok(page_response(&rows, 3, request.offset + 1 < 3)))
             }));
         }
         let k = connect(&head, &[&first, &second]).await;
-        let retriever = RecordRetriever::new(k, "t", record_type()).await.expect("retriever");
+        let retriever = RecordRetriever::new(k, "t", record_type())
+            .await
+            .expect("retriever");
 
         let mut lookup = retriever.lookup(&[], Some("id >= 0"), 1).expect("lookup");
         assert!(lookup.next().await.expect("the first page").is_some());
-        retriever.get_by_key(&[], Some("id > 100")).await.expect("recovered by the new mapping");
+        retriever
+            .get_by_key(&[], Some("id > 100"))
+            .await
+            .expect("recovered by the new mapping");
         let err = lookup.next().await.expect_err("the mapping changed");
         assert!(err.to_string().contains("cannot go on from rank"), "{err}");
+    }
+
+    // A lookup draws its rank with its first page, so a mapping change
+    // between making the lookup and reading it does not fail it.
+    #[tokio::test]
+    async fn a_replicated_tables_lookup_draws_its_rank_with_its_first_page() {
+        let head = fake_server::start("127.0.0.35").await;
+        let first = fake_server::start("127.0.0.36").await;
+        let second = fake_server::start("127.0.0.37").await;
+        // The mapping is version 1 until another lookup fails, and 2 after
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mapping = changed.clone();
+        *head.behavior.handler.lock() = Some(Arc::new(move |path: &str, _: &[u8]| {
+            if path.ends_with("/show/table") {
+                Some(Ok(table_response(&["REPLICATED"])))
+            } else if path.ends_with("/admin/show/shards") {
+                Some(Ok(shards_response(if mapping.load(Ordering::SeqCst) {
+                    2
+                } else {
+                    1
+                })))
+            } else {
+                None
+            }
+        }));
+        for worker in [&first, &second] {
+            let changed = changed.clone();
+            *worker.behavior.handler.lock() = Some(Arc::new(move |path: &str, body: &[u8]| {
+                if !path.ends_with("/get/records") {
+                    return None;
+                }
+                let request: GetRecordsRequest = serde_avro_fast::from_datum_slice(
+                    body,
+                    &crate::generated::GET_RECORDS_REQUEST_SCHEMA,
+                )
+                .unwrap();
+                if request.options.get("expression").map(String::as_str) == Some("id > 100")
+                    && !changed.swap(true, Ordering::SeqCst)
+                {
+                    return Some(Err("Shard is being moved".to_string()));
+                }
+                let rows: Vec<Row> = (request.offset..(request.offset + 1).min(3))
+                    .map(|id| Row {
+                        id: id as i32,
+                        name: None,
+                    })
+                    .collect();
+                Some(Ok(page_response(&rows, 3, request.offset + 1 < 3)))
+            }));
+        }
+        let k = connect(&head, &[&first, &second]).await;
+        let retriever = RecordRetriever::new(k, "t", record_type())
+            .await
+            .expect("retriever");
+
+        let mut lookup = retriever.lookup(&[], Some("id >= 0"), 1).expect("lookup");
+        retriever
+            .get_by_key(&[], Some("id > 100"))
+            .await
+            .expect("recovered by the new mapping");
+        let mut read = 0;
+        while lookup
+            .next()
+            .await
+            .expect("a page from the rank drawn at the first read")
+            .is_some()
+        {
+            read += 1;
+        }
+        assert_eq!(read, 3, "every page, from one rank");
     }
 
     // A column retrieval types the response by its own schema and passes its
@@ -2242,18 +2832,31 @@ mod server_tests {
         }
         let data = encode(
             &schema.parse().unwrap(),
-            &Columns { column_1: vec![3, 4], column_headers: vec!["id".into()], column_datatypes: vec!["int".into()] },
+            &Columns {
+                column_1: vec![3, 4],
+                column_headers: vec!["id".into()],
+                column_datatypes: vec!["int".into()],
+            },
         );
         let previous = head.behavior.handler.lock().clone().unwrap();
         *head.behavior.handler.lock() = Some(Arc::new(move |path: &str, body: &[u8]| {
             if !path.ends_with("/get/records/bycolumn") {
                 return previous(path, body);
             }
-            let request: GetRecordsByColumnRequest =
-                serde_avro_fast::from_datum_slice(body, &crate::generated::GET_RECORDS_BY_COLUMN_REQUEST_SCHEMA).unwrap();
+            let request: GetRecordsByColumnRequest = serde_avro_fast::from_datum_slice(
+                body,
+                &crate::generated::GET_RECORDS_BY_COLUMN_REQUEST_SCHEMA,
+            )
+            .unwrap();
             assert_eq!(request.column_names, ["id"]);
-            assert_eq!(request.encoding, "binary", "the retrieval that decodes asks for Avro");
-            assert_eq!(request.options.get("expression").map(String::as_str), Some("id > 2"));
+            assert_eq!(
+                request.encoding, "binary",
+                "the retrieval that decodes asks for Avro"
+            );
+            assert_eq!(
+                request.options.get("expression").map(String::as_str),
+                Some("id > 2")
+            );
             let response = RawGetRecordsByColumnResponse {
                 table_name: "t".to_string(),
                 response_schema_str: schema.to_string(),
@@ -2263,14 +2866,36 @@ mod server_tests {
                 has_more_records: true,
                 info: HashMap::from([("k".to_string(), "v".to_string())]),
             };
-            Some(Ok(encode(&crate::generated::GET_RECORDS_BY_COLUMN_RESPONSE_SCHEMA, &response)))
+            Some(Ok(encode(
+                &crate::generated::GET_RECORDS_BY_COLUMN_RESPONSE_SCHEMA,
+                &response,
+            )))
         }));
-        let retriever = RecordRetriever::new(k, "t", record_type()).await.expect("retriever");
+        let retriever = RecordRetriever::new(k, "t", record_type())
+            .await
+            .expect("retriever");
 
-        let result = retriever.get_columns_by_key(vec!["id".to_string()], &[], Some("id > 2")).await.expect("columns");
+        let result = retriever
+            .get_columns_by_key(vec!["id".to_string()], &[], Some("id > 2"))
+            .await
+            .expect("columns");
 
-        assert_eq!(result.data_type.columns().map(Column::name).collect::<Vec<_>>(), ["id"]);
-        assert_eq!(result.data.iter().map(|r| r.get(0).cloned()).collect::<Vec<_>>(), [Some(RecordValue::Int(3)), Some(RecordValue::Int(4))]);
+        assert_eq!(
+            result
+                .data_type
+                .columns()
+                .map(Column::name)
+                .collect::<Vec<_>>(),
+            ["id"]
+        );
+        assert_eq!(
+            result
+                .data
+                .iter()
+                .map(|r| r.get(0).cloned())
+                .collect::<Vec<_>>(),
+            [Some(RecordValue::Int(3)), Some(RecordValue::Int(4))]
+        );
         assert!(result.has_more_records);
         assert_eq!(result.info.get("k").map(String::as_str), Some("v"));
     }
@@ -2293,8 +2918,11 @@ mod server_tests {
             if !path.ends_with("/get/records/bycolumn") {
                 return previous(path, body);
             }
-            let request: GetRecordsByColumnRequest =
-                serde_avro_fast::from_datum_slice(body, &crate::generated::GET_RECORDS_BY_COLUMN_REQUEST_SCHEMA).unwrap();
+            let request: GetRecordsByColumnRequest = serde_avro_fast::from_datum_slice(
+                body,
+                &crate::generated::GET_RECORDS_BY_COLUMN_REQUEST_SCHEMA,
+            )
+            .unwrap();
             asked.lock().push(request.encoding.clone());
             let response = RawGetRecordsByColumnResponse {
                 table_name: "t".to_string(),
@@ -2305,16 +2933,25 @@ mod server_tests {
                 has_more_records: false,
                 info: HashMap::from([("k".to_string(), "v".to_string())]),
             };
-            Some(Ok(encode(&crate::generated::GET_RECORDS_BY_COLUMN_RESPONSE_SCHEMA, &response)))
+            Some(Ok(encode(
+                &crate::generated::GET_RECORDS_BY_COLUMN_RESPONSE_SCHEMA,
+                &response,
+            )))
         }));
-        let retriever = RecordRetriever::new(k, "t", record_type()).await.expect("retriever");
+        let retriever = RecordRetriever::new(k, "t", record_type())
+            .await
+            .expect("retriever");
 
         let response = retriever
             .get_columns_by_key_raw(vec!["id".to_string()], &[], None, RecordEncoding::Arrow)
             .await
             .expect("the payload is passed on, not decoded");
 
-        assert_eq!(&response.binary_encoded_response[..], payload, "handed back as it arrived");
+        assert_eq!(
+            &response.binary_encoded_response[..],
+            payload,
+            "handed back as it arrived"
+        );
         assert_eq!(response.total_number_of_records, 2);
         assert_eq!(response.info.get("k").map(String::as_str), Some("v"));
         assert_eq!(encodings.lock().as_slice(), ["arrow".to_string()]);
@@ -2334,7 +2971,10 @@ mod server_tests {
                     tom: Vec::new(),
                     info: HashMap::new(),
                 };
-                Some(Ok(encode(&crate::generated::ADMIN_SHOW_SHARDS_RESPONSE_SCHEMA, &response)))
+                Some(Ok(encode(
+                    &crate::generated::ADMIN_SHOW_SHARDS_RESPONSE_SCHEMA,
+                    &response,
+                )))
             } else if path.ends_with("/show/table") {
                 Some(Err("Table t does not exist".to_string()))
             } else {
@@ -2353,15 +2993,29 @@ mod server_tests {
         let second = fake_server::start("127.0.0.43").await;
         serve_moving_shards(&head);
         let k = connect(&head, &[&first]).await;
-        let retriever = RecordRetriever::new(k, "t", record_type()).await.expect("retriever");
-        assert_eq!(retriever.routing.load().routing_table.as_ref().map(Vec::len), Some(1));
+        let retriever = RecordRetriever::new(k, "t", record_type())
+            .await
+            .expect("retriever");
+        assert_eq!(
+            retriever
+                .routing
+                .load()
+                .routing_table
+                .as_ref()
+                .map(Vec::len),
+            Some(1)
+        );
 
         // The worker moves, and the shard version with it
-        *head.behavior.properties.lock() = cluster_properties(&address(&head), &[&address(&second)]);
+        *head.behavior.properties.lock() =
+            cluster_properties(&address(&head), &[&address(&second)]);
         assert!(retriever.update_worker_queues(true).await.unwrap());
 
         let routing = retriever.routing.load();
-        assert_eq!(routing.worker_urls, [Some(second.url.join("get/records").unwrap())]);
+        assert_eq!(
+            routing.worker_urls,
+            [Some(second.url.join("get/records").unwrap())]
+        );
         assert_eq!(
             routing.routing_table.as_ref().map(Vec::len),
             Some(3),
@@ -2416,8 +3070,15 @@ mod removed_rank_tests {
         let workers = workers_with_removed_rank_2();
 
         assert_eq!(workers.len(), 3, "the removed rank must keep its slot");
-        assert_eq!(workers.get(0).map(Url::as_str), Some("http://127.0.0.1:9192/"), "rank 1 at index 0");
-        assert!(workers.get(1).is_none(), "removed rank 2 must be an empty slot at index 1");
+        assert_eq!(
+            workers.get(0).map(Url::as_str),
+            Some("http://127.0.0.1:9192/"),
+            "rank 1 at index 0"
+        );
+        assert!(
+            workers.get(1).is_none(),
+            "removed rank 2 must be an empty slot at index 1"
+        );
         assert_eq!(
             workers.get(2).map(Url::as_str),
             Some("http://127.0.0.1:9194/"),
@@ -2434,8 +3095,14 @@ mod removed_rank_tests {
         let workers = workers_with_removed_rank_2();
         for rank in [1usize, 3] {
             let worker_index = rank - 1;
-            assert!(worker_index < workers.len(), "index for rank {rank} must be in bounds");
-            assert!(workers.get(worker_index).is_some(), "rank {rank} must resolve to a live worker");
+            assert!(
+                worker_index < workers.len(),
+                "index for rank {rank} must be in bounds"
+            );
+            assert!(
+                workers.get(worker_index).is_some(),
+                "rank {rank} must resolve to a live worker"
+            );
         }
     }
 
@@ -2446,9 +3113,16 @@ mod removed_rank_tests {
     fn live_worker_indices_skip_removed_ranks() {
         let workers = workers_with_removed_rank_2();
         let live = live_worker_indices(&workers);
-        assert_eq!(live, vec![0, 2], "only the slots holding a live worker may be picked");
+        assert_eq!(
+            live,
+            vec![0, 2],
+            "only the slots holding a live worker may be picked"
+        );
         for i in live {
-            assert!(workers.get(i).is_some(), "index {i} must hold a live worker");
+            assert!(
+                workers.get(i).is_some(),
+                "index {i} must hold a live worker"
+            );
         }
     }
 
@@ -2464,10 +3138,14 @@ mod removed_rank_tests {
 
     #[test]
     fn no_removed_ranks_yields_no_empty_slots() {
-        let workers = WorkerList::with_urls(vec![Some(url(9192)), Some(url(9193)), Some(url(9194))]);
+        let workers =
+            WorkerList::with_urls(vec![Some(url(9192)), Some(url(9193)), Some(url(9194))]);
         assert_eq!(workers.len(), 3);
         for i in 0..workers.len() {
-            assert!(workers.get(i).is_some(), "index {i} must hold a live worker");
+            assert!(
+                workers.get(i).is_some(),
+                "index {i} must hold a live worker"
+            );
         }
         assert_eq!(live_worker_indices(&workers), vec![0, 1, 2]);
     }
@@ -2504,7 +3182,11 @@ mod removed_rank_tests {
             head,
         );
 
-        assert_eq!(info.worker_rank_urls().len(), 3, "the rank list keeps the removed rank's slot");
+        assert_eq!(
+            info.worker_rank_urls().len(),
+            3,
+            "the rank list keeps the removed rank's slot"
+        );
         assert_eq!(
             info.live_worker_rank_urls().count(),
             2,

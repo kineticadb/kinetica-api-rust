@@ -1,17 +1,20 @@
 //! File download functionality for KiFS.
 
+use log::{debug, error, info, warn};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use log::{debug, error, info, warn};
 use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt;
 
-use crate::{Kinetica, KineticaError, DownloadFilesRequest, ShowFilesRequest};
-use super::file_operation::{aggregate_failures, download_relative_path, io_error_message, kifs_file_name, normalize_absolute};
+use super::file_operation::{
+    aggregate_failures, download_relative_path, io_error_message, kifs_file_name,
+    normalize_absolute,
+};
 use super::listeners::FileDownloadListener;
 use super::options::{DownloadOptions, KifsFileHandlerOptions};
 use super::types::{KifsFileInfo, MultiPartDownloadInfo, OpMode, OperationResult};
+use crate::{DownloadFilesRequest, Kinetica, KineticaError, ShowFilesRequest};
 
 /// Internal downloader for handling file downloads from KiFS.
 pub struct FileDownloader<'a> {
@@ -98,7 +101,9 @@ impl<'a> FileDownloader<'a> {
     /// of the paths given, is not downloaded twice. A file whose local path
     /// is another's, or would leave the local directory, is not downloaded,
     /// and gets a failed result.
-    async fn categorize_files_by_size(&self) -> Result<(Vec<String>, Vec<String>, Vec<OperationResult>), KineticaError> {
+    async fn categorize_files_by_size(
+        &self,
+    ) -> Result<(Vec<String>, Vec<String>, Vec<OperationResult>), KineticaError> {
         let mut full_files = Vec::new();
         let mut multipart_files = Vec::new();
         let mut refused = Vec::new();
@@ -120,8 +125,10 @@ impl<'a> FileDownloader<'a> {
                     Ok(relative) => self.under_local_dir(&relative),
                     Err(message) => {
                         error!("{message}");
-                        refused.push(OperationResult::failure(file_name.clone(), OpMode::Download, &message)
-                            .with_error(KineticaError::Config(message.clone())));
+                        refused.push(
+                            OperationResult::failure(file_name.clone(), OpMode::Download, &message)
+                                .with_error(KineticaError::Config(message.clone())),
+                        );
                         continue;
                     }
                 };
@@ -131,13 +138,17 @@ impl<'a> FileDownloader<'a> {
                         local.display()
                     );
                     error!("{message}");
-                    refused.push(OperationResult::failure(file_name.clone(), OpMode::Download, &message)
-                        .with_error(KineticaError::Config(message.clone())));
+                    refused.push(
+                        OperationResult::failure(file_name.clone(), OpMode::Download, &message)
+                            .with_error(KineticaError::Config(message.clone())),
+                    );
                     continue;
                 }
                 saved_from.insert(local.clone(), file_name.clone());
                 local_paths.insert(file_name.clone(), local);
-                if response.sizes.get(i).copied().unwrap_or(0) > self.file_handler_options.file_size_to_split() {
+                if response.sizes.get(i).copied().unwrap_or(0)
+                    > self.file_handler_options.file_size_to_split()
+                {
                     multipart_files.push(file_name.clone());
                 } else {
                     full_files.push(file_name.clone());
@@ -151,7 +162,10 @@ impl<'a> FileDownloader<'a> {
 
     /// The statistics of the files `path` names.
     async fn file_info_from_server(&self, path: &str) -> Result<Vec<KifsFileInfo>, KineticaError> {
-        let request = ShowFilesRequest { paths: vec![path.to_string()], options: HashMap::new() };
+        let request = ShowFilesRequest {
+            paths: vec![path.to_string()],
+            options: HashMap::new(),
+        };
         let response = self.db.show_files_raw(&request).await?;
         Ok(response
             .file_names
@@ -189,10 +203,22 @@ impl<'a> FileDownloader<'a> {
             };
             // The message, and the error the result holds
             let outcome = match info {
-                Ok(info) => self.download_multipart_file(&info).await.map_err(|message| {
-                    (format!("Failed to download multi-part file <{kifs_name}>: {message}"), KineticaError::Api(message))
-                }),
-                Err(e) => Err((format!("Failed to get file info for multi-part download <{kifs_name}>: {}", e.message()), e)),
+                Ok(info) => self
+                    .download_multipart_file(&info)
+                    .await
+                    .map_err(|message| {
+                        (
+                            format!("Failed to download multi-part file <{kifs_name}>: {message}"),
+                            KineticaError::Api(message),
+                        )
+                    }),
+                Err(e) => Err((
+                    format!(
+                        "Failed to get file info for multi-part download <{kifs_name}>: {}",
+                        e.message()
+                    ),
+                    e,
+                )),
             };
 
             match outcome {
@@ -229,7 +255,10 @@ impl<'a> FileDownloader<'a> {
     async fn create_download_batches(&self, kifs_names: &[String]) -> Vec<Vec<String>> {
         let mut sizes = Vec::with_capacity(kifs_names.len());
         for kifs_name in kifs_names {
-            let request = ShowFilesRequest { paths: vec![kifs_name.clone()], options: HashMap::new() };
+            let request = ShowFilesRequest {
+                paths: vec![kifs_name.clone()],
+                options: HashMap::new(),
+            };
             let size = match self.db.show_files_raw(&request).await {
                 Ok(response) => response.sizes.first().copied().unwrap_or(0),
                 Err(e) => {
@@ -239,7 +268,11 @@ impl<'a> FileDownloader<'a> {
             };
             sizes.push(size);
         }
-        batch_by_size(kifs_names, &sizes, self.file_handler_options.file_size_to_split())
+        batch_by_size(
+            kifs_names,
+            &sizes,
+            self.file_handler_options.file_size_to_split(),
+        )
     }
 
     /// Downloads a batch of full files in a single API call.
@@ -265,7 +298,12 @@ impl<'a> FileDownloader<'a> {
                 error!("{error_message}");
                 for kifs_name in batch {
                     results.push(
-                        OperationResult::failure(kifs_name.clone(), OpMode::Download, &error_message).with_error(e.clone()),
+                        OperationResult::failure(
+                            kifs_name.clone(),
+                            OpMode::Download,
+                            &error_message,
+                        )
+                        .with_error(e.clone()),
                     );
                 }
                 return results;
@@ -277,7 +315,8 @@ impl<'a> FileDownloader<'a> {
             // A name with no matching payload would otherwise drop out of the
             // report entirely — neither saved nor failed. Record it.
             let Some(data) = response.file_data.get(i) else {
-                let error_message = format!("Server returned no data for file '{kifs_name}'; it was not saved");
+                let error_message =
+                    format!("Server returned no data for file '{kifs_name}'; it was not saved");
                 error!("{error_message}");
                 results.push(
                     OperationResult::failure(kifs_name.clone(), OpMode::Download, &error_message)
@@ -294,14 +333,22 @@ impl<'a> FileDownloader<'a> {
                 // stale local copy from a fresh download.
                 Ok(()) => {
                     saved_names.push(kifs_name.clone());
-                    results.push(OperationResult::success(kifs_name.clone(), OpMode::Download));
+                    results.push(OperationResult::success(
+                        kifs_name.clone(),
+                        OpMode::Download,
+                    ));
                 }
                 Err(message) => {
-                    let error_message = format!("Failed to save downloaded file <{kifs_name}>: {message}");
+                    let error_message =
+                        format!("Failed to save downloaded file <{kifs_name}>: {message}");
                     error!("{error_message}");
                     results.push(
-                        OperationResult::failure(kifs_name.clone(), OpMode::Download, &error_message)
-                            .with_error(KineticaError::Api(message)),
+                        OperationResult::failure(
+                            kifs_name.clone(),
+                            OpMode::Download,
+                            &error_message,
+                        )
+                        .with_error(KineticaError::Api(message)),
                     );
                 }
             }
@@ -319,7 +366,11 @@ impl<'a> FileDownloader<'a> {
     /// Where a KiFS file is saved: at its planned path below the local
     /// directory (see `categorize_files_by_size`), made absolute.
     fn local_path(&self, kifs_name: &str) -> PathBuf {
-        self.local_paths.lock().get(kifs_name).cloned().unwrap_or_else(|| self.under_local_dir(kifs_file_name(kifs_name)))
+        self.local_paths
+            .lock()
+            .get(kifs_name)
+            .cloned()
+            .unwrap_or_else(|| self.under_local_dir(kifs_file_name(kifs_name)))
     }
 
     /// `relative`, a `/`-separated path, in the local directory, made
@@ -337,7 +388,11 @@ impl<'a> FileDownloader<'a> {
     /// warning says so.
     async fn save_full_file(&self, kifs_name: &str, data: &[u8]) -> Result<(), String> {
         let path = self.local_path(kifs_name);
-        debug!("Writing downloaded KiFS file <{}> to <{}>", kifs_file_name(kifs_name), path.display());
+        debug!(
+            "Writing downloaded KiFS file <{}> to <{}>",
+            kifs_file_name(kifs_name),
+            path.display()
+        );
 
         // A file whose existence cannot be determined is treated as existing.
         let exists = tokio::fs::try_exists(&path).await.unwrap_or(true);
@@ -399,7 +454,9 @@ impl<'a> FileDownloader<'a> {
             return Ok(());
         }
 
-        create_parent_dirs(&local_path).await.inspect_err(|message| error!("{message}"))?;
+        create_parent_dirs(&local_path)
+            .await
+            .inspect_err(|message| error!("{message}"))?;
         // A file that cannot be written is left as it is. From here on, any
         // early return — or the future being dropped — deletes the temporary
         // file.
@@ -414,8 +471,9 @@ impl<'a> FileDownloader<'a> {
         for part_num in 0..num_parts {
             let offset = part_num * part_size;
             let length = std::cmp::min(file_size - offset, part_size);
-            let part_failed =
-                |message: String| format!("Could not complete download part #{part_num} : {message}");
+            let part_failed = |message: String| {
+                format!("Could not complete download part #{part_num} : {message}")
+            };
 
             let request = DownloadFilesRequest {
                 file_names: vec![file_info.file_name.clone()],
@@ -458,7 +516,9 @@ impl<'a> FileDownloader<'a> {
             }
 
             // Written where the previous part ended.
-            staged.file.write_all(data)
+            staged
+                .file
+                .write_all(data)
                 .await
                 .map_err(|e| part_failed(io_error_message(&local_path.to_string_lossy(), &e)))?;
 
@@ -470,7 +530,8 @@ impl<'a> FileDownloader<'a> {
                 total_parts: num_parts,
             };
 
-            let result = OperationResult::multipart_download_success(&file_info.file_name, download_info);
+            let result =
+                OperationResult::multipart_download_success(&file_info.file_name, download_info);
             result_list.push(result.clone());
 
             if let Some(callback) = self.callback {
@@ -482,7 +543,10 @@ impl<'a> FileDownloader<'a> {
         // writes in the background, so a write error can surface only here;
         // it is a failed write, and the temporary file is deleted as for any
         // other.
-        staged.commit().await.map_err(|e| io_error_message(&local_path.to_string_lossy(), &e))?;
+        staged
+            .commit()
+            .await
+            .map_err(|e| io_error_message(&local_path.to_string_lossy(), &e))?;
 
         if let Some(callback) = self.callback {
             callback.on_multi_part_download_complete(result_list);
@@ -531,7 +595,9 @@ struct PartialFileGuard {
 
 impl PartialFileGuard {
     fn new(path: &str) -> Self {
-        Self { path: Some(path.to_string()) }
+        Self {
+            path: Some(path.to_string()),
+        }
     }
 
     /// Keeps the file: the download completed.
@@ -548,7 +614,10 @@ impl Drop for PartialFileGuard {
         match std::fs::remove_file(&path) {
             Ok(()) => debug!("Cleaned up partial download file: {path}"),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => error!("Failed to clean up partial download file <{path}>: {}", io_error_message(&path, &e)),
+            Err(e) => error!(
+                "Failed to clean up partial download file <{path}>: {}",
+                io_error_message(&path, &e)
+            ),
         }
     }
 }
@@ -572,11 +641,26 @@ impl StagedFile {
         if tokio::fs::try_exists(target).await.unwrap_or(false) {
             OpenOptions::new().write(true).open(target).await?;
         }
-        let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let temp = target.with_file_name(format!(".{name}.{}.download", uuid::Uuid::new_v4().simple()));
-        let file = OpenOptions::new().write(true).create_new(true).open(&temp).await?;
+        let name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let temp = target.with_file_name(format!(
+            ".{name}.{}.download",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .await?;
         let guard = PartialFileGuard::new(&temp.to_string_lossy());
-        Ok(StagedFile { file, temp, target: target.to_path_buf(), guard })
+        Ok(StagedFile {
+            file,
+            temp,
+            target: target.to_path_buf(),
+            guard,
+        })
     }
 
     /// Finishes the file and puts it in place of the local file.
@@ -592,9 +676,15 @@ impl StagedFile {
 /// Makes the directories a file downloaded to `path` goes in, below the
 /// local directory, where the KiFS file's path has subdirectories.
 async fn create_parent_dirs(path: &std::path::Path) -> Result<(), String> {
-    let Some(parent) = path.parent() else { return Ok(()) };
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
     tokio::fs::create_dir_all(parent).await.map_err(|e| {
-        format!("Error creating local directory <{}>: {}", parent.display(), io_error_message(&parent.to_string_lossy(), &e))
+        format!(
+            "Error creating local directory <{}>: {}",
+            parent.display(),
+            io_error_message(&parent.to_string_lossy(), &e)
+        )
     })
 }
 
@@ -607,7 +697,10 @@ mod tests {
     // that would take it past.
     #[test]
     fn files_are_batched_by_size() {
-        let names: Vec<String> = ["a", "b", "c", "d", "e"].iter().map(|n| n.to_string()).collect();
+        let names: Vec<String> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
         let batches = batch_by_size(&names, &[4, 0, 3, 2, 4], 4);
         assert_eq!(batches, [vec!["a"], vec!["b", "c"], vec!["d"], vec!["e"]]);
         assert_eq!(batch_by_size(&names[..2], &[1, 1], 4), [vec!["a", "b"]]);
@@ -623,7 +716,11 @@ mod tests {
         downloads: Downloads,
     }
 
-    async fn kifs(host: &str, files: &'static [(&'static str, &'static [u8])], fail_offset: Option<i64>) -> Kifs {
+    async fn kifs(
+        host: &str,
+        files: &'static [(&'static str, &'static [u8])],
+        fail_offset: Option<i64>,
+    ) -> Kifs {
         kifs_shrunk(host, files, fail_offset, None).await
     }
 
@@ -652,12 +749,18 @@ mod tests {
         *server.behavior.properties.lock() = cluster_properties(&address(&server), &[]);
         let downloads: Downloads = Default::default();
         let log = downloads.clone();
-        *server.behavior.handler.lock() = Some(Arc::new(move |path: &str, body: &[u8]| {
-            match path {
+        *server.behavior.handler.lock() =
+            Some(Arc::new(move |path: &str, body: &[u8]| match path {
                 "/show/files" => {
-                    let request: Paths =
-                        serde_avro_fast::from_datum_slice(body, &crate::generated::SHOW_FILES_REQUEST_SCHEMA).unwrap();
-                    let matched: Vec<_> = files.iter().filter(|(name, _)| name.starts_with(&request.paths[0])).collect();
+                    let request: Paths = serde_avro_fast::from_datum_slice(
+                        body,
+                        &crate::generated::SHOW_FILES_REQUEST_SCHEMA,
+                    )
+                    .unwrap();
+                    let matched: Vec<_> = files
+                        .iter()
+                        .filter(|(name, _)| name.starts_with(&request.paths[0]))
+                        .collect();
                     Some(Ok(encode(
                         &crate::generated::SHOW_FILES_RESPONSE_SCHEMA,
                         &ShowFilesResponse {
@@ -670,10 +773,18 @@ mod tests {
                     )))
                 }
                 "/download/files" => {
-                    let request: Download =
-                        serde_avro_fast::from_datum_slice(body, &crate::generated::DOWNLOAD_FILES_REQUEST_SCHEMA).unwrap();
-                    log.lock().push((request.file_names.clone(), request.read_offsets.clone(), request.read_lengths.clone()));
-                    if fail_offset.is_some() && request.read_offsets.first() == fail_offset.as_ref() {
+                    let request: Download = serde_avro_fast::from_datum_slice(
+                        body,
+                        &crate::generated::DOWNLOAD_FILES_REQUEST_SCHEMA,
+                    )
+                    .unwrap();
+                    log.lock().push((
+                        request.file_names.clone(),
+                        request.read_offsets.clone(),
+                        request.read_lengths.clone(),
+                    ));
+                    if fail_offset.is_some() && request.read_offsets.first() == fail_offset.as_ref()
+                    {
                         return Some(Err("no such part".to_string()));
                     }
                     let data = request
@@ -682,28 +793,45 @@ mod tests {
                         .enumerate()
                         .map(|(i, name)| {
                             let content = files.iter().find(|(n, _)| n == name).unwrap().1;
-                            let content = &content[..shrink_to.unwrap_or(content.len()).min(content.len())];
-                            let data = match (request.read_offsets.get(i), request.read_lengths.get(i)) {
-                                (Some(&offset), Some(&length)) => {
-                                    &content[offset as usize..((offset + length) as usize).min(content.len())]
-                                }
-                                _ => content,
-                            };
+                            let content =
+                                &content[..shrink_to.unwrap_or(content.len()).min(content.len())];
+                            let data =
+                                match (request.read_offsets.get(i), request.read_lengths.get(i)) {
+                                    (Some(&offset), Some(&length)) => {
+                                        &content[offset as usize
+                                            ..((offset + length) as usize).min(content.len())]
+                                    }
+                                    _ => content,
+                                };
                             serde_bytes::ByteBuf::from(data.to_vec())
                         })
                         .collect();
                     Some(Ok(encode(
                         &crate::generated::DOWNLOAD_FILES_RESPONSE_SCHEMA,
-                        &DownloadFilesResponse { file_names: request.file_names, file_data: data, ..Default::default() },
+                        &DownloadFilesResponse {
+                            file_names: request.file_names,
+                            file_data: data,
+                            ..Default::default()
+                        },
                     )))
                 }
                 _ => None,
-            }
-        }));
+            }));
         let mut options = crate::KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0).set_use_snappy(false);
-        let k = Arc::new(Kinetica::new(vec![server.url.to_string()], options).await.expect("client"));
-        Kifs { server, k, downloads }
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0)
+            .set_use_snappy(false);
+        let k = Arc::new(
+            Kinetica::new(vec![server.url.to_string()], options)
+                .await
+                .expect("client"),
+        );
+        Kifs {
+            server,
+            k,
+            downloads,
+        }
     }
 
     /// What a listener heard, in order.
@@ -726,13 +854,21 @@ mod tests {
         }
     }
 
-    fn downloader<'a>(k: &Arc<Kinetica>, names: &[&str], dir: &TempDir, options: DownloadOptions, heard: &'a Heard) -> FileDownloader<'a> {
+    fn downloader<'a>(
+        k: &Arc<Kinetica>,
+        names: &[&str],
+        dir: &TempDir,
+        options: DownloadOptions,
+        heard: &'a Heard,
+    ) -> FileDownloader<'a> {
         FileDownloader::new(
             k.clone(),
             names.iter().map(|n| n.to_string()).collect(),
             dir.str(),
             options,
-            KifsFileHandlerOptions::new().with_file_size_to_split(4).unwrap(),
+            KifsFileHandlerOptions::new()
+                .with_file_size_to_split(4)
+                .unwrap(),
             Some(heard),
         )
     }
@@ -741,19 +877,44 @@ mod tests {
     // named to the listener, and a large file's parts numbered from 0.
     #[tokio::test]
     async fn files_are_downloaded_whole_or_in_parts() {
-        static FILES: &[(&str, &[u8])] = &[("d/a.txt", b"12"), ("d/b.txt", b"34"), ("d/c.txt", b"5"), ("d/big.bin", b"0123456789")];
+        static FILES: &[(&str, &[u8])] = &[
+            ("d/a.txt", b"12"),
+            ("d/b.txt", b"34"),
+            ("d/c.txt", b"5"),
+            ("d/big.bin", b"0123456789"),
+        ];
         let kifs = kifs("127.0.0.151", FILES, None).await;
         let dir = TempDir::new("download_parity");
         dir.write("c.txt", b"local");
         let heard = Heard::default();
 
-        let results = downloader(&kifs.k, &["d"], &dir, DownloadOptions::default().with_overwrite_existing(false), &heard).download().await.unwrap();
+        let results = downloader(
+            &kifs.k,
+            &["d"],
+            &dir,
+            DownloadOptions::default().with_overwrite_existing(false),
+            &heard,
+        )
+        .download()
+        .await
+        .unwrap();
         let names: Vec<&str> = results.iter().map(|r| r.file_name.as_str()).collect();
-        assert_eq!(names, ["d/big.bin", "d/a.txt", "d/b.txt", "d/c.txt"], "multi-part first");
+        assert_eq!(
+            names,
+            ["d/big.bin", "d/a.txt", "d/b.txt", "d/c.txt"],
+            "multi-part first"
+        );
         assert!(results.iter().all(|r| r.successful));
 
-        assert_eq!(std::fs::read(dir.path().join("big.bin")).unwrap(), b"0123456789");
-        assert_eq!(std::fs::read(dir.path().join("c.txt")).unwrap(), b"local", "new options do not overwrite");
+        assert_eq!(
+            std::fs::read(dir.path().join("big.bin")).unwrap(),
+            b"0123456789"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("c.txt")).unwrap(),
+            b"local",
+            "new options do not overwrite"
+        );
         // One lookup for the path, one for the large file, one per whole file
         assert_eq!(kifs.server.behavior.count("/show/files"), 1 + 1 + 3);
         let downloads = kifs.downloads.lock().clone();
@@ -763,7 +924,11 @@ mod tests {
                 (vec!["d/big.bin".to_string()], vec![0], vec![4]),
                 (vec!["d/big.bin".to_string()], vec![4], vec![4]),
                 (vec!["d/big.bin".to_string()], vec![8], vec![2]),
-                (vec!["d/a.txt".to_string(), "d/b.txt".to_string()], vec![], vec![]),
+                (
+                    vec!["d/a.txt".to_string(), "d/b.txt".to_string()],
+                    vec![],
+                    vec![]
+                ),
                 (vec!["d/c.txt".to_string()], vec![], vec![]),
             ]
         );
@@ -788,10 +953,16 @@ mod tests {
         let dir = TempDir::new("download_part_failure");
         let heard = Heard::default();
 
-        let err = downloader(&kifs.k, &["d/big.bin"], &dir, DownloadOptions::default(), &heard)
-            .download()
-            .await
-            .unwrap_err();
+        let err = downloader(
+            &kifs.k,
+            &["d/big.bin"],
+            &dir,
+            DownloadOptions::default(),
+            &heard,
+        )
+        .download()
+        .await
+        .unwrap_err();
         assert_eq!(
             err.to_string(),
             "API error: Failed to download multi-part file <d/big.bin>: Could not complete download part #1 for file <d/big.bin> : no such part"
@@ -803,8 +974,10 @@ mod tests {
 
     /// The names in `dir`, sorted.
     fn names_in(dir: &TempDir) -> Vec<String> {
-        let mut names: Vec<String> =
-            std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
         names.sort();
         names
     }
@@ -819,18 +992,30 @@ mod tests {
         let existing = dir.write("big.bin", b"old copy");
         let heard = Heard::default();
 
-        downloader(&failing.k, &["d/big.bin"], &dir, DownloadOptions::default(), &heard)
-            .download()
-            .await
-            .unwrap_err();
+        downloader(
+            &failing.k,
+            &["d/big.bin"],
+            &dir,
+            DownloadOptions::default(),
+            &heard,
+        )
+        .download()
+        .await
+        .unwrap_err();
         assert_eq!(std::fs::read(&existing).unwrap(), b"old copy");
         assert_eq!(names_in(&dir), ["big.bin"], "no temporary file left");
 
         let working = kifs("127.0.0.157", FILES, None).await;
-        downloader(&working.k, &["d/big.bin"], &dir, DownloadOptions::default(), &heard)
-            .download()
-            .await
-            .unwrap();
+        downloader(
+            &working.k,
+            &["d/big.bin"],
+            &dir,
+            DownloadOptions::default(),
+            &heard,
+        )
+        .download()
+        .await
+        .unwrap();
         assert_eq!(std::fs::read(&existing).unwrap(), b"0123456789");
         assert_eq!(names_in(&dir), ["big.bin"], "no temporary file left");
     }
@@ -841,25 +1026,60 @@ mod tests {
     // another already has is refused rather than written over it.
     #[tokio::test]
     async fn a_directorys_files_keep_their_paths_below_it() {
-        static FILES: &[(&str, &[u8])] =
-            &[("d/a/x.csv", b"ax"), ("d/b/x.csv", b"bx"), ("d/top.csv", b"top"), ("e/top.csv", b"other")];
+        static FILES: &[(&str, &[u8])] = &[
+            ("d/a/x.csv", b"ax"),
+            ("d/b/x.csv", b"bx"),
+            ("d/top.csv", b"top"),
+            ("e/top.csv", b"other"),
+        ];
         let kifs = kifs("127.0.0.155", FILES, None).await;
         let dir = TempDir::new("download_structure");
         let heard = Heard::default();
 
-        let err = downloader(&kifs.k, &["d", "e", "d/top.csv"], &dir, DownloadOptions::default(), &heard)
-            .download()
-            .await
-            .unwrap_err();
-        assert_eq!(std::fs::read(dir.path().join("a").join("x.csv")).unwrap(), b"ax");
-        assert_eq!(std::fs::read(dir.path().join("b").join("x.csv")).unwrap(), b"bx");
-        assert_eq!(std::fs::read(dir.path().join("top.csv")).unwrap(), b"top", "not written over by e/top.csv");
+        let err = downloader(
+            &kifs.k,
+            &["d", "e", "d/top.csv"],
+            &dir,
+            DownloadOptions::default(),
+            &heard,
+        )
+        .download()
+        .await
+        .unwrap_err();
+        assert_eq!(
+            std::fs::read(dir.path().join("a").join("x.csv")).unwrap(),
+            b"ax"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("b").join("x.csv")).unwrap(),
+            b"bx"
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("top.csv")).unwrap(),
+            b"top",
+            "not written over by e/top.csv"
+        );
         assert!(!dir.path().join("x.csv").exists(), "not flattened");
         let message = err.to_string();
-        assert!(message.contains("KiFS file <e/top.csv> was not downloaded: its local file <"), "{message}");
-        assert!(message.contains("is the download of KiFS file <d/top.csv>"), "{message}");
-        let downloaded: Vec<String> = kifs.downloads.lock().iter().flat_map(|(names, _, _)| names.clone()).collect();
-        assert_eq!(downloaded.iter().filter(|n| *n == "d/top.csv").count(), 1, "named twice, downloaded once");
+        assert!(
+            message.contains("KiFS file <e/top.csv> was not downloaded: its local file <"),
+            "{message}"
+        );
+        assert!(
+            message.contains("is the download of KiFS file <d/top.csv>"),
+            "{message}"
+        );
+        let downloaded: Vec<String> = kifs
+            .downloads
+            .lock()
+            .iter()
+            .flat_map(|(names, _, _)| names.clone())
+            .collect();
+        assert_eq!(
+            downloaded.iter().filter(|n| *n == "d/top.csv").count(),
+            1,
+            "named twice, downloaded once"
+        );
         assert!(!downloaded.contains(&"e/top.csv".to_string()));
     }
 
@@ -872,17 +1092,26 @@ mod tests {
         let dir = TempDir::new("download_short_part");
         let heard = Heard::default();
 
-        let err = downloader(&kifs.k, &["d/big.bin"], &dir, DownloadOptions::default(), &heard)
-            .download()
-            .await
-            .unwrap_err();
+        let err = downloader(
+            &kifs.k,
+            &["d/big.bin"],
+            &dir,
+            DownloadOptions::default(),
+            &heard,
+        )
+        .download()
+        .await
+        .unwrap_err();
         assert_eq!(
             err.to_string(),
             "API error: Failed to download multi-part file <d/big.bin>: Could not complete download part #2 : the server \
              sent 1 bytes where 2 were asked for"
         );
         assert!(!dir.path().join("big.bin").exists());
-        assert_eq!(*heard.0.lock(), ["part 0 of 3 at 0 for 4", "part 1 of 3 at 4 for 4"]);
+        assert_eq!(
+            *heard.0.lock(),
+            ["part 0 of 3 at 0 for 4", "part 1 of 3 at 4 for 4"]
+        );
     }
 
     // A local file that cannot be opened is left as it is.
@@ -896,15 +1125,25 @@ mod tests {
         let existing = dir.write("big.bin", b"keep me");
         std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o444)).unwrap();
         // Running as root, permissions are not enforced; nothing to test.
-        if std::fs::OpenOptions::new().write(true).open(&existing).is_ok() {
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .open(&existing)
+            .is_ok()
+        {
             return;
         }
         let heard = Heard::default();
 
-        let err = downloader(&kifs.k, &["d/big.bin"], &dir, DownloadOptions::default(), &heard)
-            .download()
-            .await
-            .unwrap_err();
+        let err = downloader(
+            &kifs.k,
+            &["d/big.bin"],
+            &dir,
+            DownloadOptions::default(),
+            &heard,
+        )
+        .download()
+        .await
+        .unwrap_err();
         assert!(err.to_string().ends_with("big.bin"), "{err}");
         assert_eq!(std::fs::read(&existing).unwrap(), b"keep me");
     }

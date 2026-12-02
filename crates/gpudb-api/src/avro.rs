@@ -77,13 +77,19 @@ fn decode_error(e: impl std::fmt::Display) -> KineticaError {
 }
 
 /// Encodes one record with a configuration of its own.
-fn encode_one<T: Serialize + ?Sized>(schema: &Schema, record: &T) -> Result<Vec<u8>, KineticaError> {
+fn encode_one<T: Serialize + ?Sized>(
+    schema: &Schema,
+    record: &T,
+) -> Result<Vec<u8>, KineticaError> {
     let mut config = serde_avro_fast::ser::SerializerConfig::new(schema);
     serde_avro_fast::to_datum(record, Vec::new(), &mut config).map_err(encode_error)
 }
 
 /// Decodes one record.
-fn decode_one<T: DeserializeOwned>(schema: &Schema, binary_data: &[u8]) -> Result<T, KineticaError> {
+fn decode_one<T: DeserializeOwned>(
+    schema: &Schema,
+    binary_data: &[u8],
+) -> Result<T, KineticaError> {
     serde_avro_fast::from_datum_slice(binary_data, schema).map_err(decode_error)
 }
 
@@ -99,7 +105,8 @@ fn encode_in_order<'a, T: Serialize + 'a>(
     // records of one type are usually close to
     let mut size_hint = 64;
     for record in records {
-        let bytes = serde_avro_fast::to_datum(record, Vec::with_capacity(size_hint), &mut config).map_err(encode_error)?;
+        let bytes = serde_avro_fast::to_datum(record, Vec::with_capacity(size_hint), &mut config)
+            .map_err(encode_error)?;
         size_hint = bytes.len() + 16;
         encoded.push(bytes);
     }
@@ -216,9 +223,13 @@ pub fn encode_records_parallel<T: Serialize + Sync>(
         return Ok(Vec::new());
     }
 
-    first_failure_in_order(records.par_iter().map(|record| encode_one(schema, record)).collect(), || {
-        encode_in_order(schema, records.iter())
-    })
+    first_failure_in_order(
+        records
+            .par_iter()
+            .map(|record| encode_one(schema, record))
+            .collect(),
+        || encode_in_order(schema, records.iter()),
+    )
 }
 
 /// Encodes records sequentially using serde_avro_fast.
@@ -247,9 +258,13 @@ pub fn encode_arc_records_parallel<T: Serialize + Sync + Send>(
         return Ok(Vec::new());
     }
 
-    first_failure_in_order(records.par_iter().map(|record| encode_one(schema, record.as_ref())).collect(), || {
-        encode_arc_records_sequential(schema, records)
-    })
+    first_failure_in_order(
+        records
+            .par_iter()
+            .map(|record| encode_one(schema, record.as_ref()))
+            .collect(),
+        || encode_arc_records_sequential(schema, records),
+    )
 }
 
 /// Encodes Arc-wrapped records, partitioning the batch over threads.
@@ -360,10 +375,7 @@ pub fn encode_records_partitioned<T: Serialize + Sync>(
 /// Encodes a single record to Avro binary format.
 ///
 /// Useful for encoding individual records without batch overhead.
-pub fn encode_single<T: Serialize>(
-    schema: &Schema,
-    record: &T,
-) -> Result<Vec<u8>, KineticaError> {
+pub fn encode_single<T: Serialize>(schema: &Schema, record: &T) -> Result<Vec<u8>, KineticaError> {
     encode_one(schema, record)
 }
 
@@ -437,9 +449,13 @@ pub fn decode_records_parallel<T: DeserializeOwned + Send, B: AsRef<[u8]> + Sync
         return Ok(Vec::new());
     }
 
-    first_failure_in_order(binary_records.par_iter().map(|data| decode_one(schema, data.as_ref())).collect(), || {
-        decode_records_sequential(schema, binary_records)
-    })
+    first_failure_in_order(
+        binary_records
+            .par_iter()
+            .map(|data| decode_one(schema, data.as_ref()))
+            .collect(),
+        || decode_records_sequential(schema, binary_records),
+    )
 }
 
 /// Decodes binary Avro records sequentially using serde_avro_fast.
@@ -458,7 +474,10 @@ pub fn decode_records_sequential<T: DeserializeOwned, B: AsRef<[u8]>>(
         return Ok(Vec::new());
     }
 
-    binary_records.iter().map(|data| decode_one(schema, data.as_ref())).collect()
+    binary_records
+        .iter()
+        .map(|data| decode_one(schema, data.as_ref()))
+        .collect()
 }
 
 /// Decodes binary Avro records using a pre-parsed serde_avro_fast schema.
@@ -600,8 +619,7 @@ mod tests {
             name: String,
         }
 
-        let schema_str =
-            r#"{"type": "record", "name": "TestRecord", "fields": [{"name": "id", "type": "int"}, {"name": "name", "type": "string"}]}"#;
+        let schema_str = r#"{"type": "record", "name": "TestRecord", "fields": [{"name": "id", "type": "int"}, {"name": "name", "type": "string"}]}"#;
 
         let schema = parse_fast_schema(schema_str).unwrap();
 
@@ -645,10 +663,19 @@ mod tests {
                 })
             })
             .collect();
-        let alone: Vec<Vec<u8>> = records.iter().map(|r| encode_single(&schema, r.as_ref()).unwrap()).collect();
+        let alone: Vec<Vec<u8>> = records
+            .iter()
+            .map(|r| encode_single(&schema, r.as_ref()).unwrap())
+            .collect();
 
-        assert_eq!(encode_arc_records_sequential(&schema, &records).unwrap(), alone);
-        assert_eq!(encode_arc_records_partitioned(&schema, &records).unwrap(), alone);
+        assert_eq!(
+            encode_arc_records_sequential(&schema, &records).unwrap(),
+            alone
+        );
+        assert_eq!(
+            encode_arc_records_partitioned(&schema, &records).unwrap(),
+            alone
+        );
     }
 
     #[derive(serde::Serialize, serde::Deserialize, Debug)]
@@ -664,32 +691,97 @@ mod tests {
         let schema =
             parse_schema(r#"{"type":"record","name":"r","fields":[{"name":"v","type":"int"},{"name":"s","type":"string"}]}"#)
                 .unwrap();
-        let mut records: Vec<Mixed> = (0..PARALLEL_THRESHOLD * 8).map(|_| Mixed { v: 3_000_000_001, s: Some("x".into()) }).collect();
+        let mut records: Vec<Mixed> = (0..PARALLEL_THRESHOLD * 8)
+            .map(|_| Mixed {
+                v: 3_000_000_001,
+                s: Some("x".into()),
+            })
+            .collect();
         records[0].v = 1;
         records[1] = Mixed { v: 1, s: None };
         let first = encode_single(&schema, &records[1]).unwrap_err().to_string();
-        assert!(first.starts_with("Avro error: Could not encode object: "), "{first}");
-        assert_ne!(first, encode_single(&schema, &records[2]).unwrap_err().to_string());
+        assert!(
+            first.starts_with("Avro error: Could not encode object: "),
+            "{first}"
+        );
+        assert_ne!(
+            first,
+            encode_single(&schema, &records[2]).unwrap_err().to_string()
+        );
 
-        let arcs: Vec<Arc<Mixed>> = records.iter().map(|r| Arc::new(Mixed { v: r.v, s: r.s.clone() })).collect();
+        let arcs: Vec<Arc<Mixed>> = records
+            .iter()
+            .map(|r| {
+                Arc::new(Mixed {
+                    v: r.v,
+                    s: r.s.clone(),
+                })
+            })
+            .collect();
         for _ in 0..20 {
-            assert_eq!(encode_records(&schema, &records).unwrap_err().to_string(), first);
-            assert_eq!(encode_records_parallel(&schema, &records).unwrap_err().to_string(), first);
-            assert_eq!(encode_records_partitioned(&schema, &records).unwrap_err().to_string(), first);
-            assert_eq!(encode_arc_records_parallel(&schema, &arcs).unwrap_err().to_string(), first);
-            assert_eq!(encode_arc_records_partitioned(&schema, &arcs).unwrap_err().to_string(), first);
+            assert_eq!(
+                encode_records(&schema, &records).unwrap_err().to_string(),
+                first
+            );
+            assert_eq!(
+                encode_records_parallel(&schema, &records)
+                    .unwrap_err()
+                    .to_string(),
+                first
+            );
+            assert_eq!(
+                encode_records_partitioned(&schema, &records)
+                    .unwrap_err()
+                    .to_string(),
+                first
+            );
+            assert_eq!(
+                encode_arc_records_parallel(&schema, &arcs)
+                    .unwrap_err()
+                    .to_string(),
+                first
+            );
+            assert_eq!(
+                encode_arc_records_partitioned(&schema, &arcs)
+                    .unwrap_err()
+                    .to_string(),
+                first
+            );
         }
 
-        let union = parse_schema(r#"{"type":"record","name":"r","fields":[{"name":"v","type":["null","int"]}]}"#).unwrap();
+        let union = parse_schema(
+            r#"{"type":"record","name":"r","fields":[{"name":"v","type":["null","int"]}]}"#,
+        )
+        .unwrap();
         let mut data: Vec<Vec<u8>> = vec![vec![12]; PARALLEL_THRESHOLD * 8];
         data[0] = vec![2, 2];
         data[1] = Vec::new();
-        let first = decode_single::<Wide>(&union, &data[1]).unwrap_err().to_string();
-        assert!(first.starts_with("Avro error: Could not decode object: "), "{first}");
-        assert_ne!(first, decode_single::<Wide>(&union, &data[2]).unwrap_err().to_string());
+        let first = decode_single::<Wide>(&union, &data[1])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            first.starts_with("Avro error: Could not decode object: "),
+            "{first}"
+        );
+        assert_ne!(
+            first,
+            decode_single::<Wide>(&union, &data[2])
+                .unwrap_err()
+                .to_string()
+        );
         for _ in 0..20 {
-            assert_eq!(decode_records::<Wide, _>(&union, &data).unwrap_err().to_string(), first);
-            assert_eq!(decode_records_parallel::<Wide, _>(&union, &data).unwrap_err().to_string(), first);
+            assert_eq!(
+                decode_records::<Wide, _>(&union, &data)
+                    .unwrap_err()
+                    .to_string(),
+                first
+            );
+            assert_eq!(
+                decode_records_parallel::<Wide, _>(&union, &data)
+                    .unwrap_err()
+                    .to_string(),
+                first
+            );
         }
     }
 
@@ -699,4 +791,3 @@ mod tests {
         v: Option<i32>,
     }
 }
-

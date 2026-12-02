@@ -108,16 +108,22 @@ impl WorkerList {
     }
 
     /// Creates a [`WorkerList`] from the worker rank addresses the given
-    /// connection has already discovered for the cluster it is currently on.
+    /// connection holds for the cluster it is currently on.
     ///
-    /// This reads the connection's addresses; it does not query the server or
-    /// re-resolve them. They were filtered through the connection's hostname
-    /// regex when that cluster was discovered, so they already reflect it.
+    /// This reads the connection's addresses as they are at the call, and
+    /// resolves none of its own. The connection filtered them through its
+    /// hostname regex, and checks that each one answers in its capability
+    /// check of the cluster. That check runs on the first demand for
+    /// addresses after the connection arrives on a cluster, so a list built
+    /// here before any such demand can name addresses nothing has reached
+    /// yet, and the object it is given to uses it as given until a rebuild.
+    /// A bulk inserter or record retriever built without a list waits for the
+    /// check instead; pass no list to get a checked one.
     ///
     /// If the connection has no worker addresses for the current cluster —
-    /// multi-head is off at the server, or the cluster advertises none this
-    /// client can use — the list is empty and the object using it operates
-    /// through the head node.
+    /// multi-head is off at the server, the cluster advertises none this
+    /// client can use, or the ones advertised do not answer — the list is
+    /// empty and the object using it operates through the head node.
     ///
     /// # Arguments
     ///

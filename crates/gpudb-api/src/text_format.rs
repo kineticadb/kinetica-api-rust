@@ -33,16 +33,18 @@ pub(crate) fn equals_ignore_case(a: &str, b: &str) -> bool {
     let lower = |c: char| single(c.to_lowercase(), c);
     a.encode_utf16().count() == b.encode_utf16().count()
         && a.chars().count() == b.chars().count()
-        && a.chars().zip(b.chars()).all(|(x, y)| {
-            x == y || upper(x) == upper(y) || lower(upper(x)) == lower(upper(y))
-        })
+        && a.chars()
+            .zip(b.chars())
+            .all(|(x, y)| x == y || upper(x) == upper(y) || lower(upper(x)) == lower(upper(y)))
 }
 
 /// The text of `value`, in the form the module describes.
 pub(crate) fn double_to_string(value: f64) -> String {
     let magnitude = value.abs();
-    let subnormal = (magnitude != 0.0 && magnitude < f64::MIN_POSITIVE)
-        .then(|| Subnormal { significand: magnitude.to_bits(), unit_exponent: 1075 });
+    let subnormal = (magnitude != 0.0 && magnitude < f64::MIN_POSITIVE).then(|| Subnormal {
+        significand: magnitude.to_bits(),
+        unit_exponent: 1075,
+    });
     number_text(
         value.is_nan(),
         value.is_infinite(),
@@ -57,8 +59,10 @@ pub(crate) fn double_to_string(value: f64) -> String {
 /// The text of `value`, in the form the module describes.
 pub(crate) fn float_to_string(value: f32) -> String {
     let magnitude = value.abs();
-    let subnormal = (magnitude != 0.0 && magnitude < f32::MIN_POSITIVE)
-        .then(|| Subnormal { significand: u64::from(magnitude.to_bits()), unit_exponent: 150 });
+    let subnormal = (magnitude != 0.0 && magnitude < f32::MIN_POSITIVE).then(|| Subnormal {
+        significand: u64::from(magnitude.to_bits()),
+        unit_exponent: 150,
+    });
     number_text(
         value.is_nan(),
         value.is_infinite(),
@@ -120,9 +124,16 @@ fn number_text(
     if exponent >= 0 {
         let whole_length = exponent as usize + 1;
         if digits.len() <= whole_length {
-            format!("{sign}{digits}{}.0", "0".repeat(whole_length - digits.len()))
+            format!(
+                "{sign}{digits}{}.0",
+                "0".repeat(whole_length - digits.len())
+            )
         } else {
-            format!("{sign}{}.{}", &digits[..whole_length], &digits[whole_length..])
+            format!(
+                "{sign}{}.{}",
+                &digits[..whole_length],
+                &digits[whole_length..]
+            )
         }
     } else {
         format!("{sign}0.{}{digits}", "0".repeat((-exponent - 1) as usize))
@@ -140,7 +151,11 @@ fn closest_two_digits(number: &Subnormal, exponent: i32) -> Option<(String, i32)
 
     // The decade of the number: 10^decade <= x < 10^(decade + 1). The single
     // digit may have rounded up into the next decade.
-    let decade = if &x * ten(exponent) >= unit { exponent } else { exponent - 1 };
+    let decade = if &x * ten(exponent) >= unit {
+        exponent
+    } else {
+        exponent - 1
+    };
 
     // The two-digit decimals c * 10^(decade - 1) either side of the number,
     // compared with it as c * unit against units * 10^(1 - decade)
@@ -153,7 +168,11 @@ fn closest_two_digits(number: &Subnormal, exponent: i32) -> Option<(String, i32)
         let d = c * &unit;
         let low = scaled(&(&x - 1u32));
         let high = scaled(&(&x + 1u32));
-        if even { d >= low && d <= high } else { d > low && d < high }
+        if even {
+            d >= low && d <= high
+        } else {
+            d > low && d < high
+        }
     };
 
     let below_ok = rounds_to_number(&below);
@@ -166,7 +185,11 @@ fn closest_two_digits(number: &Subnormal, exponent: i32) -> Option<(String, i32)
                 std::cmp::Ordering::Less => below,
                 std::cmp::Ordering::Greater => above,
                 std::cmp::Ordering::Equal => {
-                    if (&below % 2u32) == BigUint::from(0u32) { below } else { above }
+                    if (&below % 2u32) == BigUint::from(0u32) {
+                        below
+                    } else {
+                        above
+                    }
                 }
             }
         }

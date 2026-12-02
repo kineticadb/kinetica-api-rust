@@ -70,7 +70,10 @@ struct Reader<'a> {
 
 impl Reader<'_> {
     fn take(&mut self, count: usize) -> Result<&[u8], DecodeError> {
-        let end = self.position.checked_add(count).filter(|&end| end <= self.data.len());
+        let end = self
+            .position
+            .checked_add(count)
+            .filter(|&end| end <= self.data.len());
         let Some(end) = end else {
             return Err(DecodeError::EndOfData);
         };
@@ -106,7 +109,8 @@ impl Reader<'_> {
 
     fn read_length(&mut self) -> Result<usize, DecodeError> {
         let length = self.read_long()?;
-        usize::try_from(length).map_err(|_| format!("Malformed data: negative length {length}").into())
+        usize::try_from(length)
+            .map_err(|_| format!("Malformed data: negative length {length}").into())
     }
 
     fn read_bytes(&mut self) -> Result<Vec<u8>, DecodeError> {
@@ -133,9 +137,15 @@ impl Reader<'_> {
             serde_json::Value::String(name) => self.read_named(name, schema),
             serde_json::Value::Array(branches) => {
                 let index = self.read_int()?;
-                let branch = usize::try_from(index).ok().and_then(|i| branches.get(i)).ok_or_else(|| {
-                    format!("Union branch {index} is out of range; the union has {}", branches.len())
-                })?;
+                let branch = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| branches.get(i))
+                    .ok_or_else(|| {
+                        format!(
+                            "Union branch {index} is out of range; the union has {}",
+                            branches.len()
+                        )
+                    })?;
                 self.read(branch)
             }
             serde_json::Value::Object(object) => {
@@ -152,7 +162,11 @@ impl Reader<'_> {
         }
     }
 
-    fn read_named(&mut self, name: &str, schema: &serde_json::Value) -> Result<AvroValue, DecodeError> {
+    fn read_named(
+        &mut self,
+        name: &str,
+        schema: &serde_json::Value,
+    ) -> Result<AvroValue, DecodeError> {
         Ok(match name {
             "null" => AvroValue::Null,
             "boolean" => AvroValue::Boolean(self.take(1)?[0] == 1),
@@ -307,20 +321,27 @@ mod tests {
         data.extend(long_bytes(0));
         assert_eq!(
             decode(&schema, &data).unwrap(),
-            AvroValue::Array(vec![AvroValue::Int(1), AvroValue::Int(2), AvroValue::Int(3)])
+            AvroValue::Array(vec![
+                AvroValue::Int(1),
+                AvroValue::Int(2),
+                AvroValue::Int(3)
+            ])
         );
     }
 
     #[test]
     fn truncated_data_fails_at_the_end_of_input() {
-        let err = decode(&json!("string"), &long_bytes(10)).unwrap_err().to_string();
+        let err = decode(&json!("string"), &long_bytes(10))
+            .unwrap_err()
+            .to_string();
         assert_eq!(err, "API error: Could not decode object");
     }
 
     /// A one-field record of `field_type`, decoded from `data`: the value, or
     /// the error's text.
     fn field(field_type: serde_json::Value, data: &[u8]) -> Result<AvroValue, String> {
-        let schema = json!({"type": "record", "name": "r", "fields": [{"name": "f", "type": field_type}]});
+        let schema =
+            json!({"type": "record", "name": "r", "fields": [{"name": "f", "type": field_type}]});
         match decode(&schema, data) {
             Ok(AvroValue::Record(mut values)) => Ok(values.remove(0)),
             Ok(other) => panic!("{other:?}"),
@@ -336,35 +357,83 @@ mod tests {
         assert_eq!(field(json!("boolean"), &[0]), Ok(AvroValue::Boolean(false)));
         assert_eq!(field(json!("boolean"), &[1]), Ok(AvroValue::Boolean(true)));
         assert_eq!(field(json!("boolean"), &[2]), Ok(AvroValue::Boolean(false)));
-        assert_eq!(field(json!("boolean"), &[0xff]), Ok(AvroValue::Boolean(false)));
-        assert_eq!(field(json!("boolean"), &[]), Err("API error: Could not decode object".into()));
-        assert_eq!(field(int(), &[0xff, 0xff, 0xff, 0xff, 0x0f]), Ok(AvroValue::Int(i32::MIN)));
-        assert_eq!(field(int(), &[0xfe, 0xff, 0xff, 0xff, 0x0f]), Ok(AvroValue::Int(i32::MAX)));
-        assert_eq!(field(int(), &[0xff, 0xff, 0xff, 0xff, 0x7f]), Ok(AvroValue::Int(i32::MIN)));
-        assert_eq!(field(int(), &[0x80, 0x80, 0x80, 0x80, 0x10]), Ok(AvroValue::Int(0)));
+        assert_eq!(
+            field(json!("boolean"), &[0xff]),
+            Ok(AvroValue::Boolean(false))
+        );
+        assert_eq!(
+            field(json!("boolean"), &[]),
+            Err("API error: Could not decode object".into())
+        );
+        assert_eq!(
+            field(int(), &[0xff, 0xff, 0xff, 0xff, 0x0f]),
+            Ok(AvroValue::Int(i32::MIN))
+        );
+        assert_eq!(
+            field(int(), &[0xfe, 0xff, 0xff, 0xff, 0x0f]),
+            Ok(AvroValue::Int(i32::MAX))
+        );
+        assert_eq!(
+            field(int(), &[0xff, 0xff, 0xff, 0xff, 0x7f]),
+            Ok(AvroValue::Int(i32::MIN))
+        );
+        assert_eq!(
+            field(int(), &[0x80, 0x80, 0x80, 0x80, 0x10]),
+            Ok(AvroValue::Int(0))
+        );
         assert_eq!(
             field(int(), &[0xff, 0xff, 0xff, 0xff, 0xff, 0x01]),
             Err("API error: Could not decode object: Invalid int encoding".into())
         );
-        assert_eq!(field(long(), &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]), Ok(AvroValue::Long(i64::MIN)));
-        assert_eq!(field(long(), &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]), Ok(AvroValue::Long(i64::MIN)));
         assert_eq!(
-            field(long(), &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]),
+            field(
+                long(),
+                &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]
+            ),
+            Ok(AvroValue::Long(i64::MIN))
+        );
+        assert_eq!(
+            field(
+                long(),
+                &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]
+            ),
+            Ok(AvroValue::Long(i64::MIN))
+        );
+        assert_eq!(
+            field(
+                long(),
+                &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]
+            ),
             Err("API error: Could not decode object: Invalid long encoding".into())
         );
-        assert_eq!(field(long(), &[0x80]), Err("API error: Could not decode object".into()));
-        assert_eq!(field(json!("string"), &[2, 0x61]), Ok(AvroValue::String("a".into())));
+        assert_eq!(
+            field(long(), &[0x80]),
+            Err("API error: Could not decode object".into())
+        );
+        assert_eq!(
+            field(json!("string"), &[2, 0x61]),
+            Ok(AvroValue::String("a".into()))
+        );
         assert_eq!(
             field(json!("string"), &[1]),
             Err("API error: Could not decode object: Malformed data: negative length -1".into())
         );
-        assert_eq!(field(json!("string"), &[4, 0xff, 0x61]), Ok(AvroValue::String("\u{fffd}a".into())));
-        assert_eq!(field(json!("string"), &[6, 0xed, 0xa0, 0x80]), Ok(AvroValue::String("\u{fffd}".into())));
+        assert_eq!(
+            field(json!("string"), &[4, 0xff, 0x61]),
+            Ok(AvroValue::String("\u{fffd}a".into()))
+        );
+        assert_eq!(
+            field(json!("string"), &[6, 0xed, 0xa0, 0x80]),
+            Ok(AvroValue::String("\u{fffd}".into()))
+        );
         assert_eq!(
             field(json!("bytes"), &[3, 0x61]),
             Err("API error: Could not decode object: Malformed data: negative length -2".into())
         );
-        assert_eq!(field(json!("bytes"), &[4, 0x61]), Err("API error: Could not decode object".into()));
+        assert_eq!(
+            field(json!("bytes"), &[4, 0x61]),
+            Err("API error: Could not decode object".into())
+        );
         let nullable_int = || json!(["null", "int"]);
         assert_eq!(
             field(nullable_int(), &[4]),
@@ -376,14 +445,26 @@ mod tests {
         );
         assert_eq!(field(nullable_int(), &[2, 2]), Ok(AvroValue::Int(1)));
         let ints = || json!({"type": "array", "items": "int"});
-        assert_eq!(field(ints(), &[1, 2, 4, 0]), Ok(AvroValue::Array(vec![AvroValue::Int(2)])));
-        assert_eq!(field(ints(), &[3, 2, 2, 0]), Err("API error: Could not decode object".into()));
+        assert_eq!(
+            field(ints(), &[1, 2, 4, 0]),
+            Ok(AvroValue::Array(vec![AvroValue::Int(2)]))
+        );
+        assert_eq!(
+            field(ints(), &[3, 2, 2, 0]),
+            Err("API error: Could not decode object".into())
+        );
         let map = json!({"type": "map", "values": "int"});
         let a1 = Ok(AvroValue::Map(vec![("a".into(), AvroValue::Int(1))]));
         assert_eq!(field(map.clone(), &[2, 2, 0x61, 2, 0]), a1);
         assert_eq!(field(map, &[1, 2, 2, 0x61, 2, 0]), a1);
-        assert_eq!(field(json!("float"), &[0, 0, 0x80]), Err("API error: Could not decode object".into()));
-        assert_eq!(field(json!("double"), &[0, 0, 0, 0, 0, 0, 0xf0, 0x3f, 9, 9]), Ok(AvroValue::Double(1.0)));
+        assert_eq!(
+            field(json!("float"), &[0, 0, 0x80]),
+            Err("API error: Could not decode object".into())
+        );
+        assert_eq!(
+            field(json!("double"), &[0, 0, 0, 0, 0, 0, 0xf0, 0x3f, 9, 9]),
+            Ok(AvroValue::Double(1.0))
+        );
     }
 
     // Each byte string, and the text it decodes to.
@@ -403,22 +484,35 @@ mod tests {
             (&[0xf0, 0x9f, 0x98, 0x41], "\u{fffd}A"),
             (&[0xf0, 0x9f, 0x98], "\u{fffd}"),
             (&[0xc0, 0xaf], "\u{fffd}\u{fffd}"),
-            (&[0xf8, 0x80, 0x80, 0x80, 0x80], "\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}"),
+            (
+                &[0xf8, 0x80, 0x80, 0x80, 0x80],
+                "\u{fffd}\u{fffd}\u{fffd}\u{fffd}\u{fffd}",
+            ),
             (&[0xff, 0x61], "\u{fffd}a"),
             (&[0x61, 0xe2], "a\u{fffd}"),
             (&[0xed, 0xa0, 0xed, 0xa0, 0x80], "\u{fffd}\u{fffd}"),
             (&[0xed, 0x41], "\u{fffd}A"),
             (&[0xed, 0xc0], "\u{fffd}\u{fffd}"),
             (&[0xef, 0xbf, 0xbf], "\u{ffff}"),
-            (&[0xf4, 0x90, 0x80, 0x80], "\u{fffd}\u{fffd}\u{fffd}\u{fffd}"),
+            (
+                &[0xf4, 0x90, 0x80, 0x80],
+                "\u{fffd}\u{fffd}\u{fffd}\u{fffd}",
+            ),
             (&[0xc3, 0x28], "\u{fffd}("),
             (&[0xe0, 0xa0, 0x80], "\u{800}"),
             (&[0xe0, 0x80, 0x80], "\u{fffd}\u{fffd}\u{fffd}"),
-            (&[0xf0, 0x80, 0x80, 0x80], "\u{fffd}\u{fffd}\u{fffd}\u{fffd}"),
+            (
+                &[0xf0, 0x80, 0x80, 0x80],
+                "\u{fffd}\u{fffd}\u{fffd}\u{fffd}",
+            ),
             (&[0xf0, 0x9f, 0x98, 0x80], "\u{1f600}"),
         ];
         for (bytes, expected) in cases {
-            assert_eq!(utf8_with_replacements(bytes.to_vec()), *expected, "{bytes:02x?}");
+            assert_eq!(
+                utf8_with_replacements(bytes.to_vec()),
+                *expected,
+                "{bytes:02x?}"
+            );
         }
     }
 }

@@ -12,7 +12,7 @@
 
 use gpudb_examples::common;
 
-use gpudb_api::{Kinetica, CreateTypeRequest};
+use gpudb_api::{CreateTypeRequest, Kinetica};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -58,7 +58,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(response) => {
             println!("✓ Type created successfully!");
             println!("  Type ID: {}", response.type_id);
-            println!("  Type Schema: {}", type_definition.replace("\n", "").replace(" ", ""));
+            println!(
+                "  Type Schema: {}",
+                type_definition.replace("\n", "").replace(" ", "")
+            );
         }
         Err(e) => {
             eprintln!("✗ Error creating type: {e}");

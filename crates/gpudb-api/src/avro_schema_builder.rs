@@ -91,7 +91,9 @@ pub mod bool_as_int {
     }
 
     /// Reads an int, `true` unless 0.
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<bool, D::Error> {
         Ok(<i32 as serde::Deserialize>::deserialize(deserializer)? != 0)
     }
 }
@@ -99,7 +101,10 @@ pub mod bool_as_int {
 /// [`bool_as_int`] for an `Option<bool>`, a nullable boolean column.
 pub mod option_bool_as_int {
     /// Writes `Some(true)` as 1, `Some(false)` as 0, and `None` as null.
-    pub fn serialize<S: serde::Serializer>(value: &Option<bool>, serializer: S) -> Result<S::Ok, S::Error> {
+    pub fn serialize<S: serde::Serializer>(
+        value: &Option<bool>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         match value {
             Some(value) => serializer.serialize_some(&i32::from(*value)),
             None => serializer.serialize_none(),
@@ -107,7 +112,9 @@ pub mod option_bool_as_int {
     }
 
     /// Reads a nullable int, `true` unless 0.
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<bool>, D::Error> {
         Ok(<Option<i32> as serde::Deserialize>::deserialize(deserializer)?.map(|value| value != 0))
     }
 }
@@ -521,7 +528,8 @@ impl KineticaColumnProperties {
     /// (`decimal\((\d+),(\d+)\)`) from which precision and scale are read
     /// back out of a type's properties.
     pub fn decimal_with_precision(mut self, precision: u32, scale: u32) -> Self {
-        self.properties.push(format!("decimal({precision},{scale})"));
+        self.properties
+            .push(format!("decimal({precision},{scale})"));
         self
     }
 
@@ -696,11 +704,7 @@ impl TypePropertiesBuilder {
     ///
     /// Appends to the column's existing properties (see [`column`](Self::column));
     /// a property already present is not repeated.
-    pub fn column_property(
-        mut self,
-        name: impl Into<String>,
-        property: impl Into<String>,
-    ) -> Self {
+    pub fn column_property(mut self, name: impl Into<String>, property: impl Into<String>) -> Self {
         let entry = self.properties.entry(name.into()).or_default();
         Self::push_unique(entry, property.into());
         self
@@ -794,18 +798,34 @@ mod tests {
             maybe: Option<bool>,
         }
 
-        let built = AvroSchemaBuilder::new("Row").bool_field("ok").nullable_field("maybe", AvroType::Boolean).build();
+        let built = AvroSchemaBuilder::new("Row")
+            .bool_field("ok")
+            .nullable_field("maybe", AvroType::Boolean)
+            .build();
         assert!(built.contains(r#"{"name":"ok","type":"int"}"#), "{built}");
-        assert!(built.contains(r#"{"name":"maybe","type":["int","null"]}"#), "{built}");
+        assert!(
+            built.contains(r#"{"name":"maybe","type":["int","null"]}"#),
+            "{built}"
+        );
 
         let schema = crate::avro::parse_fast_schema(&built).unwrap();
-        let row = Row { ok: true, maybe: Some(false) };
+        let row = Row {
+            ok: true,
+            maybe: Some(false),
+        };
         let bytes = crate::avro::encode_single(&schema, &row).unwrap();
         // ok: int 1; maybe: branch 0, then int 0
         assert_eq!(bytes, [0x02, 0x00, 0x00]);
         let back: Row = serde_avro_fast::from_datum_slice(&bytes, &schema).unwrap();
         assert_eq!(back, row);
-        let none = crate::avro::encode_single(&schema, &Row { ok: false, maybe: None }).unwrap();
+        let none = crate::avro::encode_single(
+            &schema,
+            &Row {
+                ok: false,
+                maybe: None,
+            },
+        )
+        .unwrap();
         assert_eq!(none, [0x00, 0x02]);
     }
 
@@ -827,11 +847,25 @@ mod tests {
         )
         .unwrap();
 
-        let some = crate::avro::encode_single(&schema, &Row { description: Some("x".into()), count: None }).unwrap();
+        let some = crate::avro::encode_single(
+            &schema,
+            &Row {
+                description: Some("x".into()),
+                count: None,
+            },
+        )
+        .unwrap();
         // description: branch 0, then "x"; count: branch 1 (null)
         assert_eq!(some, vec![0x00, 0x02, b'x', 0x02]);
 
-        let none = crate::avro::encode_single(&schema, &Row { description: None, count: Some(3) }).unwrap();
+        let none = crate::avro::encode_single(
+            &schema,
+            &Row {
+                description: None,
+                count: Some(3),
+            },
+        )
+        .unwrap();
         // description: branch 1 (null); count: branch 0, then 3
         assert_eq!(none, vec![0x02, 0x00, 0x06]);
     }
@@ -854,7 +888,10 @@ mod tests {
             .data("payload")
             .build();
 
-        assert_eq!(props.get("timestampMillis").unwrap(), &vec!["timestamp".to_string()]);
+        assert_eq!(
+            props.get("timestampMillis").unwrap(),
+            &vec!["timestamp".to_string()]
+        );
         assert_eq!(props.get("source").unwrap(), &vec!["data".to_string()]);
     }
 
@@ -862,7 +899,10 @@ mod tests {
     fn test_complex_column_properties() {
         let props = TypePropertiesBuilder::new()
             .column("id", KineticaColumnProperties::new().primary_key().int16())
-            .column("name", KineticaColumnProperties::new().char_n(64).nullable())
+            .column(
+                "name",
+                KineticaColumnProperties::new().char_n(64).nullable(),
+            )
             .build();
 
         let id_props = props.get("id").unwrap();
@@ -892,7 +932,10 @@ mod tests {
         let props = TypePropertiesBuilder::new()
             .column("name", KineticaColumnProperties::new().char_n(64))
             .column_property("name", "nullable")
-            .column("name", KineticaColumnProperties::new().char_n(64).primary_key())
+            .column(
+                "name",
+                KineticaColumnProperties::new().char_n(64).primary_key(),
+            )
             .primary_key("name")
             .build();
         assert_eq!(
@@ -975,11 +1018,9 @@ mod tests {
     #[test]
     fn test_avro_schema_macro() {
         fn macro_schema() -> &'static str {
-            avro_schema!(
-                AvroSchemaBuilder::new("MacroTest")
-                    .int_field("x")
-                    .int_field("y")
-            )
+            avro_schema!(AvroSchemaBuilder::new("MacroTest")
+                .int_field("x")
+                .int_field("y"))
         }
 
         let schema = macro_schema();

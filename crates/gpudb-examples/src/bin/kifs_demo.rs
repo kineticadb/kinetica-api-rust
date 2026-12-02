@@ -9,10 +9,7 @@
 //!
 //! Run with: cargo run -p gpudb-examples --bin kifs_demo
 
-use gpudb_api::filesystem::{
-    KifsFileHandler,
-    FnUploadListener, FnDownloadListener,
-};
+use gpudb_api::filesystem::{FnDownloadListener, FnUploadListener, KifsFileHandler};
 use gpudb_api::Kinetica;
 use gpudb_examples::connection_config;
 use std::sync::Arc;
@@ -20,9 +17,7 @@ use std::sync::Arc;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Initialize logging
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info")
-    ).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     println!("=== KiFS File System API Demo ===\n");
 
@@ -71,7 +66,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         |_results| println!("   Multi-part upload complete!"),
         |result| {
             if let Some(info) = &result.upload_info {
-                println!("   Uploaded part {} of {}", info.upload_part_number, info.total_parts);
+                println!(
+                    "   Uploaded part {} of {}",
+                    info.upload_part_number, info.total_parts
+                );
             }
         },
         |result| {
@@ -83,7 +81,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
 
-    handler.upload(local_test_file, test_dir, None, Some(&upload_listener)).await?;
+    handler
+        .upload(local_test_file, test_dir, None, Some(&upload_listener))
+        .await?;
     println!("   File uploaded!\n");
 
     // 5. List files in the directory
@@ -91,8 +91,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let files = handler.show_files(vec![test_dir.to_string()]).await?;
     println!("   Found {} files:", files.len());
     for file in &files {
-        println!("   - {} ({} bytes, created by: {})",
-            file.file_name, file.file_size, file.created_by);
+        println!(
+            "   - {} ({} bytes, created by: {})",
+            file.file_name, file.file_size, file.created_by
+        );
     }
     println!();
 
@@ -106,19 +108,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         |result| {
             if let Some(info) = &result.download_info {
                 // Download parts are numbered from 0
-                println!("   Downloaded part {} of {}", info.download_part_number + 1, info.total_parts);
+                println!(
+                    "   Downloaded part {} of {}",
+                    info.download_part_number + 1,
+                    info.total_parts
+                );
             }
         },
         |file_names| println!("   Full file download complete: {} files", file_names.len()),
     );
 
-    handler.download_dir(test_dir, download_dir, None, Some(&download_listener)).await?;
+    handler
+        .download_dir(test_dir, download_dir, None, Some(&download_listener))
+        .await?;
 
     // Verify downloaded content
     let downloaded_file = format!("{download_dir}/kifs_rust_test.txt");
     if std::path::Path::new(&downloaded_file).exists() {
         let downloaded_content = std::fs::read_to_string(&downloaded_file)?;
-        println!("   Downloaded file content matches: {}", downloaded_content == test_content);
+        println!(
+            "   Downloaded file content matches: {}",
+            downloaded_content == test_content
+        );
     }
     println!();
 

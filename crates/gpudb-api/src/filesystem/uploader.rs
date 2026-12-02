@@ -1,23 +1,23 @@
 //! File upload functionality for KiFS.
 
+use log::{debug, error, info};
 use std::collections::HashMap;
 use std::sync::Arc;
-use log::{debug, error, info};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
-use crate::{Kinetica, KineticaError, UploadFilesRequest};
 use super::file_operation::{
-    aggregate_failures, categorize_files_by_size, is_glob_pattern, is_same_local_file, io_error_message,
-    literal_exists, local_file_exists, parse_file_name, search_local_directories, FileBatch, FullFileBatcher,
-    SearchError,
+    aggregate_failures, categorize_files_by_size, io_error_message, is_glob_pattern,
+    is_same_local_file, literal_exists, local_file_exists, parse_file_name,
+    search_local_directories, FileBatch, FullFileBatcher, SearchError,
 };
 use super::listeners::FileUploadListener;
 use super::options::{KifsFileHandlerOptions, UploadOptions};
 use super::types::{MultiPartOperation, MultiPartUploadInfo, OpMode, OperationResult};
 use super::KIFS_PATH_SEPARATOR;
+use crate::{Kinetica, KineticaError, UploadFilesRequest};
 
 /// Internal uploader for handling file uploads to KiFS.
 pub struct FileUploader<'a> {
@@ -91,7 +91,8 @@ impl<'a> FileUploader<'a> {
                 resolved.files_with_duplicate_names.join(", ")
             )));
         }
-        self.upload_resolved(&resolved.local_files, &resolved.remote_files).await
+        self.upload_resolved(&resolved.local_files, &resolved.remote_files)
+            .await
     }
 
     /// Uploads the files resolved, each to its remote path, as
@@ -146,9 +147,11 @@ impl<'a> FileUploader<'a> {
     ) -> Result<(FullFileBatcher, Vec<(String, String)>), KineticaError> {
         let (local_files, remote_files) = (local_files.to_vec(), remote_files.to_vec());
         let options = self.file_handler_options.clone();
-        tokio::task::spawn_blocking(move || categorize_files_by_size(&local_files, &remote_files, &options))
-            .await
-            .map_err(|e| KineticaError::Config(format!("Local file search failed: {e}")))
+        tokio::task::spawn_blocking(move || {
+            categorize_files_by_size(&local_files, &remote_files, &options)
+        })
+        .await
+        .map_err(|e| KineticaError::Config(format!("Local file search failed: {e}")))
     }
 
     /// Uploads the multi-part files, one at a time. Each gets a result named
@@ -168,7 +171,8 @@ impl<'a> FileUploader<'a> {
                     result.successful = true;
                 }
                 Err(message) => {
-                    let error_message = format!("Failed to upload multi-part file <{local_path}>: {message}");
+                    let error_message =
+                        format!("Failed to upload multi-part file <{local_path}>: {message}");
                     error!("{error_message}");
                     result.error_message = Some(error_message);
                     result.error = Some(KineticaError::Api(message));
@@ -218,17 +222,21 @@ impl<'a> FileUploader<'a> {
             }
             count += 1;
 
-            if let Some(ceiling) = wave_ceiling(count, pool_size, bytes_in_flight, max_bytes_in_flight) {
+            if let Some(ceiling) =
+                wave_ceiling(count, pool_size, bytes_in_flight, max_bytes_in_flight)
+            {
                 debug!(
                     "Upload full-file batches: {ceiling} ceiling reached ({count} batches, {bytes_in_flight} bytes in flight)"
                 );
-                self.collect_full_file_batches(&mut requests, &mut results).await;
+                self.collect_full_file_batches(&mut requests, &mut results)
+                    .await;
                 count = 0;
                 bytes_in_flight = 0;
             }
         }
 
-        self.collect_full_file_batches(&mut requests, &mut results).await;
+        self.collect_full_file_batches(&mut requests, &mut results)
+            .await;
         results
     }
 
@@ -237,7 +245,11 @@ impl<'a> FileUploader<'a> {
     /// A file that cannot be read locally gets a failed result, reported to
     /// the listener's `on_full_file_upload`, and the rest of the batch is
     /// still uploaded.
-    async fn read_full_file_batch(&self, batch: &FileBatch, results: &mut Vec<OperationResult>) -> PreparedBatch {
+    async fn read_full_file_batch(
+        &self,
+        batch: &FileBatch,
+        results: &mut Vec<OperationResult>,
+    ) -> PreparedBatch {
         let mut prepared = PreparedBatch {
             file_names: Vec::new(),
             file_data: Vec::new(),
@@ -254,7 +266,8 @@ impl<'a> FileUploader<'a> {
                 }
                 Err(e) => {
                     let reason = io_error_message(local_path, &e);
-                    let error_message = format!("Failed to read source file <{local_path}>: {reason}");
+                    let error_message =
+                        format!("Failed to read source file <{local_path}>: {reason}");
                     error!("{error_message}");
 
                     let result = OperationResult {
@@ -289,12 +302,20 @@ impl<'a> FileUploader<'a> {
             let result = match outcome {
                 Ok(file_names) => {
                     info!("Uploaded batch of {} files", file_names.len());
-                    OperationResult { full_file_names: file_names, successful: true, ..Default::default() }
+                    OperationResult {
+                        full_file_names: file_names,
+                        successful: true,
+                        ..Default::default()
+                    }
                 }
                 Err(e) => {
                     let message = e.message();
                     error!("Error in full file upload batch: {message}");
-                    OperationResult { error_message: Some(message), error: Some(e), ..Default::default() }
+                    OperationResult {
+                        error_message: Some(message),
+                        error: Some(e),
+                        ..Default::default()
+                    }
                 }
             };
             if let Some(callback) = self.callback {
@@ -322,17 +343,30 @@ impl<'a> FileUploader<'a> {
     /// If this future is dropped mid-upload, no cancel is sent: there is no
     /// way to await a request from `Drop`. That leaves the job uncommitted on
     /// the server.
-    async fn upload_multipart_file(&self, local_path: &str, remote_path: &str) -> Result<(), String> {
-        let job = MultiPartJob { id: Uuid::new_v4().to_string(), remote_path };
+    async fn upload_multipart_file(
+        &self,
+        local_path: &str,
+        remote_path: &str,
+    ) -> Result<(), String> {
+        let job = MultiPartJob {
+            id: Uuid::new_v4().to_string(),
+            remote_path,
+        };
         let mut stages: Vec<OperationResult> = Vec::new();
 
-        self.send_stage(&job, MultiPartOperation::Init, 0, 0, None, &mut stages).await?;
+        self.send_stage(&job, MultiPartOperation::Init, 0, 0, None, &mut stages)
+            .await?;
 
         let mut completing = false;
-        let outcome = self.upload_parts_and_complete(&job, local_path, &mut stages, &mut completing).await;
+        let outcome = self
+            .upload_parts_and_complete(&job, local_path, &mut stages, &mut completing)
+            .await;
 
         if !completing {
-            if let Err(message) = self.send_stage(&job, MultiPartOperation::Cancel, 0, 0, None, &mut stages).await {
+            if let Err(message) = self
+                .send_stage(&job, MultiPartOperation::Cancel, 0, 0, None, &mut stages)
+                .await
+            {
                 // Logged, not returned: the error that caused the cancel is the
                 // one the caller needs.
                 error!("Failed to cancel upload job: {message}");
@@ -351,17 +385,28 @@ impl<'a> FileUploader<'a> {
         completing: &mut bool,
     ) -> Result<(), String> {
         // A failure to open or read the file is reported without its cause
-        let io_failure = |_| format!("Error uploading multi-part file <{local_path}> to <{}>", job.remote_path);
+        let io_failure = |_| {
+            format!(
+                "Error uploading multi-part file <{local_path}> to <{}>",
+                job.remote_path
+            )
+        };
 
         let mut file = File::open(local_path).await.map_err(io_failure)?;
-        let file_size = tokio::fs::metadata(local_path).await.map_err(io_failure)?.len() as i64;
+        let file_size = tokio::fs::metadata(local_path)
+            .await
+            .map_err(io_failure)?
+            .len() as i64;
         // At least 1, as the options only accept a positive size; `max` keeps
         // the division safe regardless.
         let part_size = self.file_handler_options.file_size_to_split().max(1);
         // The number of parts actually sent.
         let num_parts = (file_size + part_size - 1) / part_size;
 
-        debug!("Starting multi-part upload: {local_path} -> {} ({num_parts} parts)", job.remote_path);
+        debug!(
+            "Starting multi-part upload: {local_path} -> {} ({num_parts} parts)",
+            job.remote_path
+        );
 
         for part_num in 0..num_parts {
             let offset = part_num * part_size;
@@ -370,14 +415,25 @@ impl<'a> FileUploader<'a> {
             // `read_exact` fails on a short read, rather than sending a short
             // part silently.
             let mut buffer = vec![0u8; this_part_size];
-            file.seek(SeekFrom::Start(offset as u64)).await.map_err(io_failure)?;
+            file.seek(SeekFrom::Start(offset as u64))
+                .await
+                .map_err(io_failure)?;
             file.read_exact(&mut buffer).await.map_err(io_failure)?;
 
-            self.send_stage(job, MultiPartOperation::Part, part_num + 1, num_parts, Some(buffer), stages).await?;
+            self.send_stage(
+                job,
+                MultiPartOperation::Part,
+                part_num + 1,
+                num_parts,
+                Some(buffer),
+                stages,
+            )
+            .await?;
         }
 
         *completing = true;
-        self.send_stage(job, MultiPartOperation::Complete, 0, 0, None, stages).await
+        self.send_stage(job, MultiPartOperation::Complete, 0, 0, None, stages)
+            .await
     }
 
     /// Returns the `ttl` option, if one is set.
@@ -407,11 +463,17 @@ impl<'a> FileUploader<'a> {
     ) -> Result<(), String> {
         let remote_path = job.remote_path;
         let mut options = HashMap::new();
-        options.insert("multipart_operation".to_string(), operation.as_str().to_string());
+        options.insert(
+            "multipart_operation".to_string(),
+            operation.as_str().to_string(),
+        );
         options.insert("multipart_upload_uuid".to_string(), job.id.clone());
         let file_data = match data {
             Some(data) => {
-                options.insert("multipart_upload_part_number".to_string(), part_number.to_string());
+                options.insert(
+                    "multipart_upload_part_number".to_string(),
+                    part_number.to_string(),
+                );
                 vec![serde_bytes::ByteBuf::from(data)]
             }
             None => {
@@ -419,11 +481,18 @@ impl<'a> FileUploader<'a> {
                 Vec::new()
             }
         };
-        let request = UploadFilesRequest { file_names: vec![remote_path.to_string()], file_data, options };
+        let request = UploadFilesRequest {
+            file_names: vec![remote_path.to_string()],
+            file_data,
+            options,
+        };
 
         if let Err(e) = self.db.upload_files_raw(&request).await {
             error!("{}", e.message());
-            let message = format!("Could not complete upload stage <{}> for file <{remote_path}>", operation.as_str());
+            let message = format!(
+                "Could not complete upload stage <{}> for file <{remote_path}>",
+                operation.as_str()
+            );
             error!("{message}");
             return Err(message);
         }
@@ -447,7 +516,9 @@ impl<'a> FileUploader<'a> {
             match operation {
                 MultiPartOperation::Part => callback.on_part_upload(result),
                 MultiPartOperation::Cancel => callback.on_multi_part_upload_cancel(stages.clone()),
-                MultiPartOperation::Complete => callback.on_multi_part_upload_complete(stages.clone()),
+                MultiPartOperation::Complete => {
+                    callback.on_multi_part_upload_complete(stages.clone())
+                }
                 MultiPartOperation::Init => {}
             }
         }
@@ -542,14 +613,16 @@ pub(crate) fn resolve_files(
             None
         };
         let (locals, remotes) = match search {
-            Some((base_dir, pattern)) => match search_local_directories(&base_dir, &pattern, remote_dir_name, recursive) {
-                Ok(found) => found,
-                Err(SearchError::StartDirUnreadable(e)) => {
-                    unreadable.push(format!("{file_name} ({e})"));
-                    continue;
+            Some((base_dir, pattern)) => {
+                match search_local_directories(&base_dir, &pattern, remote_dir_name, recursive) {
+                    Ok(found) => found,
+                    Err(SearchError::StartDirUnreadable(e)) => {
+                        unreadable.push(format!("{file_name} ({e})"));
+                        continue;
+                    }
+                    Err(SearchError::Failed(e)) => return Err(e),
                 }
-                Err(SearchError::Failed(e)) => return Err(e),
-            },
+            }
             // A file named; the name keeps any directory elements under the
             // base that the parse left it (a directory named with a glob
             // character), written with the KiFS separator
@@ -557,7 +630,9 @@ pub(crate) fn resolve_files(
                 vec![explicit_path],
                 vec![format!(
                     "{remote_dir_name}{KIFS_PATH_SEPARATOR}{}",
-                    parsed.pattern.replace(std::path::MAIN_SEPARATOR, KIFS_PATH_SEPARATOR)
+                    parsed
+                        .pattern
+                        .replace(std::path::MAIN_SEPARATOR, KIFS_PATH_SEPARATOR)
                 )],
             ),
             None => (Vec::new(), Vec::new()),
@@ -595,9 +670,15 @@ pub(crate) fn resolve_files(
             reasons.push(format!("No local file matches [{}]", unmatched.join(", ")));
         }
         if !unreadable.is_empty() {
-            reasons.push(format!("Local files could not be resolved: [{}]", unreadable.join(", ")));
+            reasons.push(format!(
+                "Local files could not be resolved: [{}]",
+                unreadable.join(", ")
+            ));
         }
-        return Err(KineticaError::Config(format!("{}; nothing was uploaded", reasons.join("; "))));
+        return Err(KineticaError::Config(format!(
+            "{}; nothing was uploaded",
+            reasons.join("; ")
+        )));
     }
 
     Ok(resolved)
@@ -610,7 +691,9 @@ mod tests {
 
     fn remotes(dir: &TempDir, names: &[&str], recursive: bool) -> Vec<String> {
         let names: Vec<String> = names.iter().map(|n| format!("{}/{n}", dir.str())).collect();
-        resolve_files(&names, "kdir", recursive).expect("resolve").remote_files
+        resolve_files(&names, "kdir", recursive)
+            .expect("resolve")
+            .remote_files
     }
 
     /// What a stand-in server saw of each `/upload/files` request: its file
@@ -637,8 +720,11 @@ mod tests {
             if path != "/upload/files" {
                 return None;
             }
-            let request: Request =
-                serde_avro_fast::from_datum_slice(body, &crate::generated::UPLOAD_FILES_REQUEST_SCHEMA).unwrap();
+            let request: Request = serde_avro_fast::from_datum_slice(
+                body,
+                &crate::generated::UPLOAD_FILES_REQUEST_SCHEMA,
+            )
+            .unwrap();
             let failed = fail(&request.options, &request.file_names);
             log.lock().push((
                 request.file_names,
@@ -648,12 +734,22 @@ mod tests {
             Some(if failed {
                 Err("boom".to_string())
             } else {
-                Ok(encode(&crate::generated::UPLOAD_FILES_RESPONSE_SCHEMA, &crate::UploadFilesResponse::default()))
+                Ok(encode(
+                    &crate::generated::UPLOAD_FILES_RESPONSE_SCHEMA,
+                    &crate::UploadFilesResponse::default(),
+                ))
             })
         }));
         let mut options = crate::KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0).set_use_snappy(false);
-        let k = Arc::new(Kinetica::new(vec![server.url.to_string()], options).await.expect("client"));
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0)
+            .set_use_snappy(false);
+        let k = Arc::new(
+            Kinetica::new(vec![server.url.to_string()], options)
+                .await
+                .expect("client"),
+        );
         (server, k, seen)
     }
 
@@ -664,7 +760,12 @@ mod tests {
     fn stages(results: &[OperationResult]) -> String {
         results
             .iter()
-            .map(|r| r.upload_info.as_ref().and_then(|i| i.part_operation).map_or("?", |o| o.as_str()))
+            .map(|r| {
+                r.upload_info
+                    .as_ref()
+                    .and_then(|i| i.part_operation)
+                    .map_or("?", |o| o.as_str())
+            })
             .collect::<Vec<_>>()
             .join(",")
     }
@@ -678,7 +779,10 @@ mod tests {
         }
         fn on_part_upload(&self, result: OperationResult) {
             let info = result.upload_info.unwrap();
-            self.0.lock().push(format!("part {} of {}", info.upload_part_number, info.total_parts));
+            self.0.lock().push(format!(
+                "part {} of {}",
+                info.upload_part_number, info.total_parts
+            ));
         }
         fn on_full_file_upload(&self, result: OperationResult) {
             self.0.lock().push(format!(
@@ -704,7 +808,9 @@ mod tests {
             names,
             "kdir".to_string(),
             UploadOptions::new().with_recursive(false).with_ttl(ttl),
-            KifsFileHandlerOptions::new().with_file_size_to_split(split).unwrap(),
+            KifsFileHandlerOptions::new()
+                .with_file_size_to_split(split)
+                .unwrap(),
             Some(heard),
         )
     }
@@ -715,10 +821,16 @@ mod tests {
     async fn a_large_file_is_uploaded_in_stages() {
         let (_server, k, seen) = server("127.0.0.141", |_, _| false).await;
         let dir = TempDir::new("multipart_stages");
-        let local = dir.write("big.bin", b"0123456789").to_string_lossy().to_string();
+        let local = dir
+            .write("big.bin", b"0123456789")
+            .to_string_lossy()
+            .to_string();
         let heard = Heard::default();
 
-        let results = uploader(&k, vec![local.clone()], 4, 60, &heard).upload().await.unwrap();
+        let results = uploader(&k, vec![local.clone()], 4, 60, &heard)
+            .upload()
+            .await
+            .unwrap();
         assert_eq!(results.len(), 1);
         assert!(results[0].successful && results[0].multi_part);
         assert_eq!(results[0].file_name, local, "named by its local path");
@@ -727,9 +839,14 @@ mod tests {
         let operations: Vec<String> = seen
             .iter()
             .map(|(_, sizes, o)| {
-                let part = o.get("multipart_upload_part_number").map_or("-", String::as_str);
+                let part = o
+                    .get("multipart_upload_part_number")
+                    .map_or("-", String::as_str);
                 let ttl = o.get("ttl").map_or("-", String::as_str);
-                format!("{} part {part} ttl {ttl} data {sizes:?}", o["multipart_operation"])
+                format!(
+                    "{} part {part} ttl {ttl} data {sizes:?}",
+                    o["multipart_operation"]
+                )
             })
             .collect();
         assert_eq!(
@@ -742,46 +859,74 @@ mod tests {
                 "complete part - ttl 60 data []",
             ]
         );
-        assert!(seen.iter().all(|(names, _, o)| names == &["kdir/big.bin"] && o["multipart_upload_uuid"] == seen[0].2["multipart_upload_uuid"]));
+        assert!(seen.iter().all(|(names, _, o)| names == &["kdir/big.bin"]
+            && o["multipart_upload_uuid"] == seen[0].2["multipart_upload_uuid"]));
         assert_eq!(
             *heard.0.lock(),
-            ["part 1 of 3", "part 2 of 3", "part 3 of 3", "complete init,upload_part,upload_part,upload_part,complete"]
+            [
+                "part 1 of 3",
+                "part 2 of 3",
+                "part 3 of 3",
+                "complete init,upload_part,upload_part,upload_part,complete"
+            ]
         );
     }
 
     // A part that fails cancels the job, and the failure is reported.
     #[tokio::test]
     async fn a_failed_part_cancels_the_job() {
-        let (_server, k, seen) =
-            server("127.0.0.142", |o, _| o.get("multipart_upload_part_number").is_some_and(|n| n == "2")).await;
+        let (_server, k, seen) = server("127.0.0.142", |o, _| {
+            o.get("multipart_upload_part_number")
+                .is_some_and(|n| n == "2")
+        })
+        .await;
         let dir = TempDir::new("multipart_cancel");
-        let local = dir.write("big.bin", b"0123456789").to_string_lossy().to_string();
+        let local = dir
+            .write("big.bin", b"0123456789")
+            .to_string_lossy()
+            .to_string();
         let heard = Heard::default();
 
-        let err = uploader(&k, vec![local.clone()], 4, -1, &heard).upload().await.unwrap_err();
+        let err = uploader(&k, vec![local.clone()], 4, -1, &heard)
+            .upload()
+            .await
+            .unwrap_err();
         assert_eq!(
             err.to_string(),
             format!(
                 "API error: Failed to upload multi-part file <{local}>: Could not complete upload stage <upload_part> for file <kdir/big.bin>"
             )
         );
-        let operations: Vec<String> = seen.lock().iter().map(|(_, _, o)| o["multipart_operation"].clone()).collect();
+        let operations: Vec<String> = seen
+            .lock()
+            .iter()
+            .map(|(_, _, o)| o["multipart_operation"].clone())
+            .collect();
         assert_eq!(operations, ["init", "upload_part", "upload_part", "cancel"]);
-        assert_eq!(*heard.0.lock(), ["part 1 of 3", "cancel init,upload_part,cancel"]);
+        assert_eq!(
+            *heard.0.lock(),
+            ["part 1 of 3", "cancel init,upload_part,cancel"]
+        );
     }
 
     // A result per batch, to the listener as it finishes; a failed batch
     // carries the server's message alone, and its error.
     #[tokio::test]
     async fn whole_files_are_reported_a_batch_at_a_time() {
-        let (_server, k, _seen) = server("127.0.0.143", |_, names| names.contains(&"kdir/c.csv".to_string())).await;
+        let (_server, k, _seen) = server("127.0.0.143", |_, names| {
+            names.contains(&"kdir/c.csv".to_string())
+        })
+        .await;
         let dir = TempDir::new("full_batches");
         for name in ["a.csv", "b.csv", "c.csv"] {
             dir.write(name, b"12");
         }
         let heard = Heard::default();
 
-        let err = uploader(&k, vec![format!("{}/*.csv", dir.str())], 4, -1, &heard).upload().await.unwrap_err();
+        let err = uploader(&k, vec![format!("{}/*.csv", dir.str())], 4, -1, &heard)
+            .upload()
+            .await
+            .unwrap_err();
         assert_eq!(err.to_string(), "API error: boom");
         let mut events = heard.0.lock().clone();
         events.sort();
@@ -826,8 +971,15 @@ mod tests {
         let resolved = resolve_files(&[format!("{}/a.csv", dir.str())], "kdir", true).unwrap();
         let (locals, uploaded) = (resolved.local_files, resolved.remote_files);
         assert_eq!(uploaded, vec!["kdir/a.csv"]);
-        assert_eq!(locals, vec![format!("{}{}a.csv", dir.str(), std::path::MAIN_SEPARATOR)]);
-        assert_eq!(remotes(&dir, &["*.csv"], true), vec!["kdir/a.csv", "kdir/sub/a.csv"], "a pattern still searches");
+        assert_eq!(
+            locals,
+            vec![format!("{}{}a.csv", dir.str(), std::path::MAIN_SEPARATOR)]
+        );
+        assert_eq!(
+            remotes(&dir, &["*.csv"], true),
+            vec!["kdir/a.csv", "kdir/sub/a.csv"],
+            "a pattern still searches"
+        );
     }
 
     /// A directory given by name uploads its files, as `<directory>/*` does,
@@ -838,7 +990,10 @@ mod tests {
         dir.write("data/a.csv", b"1");
         dir.write("data/sub/b.csv", b"1");
         assert_eq!(remotes(&dir, &["data"], false), vec!["kdir/a.csv"]);
-        assert_eq!(remotes(&dir, &["data"], true), vec!["kdir/a.csv", "kdir/sub/b.csv"]);
+        assert_eq!(
+            remotes(&dir, &["data"], true),
+            vec!["kdir/a.csv", "kdir/sub/b.csv"]
+        );
     }
 
     // A pattern that matches nothing, or two files bound for one remote
@@ -851,15 +1006,32 @@ mod tests {
         dir.write("sub/a.csv", b"2");
         let heard = Heard::default();
 
-        let names = vec![format!("{}/a.csv", dir.str()), format!("{}/*.json", dir.str())];
-        let message = uploader(&k, names, 1024, -1, &heard).upload().await.unwrap_err().to_string();
+        let names = vec![
+            format!("{}/a.csv", dir.str()),
+            format!("{}/*.json", dir.str()),
+        ];
+        let message = uploader(&k, names, 1024, -1, &heard)
+            .upload()
+            .await
+            .unwrap_err()
+            .to_string();
         assert_eq!(
             message,
-            format!("Configuration error: No local file matches [{}/*.json]; nothing was uploaded", dir.str())
+            format!(
+                "Configuration error: No local file matches [{}/*.json]; nothing was uploaded",
+                dir.str()
+            )
         );
 
-        let names = vec![format!("{}/a.csv", dir.str()), format!("{}/sub/a.csv", dir.str())];
-        let message = uploader(&k, names, 1024, -1, &heard).upload().await.unwrap_err().to_string();
+        let names = vec![
+            format!("{}/a.csv", dir.str()),
+            format!("{}/sub/a.csv", dir.str()),
+        ];
+        let message = uploader(&k, names, 1024, -1, &heard)
+            .upload()
+            .await
+            .unwrap_err()
+            .to_string();
         assert_eq!(
             message,
             format!(
@@ -907,15 +1079,25 @@ mod tests {
         let enforced = std::fs::read_dir(&locked).is_err();
 
         let pattern = format!("{}/locked/*.csv", dir.str());
-        let names = vec![format!("{}/a.csv", dir.str()), pattern.clone(), format!("{}/missing/*.csv", dir.str())];
+        let names = vec![
+            format!("{}/a.csv", dir.str()),
+            pattern.clone(),
+            format!("{}/missing/*.csv", dir.str()),
+        ];
         let result = resolve_files(&names, "kdir", false);
 
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         if enforced {
             let message = result.unwrap_err().to_string();
-            assert!(message.contains(&format!("Local files could not be resolved: [{pattern} (")), "{message}");
-            assert!(message.contains("/missing/*.csv]"), "the name after it was resolved too: {message}");
+            assert!(
+                message.contains(&format!("Local files could not be resolved: [{pattern} (")),
+                "{message}"
+            );
+            assert!(
+                message.contains("/missing/*.csv]"),
+                "the name after it was resolved too: {message}"
+            );
         }
     }
 
@@ -953,7 +1135,10 @@ mod tests {
         dir.write("d{x}/a.csv", b"1");
         assert_eq!(remotes(&dir, &["q[1].csv"], false), vec!["kdir/q[1].csv"]);
         assert_eq!(remotes(&dir, &["d{x}"], false), vec!["kdir/a.csv"]);
-        assert_eq!(remotes(&dir, &["d{x}/a.csv"], false), vec!["kdir/d{x}/a.csv"]);
+        assert_eq!(
+            remotes(&dir, &["d{x}/a.csv"], false),
+            vec!["kdir/d{x}/a.csv"]
+        );
         // Where none exists, it is a pattern
         assert_eq!(remotes(&dir, &["q[0-9].csv"], false), vec!["kdir/q1.csv"]);
     }
@@ -969,12 +1154,29 @@ mod tests {
         dir.write("c.csv", b"3");
         let name = |n: &str| format!("{}/{n}", dir.str());
 
-        let resolved = resolve_files(&[name("a/x.csv"), name("b/x.csv"), name("c.csv")], "kdir", false).unwrap();
-        assert_eq!(resolved.files_with_duplicate_names, vec![name("a/x.csv"), name("b/x.csv")]);
+        let resolved = resolve_files(
+            &[name("a/x.csv"), name("b/x.csv"), name("c.csv")],
+            "kdir",
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.files_with_duplicate_names,
+            vec![name("a/x.csv"), name("b/x.csv")]
+        );
         assert_eq!(resolved.remote_files, vec!["kdir/x.csv", "kdir/c.csv"]);
 
-        let resolved = resolve_files(&[name("c.csv"), name("a/../c.csv"), name("*.csv")], "kdir", false).unwrap();
-        assert!(resolved.files_with_duplicate_names.is_empty(), "{:?}", resolved.files_with_duplicate_names);
+        let resolved = resolve_files(
+            &[name("c.csv"), name("a/../c.csv"), name("*.csv")],
+            "kdir",
+            false,
+        )
+        .unwrap();
+        assert!(
+            resolved.files_with_duplicate_names.is_empty(),
+            "{:?}",
+            resolved.files_with_duplicate_names
+        );
         assert_eq!(resolved.remote_files, vec!["kdir/c.csv"]);
     }
 
@@ -987,7 +1189,9 @@ mod tests {
         let names = vec![format!("{}/*.csv", dir.str())];
         let resolved = resolve_files(&names, "kdir", false).unwrap();
         let (locals, remotes) = (resolved.local_files, resolved.remote_files);
-        let options = KifsFileHandlerOptions::new().with_file_size_to_split(4).unwrap();
+        let options = KifsFileHandlerOptions::new()
+            .with_file_size_to_split(4)
+            .unwrap();
         let (manager, multipart) = categorize_files_by_size(&locals, &remotes, &options);
 
         assert!(multipart.is_empty());
@@ -996,6 +1200,9 @@ mod tests {
             .iter()
             .map(|b| b.files.iter().map(|(_, r)| r.as_str()).collect())
             .collect();
-        assert_eq!(batches, vec![vec!["kdir/a.csv", "kdir/b.csv"], vec!["kdir/c.csv"]]);
+        assert_eq!(
+            batches,
+            vec![vec!["kdir/a.csv", "kdir/b.csv"], vec!["kdir/c.csv"]]
+        );
     }
 }

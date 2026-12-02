@@ -49,7 +49,9 @@ pub(crate) struct TcpConnector {
 
 impl TcpConnector {
     pub(crate) fn new(settings: TcpSettings) -> Self {
-        TcpConnector { settings: Arc::new(settings) }
+        TcpConnector {
+            settings: Arc::new(settings),
+        }
     }
 }
 
@@ -71,7 +73,10 @@ impl tower_service::Service<Uri> for TcpConnector {
                 time_to_live: settings.time_to_live,
                 armed: Arc::new(AtomicBool::new(false)),
             };
-            Ok(OpenedStream { io: TokioIo::new(stream), clock })
+            Ok(OpenedStream {
+                io: TokioIo::new(stream),
+                clock,
+            })
         })
     }
 }
@@ -106,7 +111,8 @@ impl ConnectionClock {
     /// the first sets a timer to poison the connection then, which keeps the
     /// pool from handing it out again.
     pub(crate) fn arm(&self) -> Option<Duration> {
-        (!self.armed.swap(true, Ordering::Relaxed)).then(|| self.time_to_live.saturating_sub(self.opened_at.elapsed()))
+        (!self.armed.swap(true, Ordering::Relaxed))
+            .then(|| self.time_to_live.saturating_sub(self.opened_at.elapsed()))
     }
 }
 
@@ -121,7 +127,11 @@ impl hyper::rt::Read for OpenedStream {
 }
 
 impl hyper::rt::Write for OpenedStream {
-    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
     }
 
@@ -149,20 +159,34 @@ impl hyper::rt::Write for OpenedStream {
 /// Connects to the first address of `uri`'s host that accepts, trying each
 /// in turn.
 async fn connect(uri: &Uri, settings: &TcpSettings) -> io::Result<TcpStream> {
-    let host = uri
-        .host()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("URI has no host: {uri}")))?;
+    let host = uri.host().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("URI has no host: {uri}"),
+        )
+    })?;
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
+    let port = uri
+        .port_u16()
+        .unwrap_or(if uri.scheme_str() == Some("https") {
+            443
+        } else {
+            80
+        });
     let addresses: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
 
     let mut last_error = None;
     for address in addresses {
         let attempt = TcpStream::connect(address);
         let connected = match settings.connect_timeout {
-            Some(limit) => tokio::time::timeout(limit, attempt).await.unwrap_or_else(|_| {
-                Err(io::Error::new(io::ErrorKind::TimedOut, format!("Connect to {address} timed out")))
-            }),
+            Some(limit) => tokio::time::timeout(limit, attempt)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("Connect to {address} timed out"),
+                    ))
+                }),
             None => attempt.await,
         };
         match connected {
@@ -173,7 +197,12 @@ async fn connect(uri: &Uri, settings: &TcpSettings) -> io::Result<TcpStream> {
             Err(e) => last_error = Some(e),
         }
     }
-    Err(last_error.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("No address found for {host}"))))
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("No address found for {host}"),
+        )
+    }))
 }
 
 /// Sets the socket's options.
@@ -187,7 +216,9 @@ fn configure(stream: &TcpStream, settings: &TcpSettings) -> io::Result<()> {
 
     let seconds = |s: u32| Duration::from_secs(u64::from(s));
     if settings.keep_idle > 0 {
-        match socket.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(seconds(settings.keep_idle))) {
+        match socket
+            .set_tcp_keepalive(&socket2::TcpKeepalive::new().with_time(seconds(settings.keep_idle)))
+        {
             Ok(()) => debug!("Set TCP_KEEPIDLE to {} seconds", settings.keep_idle),
             Err(e) => debug!("TCP_KEEPIDLE not supported on this platform: {e}"),
         }
@@ -207,22 +238,52 @@ fn configure(stream: &TcpStream, settings: &TcpSettings) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", windows))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    windows
+))]
 fn set_keep_interval(socket: &socket2::SockRef<'_>, interval: Duration) -> io::Result<()> {
     socket.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_interval(interval))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", windows)))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    windows
+)))]
 fn set_keep_interval(_: &socket2::SockRef<'_>, _: Duration) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "not supported"))
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd"))]
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd"
+))]
 fn set_keep_count(socket: &socket2::SockRef<'_>, count: u32) -> io::Result<()> {
     socket.set_tcp_keepalive(&socket2::TcpKeepalive::new().with_retries(count))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "netbsd"
+)))]
 fn set_keep_count(_: &socket2::SockRef<'_>, _: u32) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "not supported"))
 }
@@ -233,12 +294,21 @@ mod tests {
     use tokio::net::TcpListener;
 
     fn settings() -> TcpSettings {
-        TcpSettings { connect_timeout: Some(Duration::from_secs(2)), keep_alive: true, keep_idle: 0, keep_interval: 0, keep_count: 0, time_to_live: Duration::from_secs(60) }
+        TcpSettings {
+            connect_timeout: Some(Duration::from_secs(2)),
+            keep_alive: true,
+            keep_idle: 0,
+            keep_interval: 0,
+            keep_count: 0,
+            time_to_live: Duration::from_secs(60),
+        }
     }
 
     async fn connected(settings: TcpSettings) -> TcpStream {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let uri: Uri = format!("http://{}/", listener.local_addr().unwrap()).parse().unwrap();
+        let uri: Uri = format!("http://{}/", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
         tokio::spawn(async move {
             let _ = listener.accept().await;
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -255,27 +325,51 @@ mod tests {
         assert!(socket.keepalive().unwrap());
         #[cfg(target_os = "linux")]
         {
-            let system: u64 = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_keepalive_time").unwrap().trim().parse().unwrap();
-            assert_eq!(socket.tcp_keepalive_time().unwrap(), Duration::from_secs(system));
+            let system: u64 = std::fs::read_to_string("/proc/sys/net/ipv4/tcp_keepalive_time")
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(
+                socket.tcp_keepalive_time().unwrap(),
+                Duration::from_secs(system)
+            );
         }
     }
 
     #[tokio::test]
     async fn the_keep_alive_timings_are_set_as_given() {
-        let stream = connected(TcpSettings { keep_idle: 30, keep_interval: 5, keep_count: 3, ..settings() }).await;
+        let stream = connected(TcpSettings {
+            keep_idle: 30,
+            keep_interval: 5,
+            keep_count: 3,
+            ..settings()
+        })
+        .await;
         let socket = socket2::SockRef::from(&stream);
         assert!(socket.keepalive().unwrap());
         #[cfg(target_os = "linux")]
         {
-            assert_eq!(socket.tcp_keepalive_time().unwrap(), Duration::from_secs(30));
-            assert_eq!(socket.tcp_keepalive_interval().unwrap(), Duration::from_secs(5));
+            assert_eq!(
+                socket.tcp_keepalive_time().unwrap(),
+                Duration::from_secs(30)
+            );
+            assert_eq!(
+                socket.tcp_keepalive_interval().unwrap(),
+                Duration::from_secs(5)
+            );
             assert_eq!(socket.tcp_keepalive_retries().unwrap(), 3);
         }
     }
 
     #[tokio::test]
     async fn keep_alive_can_be_turned_off() {
-        let stream = connected(TcpSettings { keep_alive: false, keep_idle: 30, ..settings() }).await;
+        let stream = connected(TcpSettings {
+            keep_alive: false,
+            keep_idle: 30,
+            ..settings()
+        })
+        .await;
         assert!(!socket2::SockRef::from(&stream).keepalive().unwrap());
     }
 

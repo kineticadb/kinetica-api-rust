@@ -286,13 +286,13 @@
 //! [`Kinetica`](crate::Kinetica) client. It carries each value with its
 //! column's properties.
 
-use sqlx::postgres::{PgPool, PgPoolOptions, PgConnectOptions};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 
 /// Values for the Kinetica types SQLx's own PostgreSQL types cannot read or
 /// write over Kinetica's protocol, or cannot reliably: see their module.
 pub use crate::sqlx_types::{
-    FromKineticaText, KineticaArray, KineticaArrayElement, KineticaBytes, KineticaJson, KineticaText,
-    KineticaTimestamp, KineticaVector, ToKineticaText,
+    FromKineticaText, KineticaArray, KineticaArrayElement, KineticaBytes, KineticaJson,
+    KineticaText, KineticaTimestamp, KineticaVector, ToKineticaText,
 };
 use sqlx::Error as SqlxError;
 use std::time::Duration;
@@ -537,7 +537,11 @@ impl KineticaPoolOptions {
 /// # Ok(())
 /// # }
 /// ```
-pub async fn connect(host: &str, username: &str, password: &str) -> Result<KineticaPool, SqlxError> {
+pub async fn connect(
+    host: &str,
+    username: &str,
+    password: &str,
+) -> Result<KineticaPool, SqlxError> {
     KineticaPoolOptions::new()
         .host(host)
         .username(username)
@@ -559,10 +563,7 @@ pub async fn connect(host: &str, username: &str, password: &str) -> Result<Kinet
 /// # }
 /// ```
 pub async fn connect_with_url(url: &str) -> Result<KineticaPool, SqlxError> {
-    PgPoolOptions::new()
-        .max_connections(10)
-        .connect(url)
-        .await
+    PgPoolOptions::new().max_connections(10).connect(url).await
 }
 
 /// Connect to Kinetica using `PgConnectOptions`.
@@ -614,7 +615,10 @@ pub fn build_connection_url(
     password: &str,
     database: &str,
 ) -> String {
-    format!("postgres://{}:{}@{}:{}/{}", username, password, host, port, database)
+    format!(
+        "postgres://{}:{}@{}:{}/{}",
+        username, password, host, port, database
+    )
 }
 
 // ============================================================================
@@ -797,7 +801,11 @@ impl KineticaPoolExt for KineticaPool {
         Ok(row.0 > 0)
     }
 
-    async fn count_rows(&self, table_name: &str, condition: Option<&str>) -> Result<i64, SqlxError> {
+    async fn count_rows(
+        &self,
+        table_name: &str,
+        condition: Option<&str>,
+    ) -> Result<i64, SqlxError> {
         let sql = match condition {
             Some(cond) => format!("SELECT COUNT(*) FROM {} WHERE {}", table_name, cond),
             None => format!("SELECT COUNT(*) FROM {}", table_name),
@@ -1015,7 +1023,8 @@ impl SqlxBulkInserter {
         records: Vec<crate::GenericRecord>,
         batch_size: usize,
     ) -> Result<crate::BulkInsertStats, crate::KineticaError> {
-        self.insert_with_options(table_name, records, batch_size, 8, None).await
+        self.insert_with_options(table_name, records, batch_size, 8, None)
+            .await
     }
 
     /// Perform a bulk insert of GenericRecords with custom options and shard-aware routing.
@@ -1058,7 +1067,8 @@ impl SqlxBulkInserter {
             num_workers,
             options,
             schema_str,
-        ).await?;
+        )
+        .await?;
 
         // Insert all records through the shard-aware BulkInserter
         for record in records {
@@ -1102,7 +1112,8 @@ impl SqlxBulkInserter {
     ) -> Result<crate::BulkInsertStats, crate::KineticaError> {
         let mut options = crate::BulkInserterOptions::new();
         options.set_update_on_existing_pk(true);
-        self.insert_with_options(table_name, records, batch_size, 8, Some(options)).await
+        self.insert_with_options(table_name, records, batch_size, 8, Some(options))
+            .await
     }
 }
 
@@ -1266,7 +1277,11 @@ impl BatchingSqlxClient {
         Self {
             pool,
             batcher: crate::sql::InsertBatcher::new(
-                kinetica, batch_size, num_workers, None, crate::SqlHints::new(),
+                kinetica,
+                batch_size,
+                num_workers,
+                None,
+                crate::SqlHints::new(),
             ),
         }
     }
@@ -1282,7 +1297,11 @@ impl BatchingSqlxClient {
         Self {
             pool,
             batcher: crate::sql::InsertBatcher::new(
-                kinetica, batch_size, num_workers, Some(options), crate::SqlHints::new(),
+                kinetica,
+                batch_size,
+                num_workers,
+                Some(options),
+                crate::SqlHints::new(),
             ),
         }
     }
@@ -1323,7 +1342,13 @@ impl BatchingSqlxClient {
 
         Self {
             pool,
-            batcher: crate::sql::InsertBatcher::new(kinetica, batch_size, num_workers, options, hints),
+            batcher: crate::sql::InsertBatcher::new(
+                kinetica,
+                batch_size,
+                num_workers,
+                options,
+                hints,
+            ),
         }
     }
 
@@ -1338,7 +1363,13 @@ impl BatchingSqlxClient {
     ) -> Self {
         Self {
             pool,
-            batcher: crate::sql::InsertBatcher::new(kinetica, batch_size, num_workers, Some(options), hints),
+            batcher: crate::sql::InsertBatcher::new(
+                kinetica,
+                batch_size,
+                num_workers,
+                Some(options),
+                hints,
+            ),
         }
     }
 
@@ -1362,16 +1393,17 @@ impl BatchingSqlxClient {
     ///
     /// When the batch size is reached, records are automatically flushed
     /// through `BulkInserter<GenericRecord>` with shard-aware routing.
-    pub async fn execute(&mut self, sql: &str) -> Result<Option<Vec<sqlx::postgres::PgRow>>, BatchingSqlxError> {
+    pub async fn execute(
+        &mut self,
+        sql: &str,
+    ) -> Result<Option<Vec<sqlx::postgres::PgRow>>, BatchingSqlxError> {
         if self.batcher.begin_statement(sql) {
             self.batcher.buffer_insert(sql).await?;
             return Ok(None);
         }
 
         // Execute non-INSERT statements via SQLx
-        let rows = sqlx::query(sql)
-            .fetch_all(&self.pool)
-            .await?;
+        let rows = sqlx::query(sql).fetch_all(&self.pool).await?;
         Ok(Some(rows))
     }
 
@@ -1438,9 +1470,12 @@ pub fn connection_url_from_env() -> Option<String> {
         .unwrap_or(DEFAULT_PORT);
     let username = std::env::var("KINETICA_USER").ok()?;
     let password = std::env::var("KINETICA_PASSWORD").ok()?;
-    let database = std::env::var("KINETICA_DATABASE").unwrap_or_else(|_| DEFAULT_DATABASE.to_string());
+    let database =
+        std::env::var("KINETICA_DATABASE").unwrap_or_else(|_| DEFAULT_DATABASE.to_string());
 
-    Some(build_connection_url(&host, port, &username, &password, &database))
+    Some(build_connection_url(
+        &host, port, &username, &password, &database,
+    ))
 }
 
 /// Connect to Kinetica using environment variables.
@@ -1458,10 +1493,12 @@ pub fn connection_url_from_env() -> Option<String> {
 /// # }
 /// ```
 pub async fn connect_from_env() -> Result<KineticaPool, SqlxError> {
-    let url = connection_url_from_env()
-        .ok_or_else(|| SqlxError::Configuration(
-            "Missing KINETICA_SQLX_URL or KINETICA_USER/KINETICA_PASSWORD environment variables".into()
-        ))?;
+    let url = connection_url_from_env().ok_or_else(|| {
+        SqlxError::Configuration(
+            "Missing KINETICA_SQLX_URL or KINETICA_USER/KINETICA_PASSWORD environment variables"
+                .into(),
+        )
+    })?;
 
     connect_with_url(&url).await
 }
@@ -1514,6 +1551,9 @@ mod tests {
             .password("secret")
             .database("testdb");
 
-        assert_eq!(opts.connection_url(), "postgres://admin:secret@myhost:5432/testdb");
+        assert_eq!(
+            opts.connection_url(),
+            "postgres://admin:secret@myhost:5432/testdb"
+        );
     }
 }

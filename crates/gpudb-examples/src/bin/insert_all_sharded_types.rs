@@ -38,19 +38,22 @@
 use gpudb_examples::common;
 
 use gpudb_api::{
-    avro_schema, AvroSchemaBuilder, KineticaColumnProperties,
-    Kinetica, BulkInserter, ShardKeyExtractor, ShardKeyValue, ShardKeyValues, KineticaRecord, KineticaError, TypePropertiesBuilder,
-    CreateTableRequest, CreateTypeRequest, ExecuteSqlRequest, CreateSchemaRequest,
+    avro_schema, AvroSchemaBuilder, BulkInserter, CreateSchemaRequest, CreateTableRequest,
+    CreateTypeRequest, ExecuteSqlRequest, Kinetica, KineticaColumnProperties, KineticaError,
+    KineticaRecord, ShardKeyExtractor, ShardKeyValue, ShardKeyValues, TypePropertiesBuilder,
 };
 use smallvec::smallvec;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::collections::HashMap;
 use std::env;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 use tokio::sync::Barrier;
 
 fn env_or_default<T: std::str::FromStr>(name: &str, default: T) -> T {
-    env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 /// Record type with ALL 18 data types supported for shard key computation
@@ -61,9 +64,9 @@ struct AllTypesRecord {
     pub long_val: i64,
     pub float_val: f32,
     pub double_val: f64,
-    pub bool_val: i32,       // boolean stored as int (0/1)
-    pub int8_val: i32,       // int8 stored as int
-    pub int16_val: i32,      // int16 stored as int
+    pub bool_val: i32,  // boolean stored as int (0/1)
+    pub int8_val: i32,  // int8 stored as int
+    pub int16_val: i32, // int16 stored as int
     // String types (2)
     pub string_val: String,
     pub char_val: String,
@@ -94,39 +97,40 @@ impl ShardKeyExtractor for AllTypesRecord {
 
 impl KineticaRecord for AllTypesRecord {
     fn avro_schema(&self) -> &'static str {
-        avro_schema!(
-            AvroSchemaBuilder::new("AllTypesRecord")
-                // Primitive types
-                .int_field("id")
-                .long_field("long_val")
-                .float_field("float_val")
-                .double_field("double_val")
-                .int_field("bool_val")      // boolean stored as int
-                .int_field("int8_val")      // int8 stored as int
-                .int_field("int16_val")     // int16 stored as int
-                // String types
-                .string_field("string_val")
-                .string_field("char_val")
-                // Date/Time types
-                .string_field("date_val")
-                .string_field("datetime_val")
-                .string_field("time_val")
-                .long_field("timestamp_val")
-                // Special types
-                .string_field("ipv4_val")
-                .string_field("uuid_val")
-                .string_field("ulong_val")
-                .string_field("decimal_small")
-                .string_field("decimal_large")
-                // Payload
-                .string_field("payload")
-        )
+        avro_schema!(AvroSchemaBuilder::new("AllTypesRecord")
+            // Primitive types
+            .int_field("id")
+            .long_field("long_val")
+            .float_field("float_val")
+            .double_field("double_val")
+            .int_field("bool_val") // boolean stored as int
+            .int_field("int8_val") // int8 stored as int
+            .int_field("int16_val") // int16 stored as int
+            // String types
+            .string_field("string_val")
+            .string_field("char_val")
+            // Date/Time types
+            .string_field("date_val")
+            .string_field("datetime_val")
+            .string_field("time_val")
+            .long_field("timestamp_val")
+            // Special types
+            .string_field("ipv4_val")
+            .string_field("uuid_val")
+            .string_field("ulong_val")
+            .string_field("decimal_small")
+            .string_field("decimal_large")
+            // Payload
+            .string_field("payload"))
     }
 
     fn type_properties() -> std::collections::HashMap<String, Vec<String>> {
         TypePropertiesBuilder::new()
             // Primary key (also shard key by Kinetica requirement)
-            .column("id", KineticaColumnProperties::new().primary_key().shard_key())
+            .column(
+                "id",
+                KineticaColumnProperties::new().primary_key().shard_key(),
+            )
             // Primitive type properties
             .column("bool_val", KineticaColumnProperties::new().boolean())
             .column("int8_val", KineticaColumnProperties::new().int8())
@@ -222,7 +226,10 @@ async fn main() -> Result<(), KineticaError> {
     println!(" Bulk Insert - All Sharded Data Types");
     println!("==============================================\n");
     println!("Configuration:");
-    println!("  Kinetica URL:    {}", urls.first().unwrap_or(&String::new()));
+    println!(
+        "  Kinetica URL:    {}",
+        urls.first().unwrap_or(&String::new())
+    );
     println!("  Table:           {table}");
     println!("  Total Records:   {total_records}");
     println!("  Threads:         {num_threads}");
@@ -236,44 +243,48 @@ async fn main() -> Result<(), KineticaError> {
     println!("Setting up schema and table...");
 
     let drop_schema_sql = format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE");
-    let _ = kinetica.execute_sql_raw(&ExecuteSqlRequest {
-        statement: drop_schema_sql,
-        offset: 0,
-        limit: -9999,
-        encoding: "json".to_string(),
-        ..Default::default()
-    }).await;
+    let _ = kinetica
+        .execute_sql_raw(&ExecuteSqlRequest {
+            statement: drop_schema_sql,
+            offset: 0,
+            limit: -9999,
+            encoding: "json".to_string(),
+            ..Default::default()
+        })
+        .await;
 
-    let _ = kinetica.create_schema_raw(&CreateSchemaRequest {
-        schema_name: schema_name.to_string(),
-        options: HashMap::new(),
-    }).await;
+    let _ = kinetica
+        .create_schema_raw(&CreateSchemaRequest {
+            schema_name: schema_name.to_string(),
+            options: HashMap::new(),
+        })
+        .await;
 
-    let type_res = kinetica.create_type_raw(&CreateTypeRequest {
-        type_definition: AllTypesRecord::default().avro_schema().to_string(),
-        label: "all_types_record".into(),
-        properties: AllTypesRecord::type_properties(),
-        ..Default::default()
-    }).await?;
+    let type_res = kinetica
+        .create_type_raw(&CreateTypeRequest {
+            type_definition: AllTypesRecord::default().avro_schema().to_string(),
+            label: "all_types_record".into(),
+            properties: AllTypesRecord::type_properties(),
+            ..Default::default()
+        })
+        .await?;
 
     let type_id = type_res.type_id;
 
-    kinetica.create_table_raw(&CreateTableRequest {
-        table_name: table.clone(),
-        type_id: type_id.clone(),
-        options: HashMap::new()
-    }).await?;
+    kinetica
+        .create_table_raw(&CreateTableRequest {
+            table_name: table.clone(),
+            type_id: type_id.clone(),
+            options: HashMap::new(),
+        })
+        .await?;
 
     println!("  Type ID: {type_id}");
     println!("  Table created successfully\n");
 
     // Create bulk inserter - routing is handled internally
-    let inserter = BulkInserter::new(
-        kinetica.clone(),
-        table.clone(),
-        batch_size,
-        num_workers,
-    ).await?;
+    let inserter =
+        BulkInserter::new(kinetica.clone(), table.clone(), batch_size, num_workers).await?;
 
     // Progress tracking
     let global_count = Arc::new(AtomicI64::new(0));
@@ -348,21 +359,29 @@ async fn main() -> Result<(), KineticaError> {
 
     // Verify with SQL
     let count_sql = format!("SELECT COUNT(*) FROM {table}");
-    let count_result = kinetica.execute_sql_raw(&ExecuteSqlRequest {
-        statement: count_sql,
-        offset: 0,
-        limit: 1,
-        encoding: "json".to_string(),
-        ..Default::default()
-    }).await?;
+    let count_result = kinetica
+        .execute_sql_raw(&ExecuteSqlRequest {
+            statement: count_sql,
+            offset: 0,
+            limit: 1,
+            encoding: "json".to_string(),
+            ..Default::default()
+        })
+        .await?;
 
     println!();
     println!("==============================================");
     println!(" BULK INSERT COMPLETE");
     println!("==============================================");
     println!("Total Records Inserted: {final_count}");
-    println!("Table Row Count:        {:?}", count_result.total_number_of_records);
-    println!("Time Elapsed:           {:.2} seconds", duration.as_secs_f64());
+    println!(
+        "Table Row Count:        {:?}",
+        count_result.total_number_of_records
+    );
+    println!(
+        "Time Elapsed:           {:.2} seconds",
+        duration.as_secs_f64()
+    );
     println!("Throughput:             {throughput:.2} rec/s");
     println!("==============================================\n");
 

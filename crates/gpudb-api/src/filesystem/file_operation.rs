@@ -7,13 +7,13 @@
 
 #![allow(dead_code)]
 
+use log::{debug, error};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use log::{debug, error};
 
-use crate::KineticaError;
-use super::{KIFS_PATH_SEPARATOR, KifsFileHandlerOptions};
 use super::types::{OpMode, OperationResult};
+use super::{KifsFileHandlerOptions, KIFS_PATH_SEPARATOR};
+use crate::KineticaError;
 
 /// Information about a batch of files ready for full file upload.
 #[derive(Debug, Clone, Default)]
@@ -69,7 +69,8 @@ impl FullFileBatcher {
             }
             None => {
                 self.index.insert(local_path.to_string(), self.files.len());
-                self.files.push((local_path.to_string(), remote_path.to_string(), file_size));
+                self.files
+                    .push((local_path.to_string(), remote_path.to_string(), file_size));
             }
         }
     }
@@ -157,7 +158,12 @@ impl ParsedFileName {
     /// the platform's separator and the name. A bare name is therefore
     /// `./<name>`.
     pub fn file_path(&self) -> String {
-        format!("{}{}{}", self.base_dir, std::path::MAIN_SEPARATOR, self.pattern)
+        format!(
+            "{}{}{}",
+            self.base_dir,
+            std::path::MAIN_SEPARATOR,
+            self.pattern
+        )
     }
 }
 
@@ -185,7 +191,10 @@ pub(crate) fn literal_exists(path: &str) -> bool {
 
 /// Whether two local paths name the same file, however each is written.
 pub(crate) fn is_same_local_file(one: &str, other: &str) -> bool {
-    match (normalize_absolute(Path::new(one)), normalize_absolute(Path::new(other))) {
+    match (
+        normalize_absolute(Path::new(one)),
+        normalize_absolute(Path::new(other)),
+    ) {
         (Ok(one), Ok(other)) => one == other,
         _ => one == other,
     }
@@ -275,8 +284,14 @@ pub fn parse_file_name(raw_path: &str) -> ParsedFileName {
         }
     } else {
         // Standard path without glob characters
-        let parent = path.parent().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| ".".to_string());
-        let file_name = path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+        let parent = path
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| ".".to_string());
+        let file_name = path
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string())
+            .unwrap_or_default();
 
         let root = path
             .components()
@@ -294,7 +309,11 @@ pub fn parse_file_name(raw_path: &str) -> ParsedFileName {
 
         ParsedFileName {
             root,
-            base_dir: if parent.is_empty() { ".".to_string() } else { parent },
+            base_dir: if parent.is_empty() {
+                ".".to_string()
+            } else {
+                parent
+            },
             pattern: file_name,
         }
     }
@@ -509,7 +528,12 @@ fn compile_glob(glob: &str) -> Result<regex::Regex, String> {
 ///
 /// Each directory's entries are sorted by name so that the upload order, and
 /// the batches built from it, do not vary from run to run.
-fn walk_files(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) -> Result<(), SearchError> {
+fn walk_files(
+    dir: &Path,
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), SearchError> {
     let listing_failed = |e: std::io::Error| {
         if depth == 1 {
             SearchError::StartDirUnreadable(e)
@@ -531,7 +555,9 @@ fn walk_files(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>
     for entry in entries {
         let path = entry.path();
 
-        let is_dir_following_links = std::fs::metadata(&path).map(|m| m.is_dir()).unwrap_or(false);
+        let is_dir_following_links = std::fs::metadata(&path)
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
         if !is_dir_following_links {
             out.push(path.clone());
         }
@@ -623,7 +649,12 @@ pub fn search_local_directories(
     // Match the full path, or just the file name, depending on the pattern
     let match_full_path = pattern.contains(std::path::MAIN_SEPARATOR) || pattern.contains('/');
     let glob_pattern = if match_full_path {
-        let full = format!("{}{}{}", start_path.display(), std::path::MAIN_SEPARATOR, pattern);
+        let full = format!(
+            "{}{}{}",
+            start_path.display(),
+            std::path::MAIN_SEPARATOR,
+            pattern
+        );
         // On Windows the path's backslashes would read as glob escapes, so
         // they are doubled.
         if cfg!(windows) {
@@ -635,7 +666,10 @@ pub fn search_local_directories(
         pattern.to_string()
     };
 
-    debug!("Searching {} with pattern: {glob_pattern}", start_path.display());
+    debug!(
+        "Searching {} with pattern: {glob_pattern}",
+        start_path.display()
+    );
 
     let matcher = compile_glob(&glob_pattern).map_err(|e| {
         SearchError::Failed(KineticaError::Config(format!(
@@ -644,7 +678,11 @@ pub fn search_local_directories(
     })?;
 
     // Max depth depends on recursive flag or if pattern contains **
-    let max_depth = if recursive || pattern.contains("**") { usize::MAX } else { 1 };
+    let max_depth = if recursive || pattern.contains("**") {
+        usize::MAX
+    } else {
+        1
+    };
 
     // An unreadable directory is reported rather than skipped; see
     // `SearchError` for how the upload treats each case.
@@ -656,7 +694,10 @@ pub fn search_local_directories(
         let matched = if match_full_path {
             matcher.is_match(&path.to_string_lossy())
         } else {
-            let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy())
+                .unwrap_or_default();
             matcher.is_match(&name)
         };
         if !matched {
@@ -667,7 +708,11 @@ pub fn search_local_directories(
         let relative = path
             .strip_prefix(&start_path)
             .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
+            .unwrap_or_else(|_| {
+                path.file_name()
+                    .map(|f| f.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            });
 
         // Convert path separators to KIFS format
         let remote_relative = relative.replace(std::path::MAIN_SEPARATOR_STR, KIFS_PATH_SEPARATOR);
@@ -752,16 +797,28 @@ pub fn kifs_file_name(kifs_path: &str) -> &str {
 pub(crate) fn download_relative_path(requested: &str, kifs_name: &str) -> Result<String, String> {
     let requested = requested.trim_end_matches(KIFS_PATH_SEPARATOR);
     let below = |base: &str| {
-        kifs_name.strip_prefix(base).and_then(|rest| rest.strip_prefix(KIFS_PATH_SEPARATOR)).filter(|r| !r.is_empty())
+        kifs_name
+            .strip_prefix(base)
+            .and_then(|rest| rest.strip_prefix(KIFS_PATH_SEPARATOR))
+            .filter(|r| !r.is_empty())
     };
     let relative = (kifs_name != requested)
         .then(|| below(requested))
         .flatten()
-        .or_else(|| requested.rsplit_once(KIFS_PATH_SEPARATOR).and_then(|(holder, _)| below(holder)))
+        .or_else(|| {
+            requested
+                .rsplit_once(KIFS_PATH_SEPARATOR)
+                .and_then(|(holder, _)| below(holder))
+        })
         .unwrap_or_else(|| kifs_file_name(kifs_name));
-    let components: Vec<&str> = relative.split(KIFS_PATH_SEPARATOR).filter(|c| !c.is_empty() && *c != ".").collect();
+    let components: Vec<&str> = relative
+        .split(KIFS_PATH_SEPARATOR)
+        .filter(|c| !c.is_empty() && *c != ".")
+        .collect();
     if components.is_empty() || components.contains(&"..") {
-        return Err(format!("KiFS file <{kifs_name}> would be saved outside the local directory"));
+        return Err(format!(
+            "KiFS file <{kifs_name}> would be saved outside the local directory"
+        ));
     }
     Ok(components.join(KIFS_PATH_SEPARATOR))
 }
@@ -772,7 +829,9 @@ pub(crate) fn download_relative_path(requested: &str, kifs_name: &str) -> Result
 pub(crate) fn io_error_message(path: &str, error: &std::io::Error) -> String {
     use std::io::ErrorKind;
     match error.kind() {
-        ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::AlreadyExists => path.to_string(),
+        ErrorKind::NotFound | ErrorKind::PermissionDenied | ErrorKind::AlreadyExists => {
+            path.to_string()
+        }
         _ => {
             let text = error.to_string();
             match text.find(" (os error ") {
@@ -969,7 +1028,9 @@ mod local_file_tests {
     use super::*;
 
     fn options(split: i64) -> KifsFileHandlerOptions {
-        KifsFileHandlerOptions::new().with_file_size_to_split(split).unwrap()
+        KifsFileHandlerOptions::new()
+            .with_file_size_to_split(split)
+            .unwrap()
     }
 
     fn batch_locals(batch: &FileBatch) -> Vec<&str> {
@@ -1052,7 +1113,10 @@ mod local_file_tests {
         let batch = manager.nth_batch(0).unwrap();
         assert_eq!(
             batch.files,
-            vec![("a".to_string(), "dir/a2".to_string()), ("b".to_string(), "dir/b".to_string())]
+            vec![
+                ("a".to_string(), "dir/a2".to_string()),
+                ("b".to_string(), "dir/b".to_string())
+            ]
         );
         assert_eq!(batch.total_size, 3);
     }
@@ -1115,7 +1179,9 @@ mod local_file_tests {
 
     fn glob_matches(glob: &str, s: &str) -> bool {
         let pattern = nio_glob_to_regex(glob, false).expect("valid glob");
-        regex::Regex::new(&pattern).expect("valid regex").is_match(s)
+        regex::Regex::new(&pattern)
+            .expect("valid regex")
+            .is_match(s)
     }
 
     /// The regexes some patterns translate to, on Unix.
@@ -1124,8 +1190,14 @@ mod local_file_tests {
         assert_eq!(nio_glob_to_regex("*.csv", false).unwrap(), "^[^/]*\\.csv$");
         assert_eq!(nio_glob_to_regex("**/x", false).unwrap(), "^.*/x$");
         assert_eq!(nio_glob_to_regex("a?c", false).unwrap(), "^a[^/]c$");
-        assert_eq!(nio_glob_to_regex("*.{csv,json}", false).unwrap(), "^[^/]*\\.(?:(?:csv)|(?:json))$");
-        assert_eq!(nio_glob_to_regex("[!a-c]", false).unwrap(), "^[[^/]&&[^a-c]]$");
+        assert_eq!(
+            nio_glob_to_regex("*.{csv,json}", false).unwrap(),
+            "^[^/]*\\.(?:(?:csv)|(?:json))$"
+        );
+        assert_eq!(
+            nio_glob_to_regex("[!a-c]", false).unwrap(),
+            "^[[^/]&&[^a-c]]$"
+        );
         assert_eq!(nio_glob_to_regex("a\\*b", false).unwrap(), "^a\\*b$");
     }
 
@@ -1161,7 +1233,10 @@ mod local_file_tests {
     #[test]
     fn invalid_globs_are_rejected() {
         for glob in ["{a,{b,c}}", "{a,b", "[ab", "a\\", "[a/b]", "[z-a]", "[a--]"] {
-            assert!(nio_glob_to_regex(glob, false).is_err(), "{glob} should be rejected");
+            assert!(
+                nio_glob_to_regex(glob, false).is_err(),
+                "{glob} should be rejected"
+            );
         }
     }
 
@@ -1173,11 +1248,7 @@ mod local_file_tests {
 
     // ---- directory search ----
 
-    fn search(
-        dir: &TempDir,
-        pattern: &str,
-        recursive: bool,
-    ) -> (Vec<String>, Vec<String>) {
+    fn search(dir: &TempDir, pattern: &str, recursive: bool) -> (Vec<String>, Vec<String>) {
         search_local_directories(&dir.str(), pattern, "kdir", recursive).expect("search")
     }
 
@@ -1197,7 +1268,10 @@ mod local_file_tests {
     fn a_name_pattern_matches_top_level_files_only_when_not_recursive() {
         let dir = fixture();
         let (_, remotes) = search(&dir, "*.csv", false);
-        assert_eq!(remotes, vec!["kdir/.hidden.csv", "kdir/a.csv", "kdir/b.csv"]);
+        assert_eq!(
+            remotes,
+            vec!["kdir/.hidden.csv", "kdir/a.csv", "kdir/b.csv"]
+        );
     }
 
     #[test]
@@ -1235,7 +1309,11 @@ mod local_file_tests {
         let (_, remotes) = search(&dir, "**/*.csv", false);
         assert_eq!(
             remotes,
-            vec!["kdir/other/sub/f.csv", "kdir/sub/d.csv", "kdir/sub/deeper/e.csv"]
+            vec![
+                "kdir/other/sub/f.csv",
+                "kdir/sub/d.csv",
+                "kdir/sub/deeper/e.csv"
+            ]
         );
     }
 
@@ -1287,7 +1365,10 @@ mod local_file_tests {
         let dir = fixture();
         let relative = format!("{}/sub/..", dir.str());
         let (locals, _) = search_local_directories(&relative, "a.csv", "kdir", false).unwrap();
-        assert_eq!(locals, vec![dir.path().join("a.csv").to_string_lossy().to_string()]);
+        assert_eq!(
+            locals,
+            vec![dir.path().join("a.csv").to_string_lossy().to_string()]
+        );
     }
 
     #[test]
@@ -1302,11 +1383,18 @@ mod local_file_tests {
     fn links_to_directories_are_not_followed_or_reported() {
         let dir = fixture();
         std::os::unix::fs::symlink(dir.path().join("sub"), dir.path().join("link_to_sub")).unwrap();
-        std::os::unix::fs::symlink(dir.path().join("a.csv"), dir.path().join("link_to_a.csv")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("a.csv"), dir.path().join("link_to_a.csv"))
+            .unwrap();
 
         let (_, remotes) = search(&dir, "*.csv", true);
-        assert!(remotes.contains(&"kdir/link_to_a.csv".to_string()), "{remotes:?}");
-        assert!(!remotes.iter().any(|r| r.contains("link_to_sub")), "{remotes:?}");
+        assert!(
+            remotes.contains(&"kdir/link_to_a.csv".to_string()),
+            "{remotes:?}"
+        );
+        assert!(
+            !remotes.iter().any(|r| r.contains("link_to_sub")),
+            "{remotes:?}"
+        );
     }
 
     // A start directory reached through a link is searched as the
@@ -1321,11 +1409,21 @@ mod local_file_tests {
         let link = link.to_string_lossy().to_string();
 
         let (locals, remotes) = search_local_directories(&link, "*.csv", "kdir", false).unwrap();
-        assert_eq!(locals, [format!("{link}/.hidden.csv"), format!("{link}/a.csv"), format!("{link}/b.csv")]);
+        assert_eq!(
+            locals,
+            [
+                format!("{link}/.hidden.csv"),
+                format!("{link}/a.csv"),
+                format!("{link}/b.csv")
+            ]
+        );
         assert_eq!(remotes, ["kdir/.hidden.csv", "kdir/a.csv", "kdir/b.csv"]);
 
         let (_, remotes) = search_local_directories(&link, "*.csv", "kdir", true).unwrap();
-        assert!(remotes.contains(&"kdir/sub/deeper/e.csv".to_string()), "{remotes:?}");
+        assert!(
+            remotes.contains(&"kdir/sub/deeper/e.csv".to_string()),
+            "{remotes:?}"
+        );
     }
 
     // A file given without a pattern is named by its base directory, the
@@ -1334,8 +1432,14 @@ mod local_file_tests {
     fn a_file_named_without_a_pattern_is_in_the_current_directory() {
         let sep = std::path::MAIN_SEPARATOR;
         assert_eq!(parse_file_name("a.csv").file_path(), format!(".{sep}a.csv"));
-        assert_eq!(parse_file_name("/data/a.csv").file_path(), format!("/data{sep}a.csv"));
-        assert_eq!(parse_file_name("rel/a.csv").file_path(), format!("rel{sep}a.csv"));
+        assert_eq!(
+            parse_file_name("/data/a.csv").file_path(),
+            format!("/data{sep}a.csv")
+        );
+        assert_eq!(
+            parse_file_name("rel/a.csv").file_path(),
+            format!("rel{sep}a.csv")
+        );
     }
 
     // ---- sizes and names ----
@@ -1351,11 +1455,18 @@ mod local_file_tests {
             .iter()
             .map(|p| p.to_string_lossy().to_string())
             .collect();
-        let remotes = vec!["k/small.csv".to_string(), "k/gone.csv".to_string(), "k/big.csv".to_string()];
+        let remotes = vec![
+            "k/small.csv".to_string(),
+            "k/gone.csv".to_string(),
+            "k/big.csv".to_string(),
+        ];
 
         let (manager, multipart) = categorize_files_by_size(&locals, &remotes, &options(10));
         assert_eq!(manager.number_of_batches(), 1);
-        assert_eq!(manager.nth_batch(0).unwrap().files, vec![(locals[0].clone(), remotes[0].clone())]);
+        assert_eq!(
+            manager.nth_batch(0).unwrap().files,
+            vec![(locals[0].clone(), remotes[0].clone())]
+        );
         assert_eq!(multipart, vec![(locals[2].clone(), remotes[2].clone())]);
     }
 
@@ -1374,7 +1485,11 @@ mod local_file_tests {
             ("other", "dir/x.csv", "x.csv"),
             ("dir", "dir/./a.csv", "a.csv"),
         ] {
-            assert_eq!(download_relative_path(requested, name).as_deref(), Ok(local), "{requested} {name}");
+            assert_eq!(
+                download_relative_path(requested, name).as_deref(),
+                Ok(local),
+                "{requested} {name}"
+            );
         }
         assert!(download_relative_path("dir", "dir/../../etc/x").is_err());
         assert!(download_relative_path("dir", "dir/a/../../x").is_err());
@@ -1391,7 +1506,10 @@ mod local_file_tests {
     fn normalize_absolute_removes_dot_components() {
         let base = std::env::temp_dir();
         let messy = base.join("a").join(".").join("b").join("..").join("c");
-        assert_eq!(normalize_absolute(&messy).unwrap(), base.join("a").join("c"));
+        assert_eq!(
+            normalize_absolute(&messy).unwrap(),
+            base.join("a").join("c")
+        );
         assert!(normalize_absolute(Path::new("rel")).unwrap().is_absolute());
     }
 }

@@ -16,7 +16,7 @@
 
 use gpudb_examples::common;
 
-use gpudb_api::{Kinetica, ExecuteSqlRequest};
+use gpudb_api::{ExecuteSqlRequest, Kinetica};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -38,23 +38,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Drop schema if exists (CASCADE drops all tables)
     let drop_schema_sql = format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE");
-    let _ = kinetica.execute_sql_raw(&ExecuteSqlRequest {
-        statement: drop_schema_sql,
-        offset: 0,
-        limit: -9999,
-        encoding: "json".to_string(),
-        ..Default::default()
-    }).await;
+    let _ = kinetica
+        .execute_sql_raw(&ExecuteSqlRequest {
+            statement: drop_schema_sql,
+            offset: 0,
+            limit: -9999,
+            encoding: "json".to_string(),
+            ..Default::default()
+        })
+        .await;
 
     // Create fresh schema
     let create_schema_sql = format!("CREATE SCHEMA {schema_name}");
-    kinetica.execute_sql_raw(&ExecuteSqlRequest {
-        statement: create_schema_sql,
-        offset: 0,
-        limit: -9999,
-        encoding: "json".to_string(),
-        ..Default::default()
-    }).await?;
+    kinetica
+        .execute_sql_raw(&ExecuteSqlRequest {
+            statement: create_schema_sql,
+            offset: 0,
+            limit: -9999,
+            encoding: "json".to_string(),
+            ..Default::default()
+        })
+        .await?;
     println!("  ✓ Schema '{schema_name}' created\n");
 
     // ========================================
@@ -155,7 +159,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             [8, "Lisa", "Wilson", "Engineering", 105000.0, 1627776000000],
             [9, "James", "Moore", "Marketing", 81000.0, 1630454400000],
             [10, "Anna", "Taylor", "Sales", 90000.0, 1633046400000]
-        ]"#.to_string(),
+        ]"#
+        .to_string(),
     );
 
     let insert_batch_req = ExecuteSqlRequest {
@@ -226,7 +231,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let select_req = ExecuteSqlRequest {
         statement: select_all_sql,
         offset: 0,
-        limit: -9999,  // Get all records (up to server max)
+        limit: -9999, // Get all records (up to server max)
         encoding: "json".to_string(),
         request_schema_str: String::new(),
         data: vec![],
@@ -242,7 +247,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Parse and display JSON response
             if !response.json_encoded_response.is_empty() {
                 println!("\n  Records (JSON):");
-                if let Ok(records) = serde_json::from_str::<serde_json::Value>(&response.json_encoded_response) {
+                if let Ok(records) =
+                    serde_json::from_str::<serde_json::Value>(&response.json_encoded_response)
+                {
                     println!("{}", serde_json::to_string_pretty(&records)?);
                 }
             }
@@ -281,7 +288,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if !response.json_encoded_response.is_empty() {
                 println!("\n  Engineering Employees:");
-                if let Ok(records) = serde_json::from_str::<serde_json::Value>(&response.json_encoded_response) {
+                if let Ok(records) =
+                    serde_json::from_str::<serde_json::Value>(&response.json_encoded_response)
+                {
                     println!("{}", serde_json::to_string_pretty(&records)?);
                 }
             }
@@ -324,7 +333,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             if !response.json_encoded_response.is_empty() {
                 println!("\n  Department Statistics:");
-                if let Ok(records) = serde_json::from_str::<serde_json::Value>(&response.json_encoded_response) {
+                if let Ok(records) =
+                    serde_json::from_str::<serde_json::Value>(&response.json_encoded_response)
+                {
                     println!("{}", serde_json::to_string_pretty(&records)?);
                 }
             }
@@ -365,13 +376,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         match kinetica.execute_sql_raw(&paging_req).await {
             Ok(response) => {
                 if !response.json_encoded_response.is_empty() {
-                    if let Ok(records) = serde_json::from_str::<serde_json::Value>(&response.json_encoded_response) {
+                    if let Ok(records) =
+                        serde_json::from_str::<serde_json::Value>(&response.json_encoded_response)
+                    {
                         println!("{}", serde_json::to_string_pretty(&records)?);
                     }
                 }
 
                 println!("  Records on this page: {}", response.count_affected);
-                println!("  Total records available: {}", response.total_number_of_records);
+                println!(
+                    "  Total records available: {}",
+                    response.total_number_of_records
+                );
                 println!("  Has more records: {}", response.has_more_records);
 
                 if !response.has_more_records {
@@ -406,14 +422,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     paging_table_options.insert("paging_table".to_string(), paging_table_name.clone());
     paging_table_options.insert("paging_table_ttl".to_string(), "300".to_string()); // 5 minutes TTL
 
-    let paging_table_sql = format!(
-        "SELECT * FROM {table_name} ORDER BY employee_id"
-    );
+    let paging_table_sql = format!("SELECT * FROM {table_name} ORDER BY employee_id");
 
     let paging_table_req = ExecuteSqlRequest {
         statement: paging_table_sql,
         offset: 0,
-        limit: 5,  // First 5 records
+        limit: 5, // First 5 records
         encoding: "json".to_string(),
         request_schema_str: String::new(),
         data: vec![],
@@ -447,9 +461,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ========================================
     println!("\nPart 10: Updating records with SQL...");
 
-    let update_sql = format!(
-        "UPDATE {table_name} SET salary = salary * 1.10 WHERE department = 'Engineering'"
-    );
+    let update_sql =
+        format!("UPDATE {table_name} SET salary = salary * 1.10 WHERE department = 'Engineering'");
 
     let update_req = ExecuteSqlRequest {
         statement: update_sql,
@@ -476,9 +489,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // ========================================
     println!("\nPart 11: Deleting records with SQL...");
 
-    let delete_sql = format!(
-        "DELETE FROM {table_name} WHERE employee_id > 8"
-    );
+    let delete_sql = format!("DELETE FROM {table_name} WHERE employee_id > 8");
 
     let delete_req = ExecuteSqlRequest {
         statement: delete_sql,

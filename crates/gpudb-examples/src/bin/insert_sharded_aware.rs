@@ -25,27 +25,30 @@
 use gpudb_examples::common;
 
 use gpudb_api::{
-    avro_schema, AvroSchemaBuilder, KineticaColumnProperties,
-    Kinetica, BulkInserter, ShardKeyExtractor, ShardKeyValue, ShardKeyValues, KineticaRecord, KineticaError, TypePropertiesBuilder,
-    CreateTableRequest, CreateTypeRequest, ExecuteSqlRequest, CreateSchemaRequest,
+    avro_schema, AvroSchemaBuilder, BulkInserter, CreateSchemaRequest, CreateTableRequest,
+    CreateTypeRequest, ExecuteSqlRequest, Kinetica, KineticaColumnProperties, KineticaError,
+    KineticaRecord, ShardKeyExtractor, ShardKeyValue, ShardKeyValues, TypePropertiesBuilder,
 };
 use smallvec::smallvec;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::collections::HashMap;
 use std::env;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
 use tokio::sync::Barrier;
 
 fn env_or_default<T: std::str::FromStr>(name: &str, default: T) -> T {
-    env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 /// Record type with composite shard key (id + region)
 #[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
 struct ShardedRecord {
     pub id: i32,
-    pub region: String,      // Part of composite shard key
-    pub category: String,    // Part of composite shard key
+    pub region: String,   // Part of composite shard key
+    pub category: String, // Part of composite shard key
     pub value: f64,
     pub timestamp: i64,
     pub payload: String,
@@ -65,23 +68,36 @@ impl ShardKeyExtractor for ShardedRecord {
 
 impl KineticaRecord for ShardedRecord {
     fn avro_schema(&self) -> &'static str {
-        avro_schema!(
-            AvroSchemaBuilder::new("ShardedRecord")
-                .int_field("id")
-                .string_field("region")
-                .string_field("category")
-                .double_field("value")
-                .long_field("timestamp")
-                .string_field("payload")
-        )
+        avro_schema!(AvroSchemaBuilder::new("ShardedRecord")
+            .int_field("id")
+            .string_field("region")
+            .string_field("category")
+            .double_field("value")
+            .long_field("timestamp")
+            .string_field("payload"))
     }
 
     fn type_properties() -> std::collections::HashMap<String, Vec<String>> {
         TypePropertiesBuilder::new()
             // Composite primary key (must include shard key columns)
-            .column("id", KineticaColumnProperties::new().primary_key().shard_key())
-            .column("region", KineticaColumnProperties::new().char_n(32).primary_key().shard_key())
-            .column("category", KineticaColumnProperties::new().char_n(32).primary_key().shard_key())
+            .column(
+                "id",
+                KineticaColumnProperties::new().primary_key().shard_key(),
+            )
+            .column(
+                "region",
+                KineticaColumnProperties::new()
+                    .char_n(32)
+                    .primary_key()
+                    .shard_key(),
+            )
+            .column(
+                "category",
+                KineticaColumnProperties::new()
+                    .char_n(32)
+                    .primary_key()
+                    .shard_key(),
+            )
             .column("timestamp", KineticaColumnProperties::new().timestamp())
             .column("payload", KineticaColumnProperties::new().char_n(64))
             .build()
@@ -93,8 +109,24 @@ fn generate_record(idx: usize, thread_id: usize, records_per_thread: usize) -> S
     let id = (thread_id * records_per_thread + idx) as i32;
 
     // Create varied region and category values for distribution testing
-    let regions = ["us-east", "us-west", "eu-west", "eu-central", "ap-south", "ap-east"];
-    let categories = ["electronics", "clothing", "food", "home", "sports", "toys", "books", "auto"];
+    let regions = [
+        "us-east",
+        "us-west",
+        "eu-west",
+        "eu-central",
+        "ap-south",
+        "ap-east",
+    ];
+    let categories = [
+        "electronics",
+        "clothing",
+        "food",
+        "home",
+        "sports",
+        "toys",
+        "books",
+        "auto",
+    ];
 
     ShardedRecord {
         id,
@@ -125,7 +157,10 @@ async fn main() -> Result<(), KineticaError> {
     println!(" Shard-Aware Bulk Insert - Composite Shard Key");
     println!("==============================================\n");
     println!("Configuration:");
-    println!("  Kinetica URL:    {}", urls.first().unwrap_or(&String::new()));
+    println!(
+        "  Kinetica URL:    {}",
+        urls.first().unwrap_or(&String::new())
+    );
     println!("  Table:           {table}");
     println!("  Total Records:   {total_records}");
     println!("  Threads:         {num_threads}");
@@ -139,33 +174,41 @@ async fn main() -> Result<(), KineticaError> {
     println!("Setting up schema and table...");
 
     let drop_schema_sql = format!("DROP SCHEMA IF EXISTS {schema_name} CASCADE");
-    let _ = kinetica.execute_sql_raw(&ExecuteSqlRequest {
-        statement: drop_schema_sql,
-        offset: 0,
-        limit: -9999,
-        encoding: "json".to_string(),
-        ..Default::default()
-    }).await;
+    let _ = kinetica
+        .execute_sql_raw(&ExecuteSqlRequest {
+            statement: drop_schema_sql,
+            offset: 0,
+            limit: -9999,
+            encoding: "json".to_string(),
+            ..Default::default()
+        })
+        .await;
 
-    let _ = kinetica.create_schema_raw(&CreateSchemaRequest {
-        schema_name: schema_name.to_string(),
-        options: HashMap::new(),
-    }).await;
+    let _ = kinetica
+        .create_schema_raw(&CreateSchemaRequest {
+            schema_name: schema_name.to_string(),
+            options: HashMap::new(),
+        })
+        .await;
 
-    let type_res = kinetica.create_type_raw(&CreateTypeRequest {
-        type_definition: ShardedRecord::default().avro_schema().to_string(),
-        label: "sharded_record".into(),
-        properties: ShardedRecord::type_properties(),
-        ..Default::default()
-    }).await?;
+    let type_res = kinetica
+        .create_type_raw(&CreateTypeRequest {
+            type_definition: ShardedRecord::default().avro_schema().to_string(),
+            label: "sharded_record".into(),
+            properties: ShardedRecord::type_properties(),
+            ..Default::default()
+        })
+        .await?;
 
     let type_id = type_res.type_id;
 
-    kinetica.create_table_raw(&CreateTableRequest {
-        table_name: table.clone(),
-        type_id: type_id.clone(),
-        options: HashMap::new()
-    }).await?;
+    kinetica
+        .create_table_raw(&CreateTableRequest {
+            table_name: table.clone(),
+            type_id: type_id.clone(),
+            options: HashMap::new(),
+        })
+        .await?;
 
     println!("  Type ID: {type_id}");
     println!("  Table created with composite shard key: (id, region, category)");
@@ -174,16 +217,15 @@ async fn main() -> Result<(), KineticaError> {
     // Create shard-aware bulk inserter
     // This will fetch routing table and table schema automatically
     println!("Creating shard-aware bulk inserter...\n");
-    let inserter = BulkInserter::new(
-        kinetica.clone(),
-        table.clone(),
-        batch_size,
-        num_workers,
-    ).await?;
+    let inserter =
+        BulkInserter::new(kinetica.clone(), table.clone(), batch_size, num_workers).await?;
 
     println!("Shard Configuration:");
     println!("  Shard columns: {:?}", inserter.shard_column_names());
-    println!("  Routing table size: {} shards", inserter.routing_table_size());
+    println!(
+        "  Routing table size: {} shards",
+        inserter.routing_table_size()
+    );
     println!();
 
     // Progress tracking
@@ -258,31 +300,42 @@ async fn main() -> Result<(), KineticaError> {
 
     // Verify with SQL
     let count_sql = format!("SELECT COUNT(*) FROM {table}");
-    let count_result = kinetica.execute_sql_raw(&ExecuteSqlRequest {
-        statement: count_sql,
-        offset: 0,
-        limit: 1,
-        encoding: "json".to_string(),
-        ..Default::default()
-    }).await?;
+    let count_result = kinetica
+        .execute_sql_raw(&ExecuteSqlRequest {
+            statement: count_sql,
+            offset: 0,
+            limit: 1,
+            encoding: "json".to_string(),
+            ..Default::default()
+        })
+        .await?;
 
     // Get distribution by region to verify routing
-    let dist_sql = format!("SELECT region, COUNT(*) as cnt FROM {table} GROUP BY region ORDER BY region");
-    let dist_result = kinetica.execute_sql_raw(&ExecuteSqlRequest {
-        statement: dist_sql,
-        offset: 0,
-        limit: 100,
-        encoding: "json".to_string(),
-        ..Default::default()
-    }).await?;
+    let dist_sql =
+        format!("SELECT region, COUNT(*) as cnt FROM {table} GROUP BY region ORDER BY region");
+    let dist_result = kinetica
+        .execute_sql_raw(&ExecuteSqlRequest {
+            statement: dist_sql,
+            offset: 0,
+            limit: 100,
+            encoding: "json".to_string(),
+            ..Default::default()
+        })
+        .await?;
 
     println!();
     println!("==============================================");
     println!(" SHARD-AWARE BULK INSERT COMPLETE");
     println!("==============================================");
     println!("Total Records Inserted: {final_count}");
-    println!("Table Row Count:        {:?}", count_result.total_number_of_records);
-    println!("Time Elapsed:           {:.2} seconds", duration.as_secs_f64());
+    println!(
+        "Table Row Count:        {:?}",
+        count_result.total_number_of_records
+    );
+    println!(
+        "Time Elapsed:           {:.2} seconds",
+        duration.as_secs_f64()
+    );
     println!("Throughput:             {throughput:.2} rec/s");
     println!("==============================================\n");
 
@@ -295,9 +348,14 @@ async fn main() -> Result<(), KineticaError> {
 
     println!("Distribution by Region:");
     if !dist_result.json_encoded_response.is_empty() {
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&dist_result.json_encoded_response) {
+        if let Ok(parsed) =
+            serde_json::from_str::<serde_json::Value>(&dist_result.json_encoded_response)
+        {
             if let Some(records) = parsed.get("data") {
-                println!("{}", serde_json::to_string_pretty(records).unwrap_or_default());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(records).unwrap_or_default()
+                );
             }
         }
     }

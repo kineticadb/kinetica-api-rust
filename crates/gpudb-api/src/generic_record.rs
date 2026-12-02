@@ -64,10 +64,10 @@
 
 use crate::avro_value::AvroValue;
 use crate::{
-    Kinetica, KineticaError, KineticaRecord, ShowTableRequest, ShowTableResponse,
     bulk_inserter_common::{ShardKeyExtractor, ShardKeyValue, ShardKeyValues},
+    Kinetica, KineticaError, KineticaRecord, ShowTableRequest, ShowTableResponse,
 };
-use serde::{Serialize, Serializer, ser::SerializeMap};
+use serde::{ser::SerializeMap, Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -305,7 +305,9 @@ fn decimal_info(properties: &[String]) -> (i32, i32) {
         .and_then(|inner| {
             let (p, s) = inner.split_once(',')?;
             let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
-            (digits(p) && digits(s)).then(|| Some((p.parse().ok()?, s.parse().ok()?))).flatten()
+            (digits(p) && digits(s))
+                .then(|| Some((p.parse().ok()?, s.parse().ok()?)))
+                .flatten()
         })
         .unwrap_or((DEFAULT_DECIMAL_PRECISION, DEFAULT_DECIMAL_SCALE))
 }
@@ -356,10 +358,16 @@ impl Column {
     ///
     /// This cannot fail, so an empty name or property is refused by
     /// [`Type::new`] instead.
-    pub fn with_properties(name: impl Into<String>, column_type: ColumnType, properties: Vec<String>) -> Self {
+    pub fn with_properties(
+        name: impl Into<String>,
+        column_type: ColumnType,
+        properties: Vec<String>,
+    ) -> Self {
         let mut properties = properties;
         if let Some(property) = column_type.property() {
-            let present = properties.iter().any(|p| p == property || (property == "decimal" && p.starts_with("decimal")));
+            let present = properties
+                .iter()
+                .any(|p| p == property || (property == "decimal" && p.starts_with("decimal")));
             if !present {
                 properties.push(property.to_string());
             }
@@ -367,32 +375,58 @@ impl Column {
         let base_type = column_type.base_type();
         let resolved = ColumnType::from_avro_and_properties(base_type.avro_type(), &properties);
         let column_type = match column_type {
-            ColumnType::Array | ColumnType::Vector if resolved == ColumnType::from_avro_and_properties(base_type.avro_type(), &[]) => {
+            ColumnType::Array | ColumnType::Vector
+                if resolved == ColumnType::from_avro_and_properties(base_type.avro_type(), &[]) =>
+            {
                 column_type
             }
             _ => resolved,
         };
         let is_nullable = properties.iter().any(|p| p == "nullable");
-        Self { name: name.into(), base_type, column_type, properties, is_nullable }
+        Self {
+            name: name.into(),
+            base_type,
+            column_type,
+            properties,
+            is_nullable,
+        }
     }
 
     /// A column of the given base (Avro) type and properties, its type
     /// resolved from both.
-    pub fn from_base_type(name: impl Into<String>, base_type: ColumnBaseType, properties: Vec<String>) -> Self {
+    pub fn from_base_type(
+        name: impl Into<String>,
+        base_type: ColumnBaseType,
+        properties: Vec<String>,
+    ) -> Self {
         let base = ColumnType::from_avro_and_properties(base_type.avro_type(), &[]);
         let column_type = ColumnType::resolve(base, &properties);
         let is_nullable = properties.iter().any(|p| p == "nullable");
-        Self { name: name.into(), base_type, column_type, properties, is_nullable }
+        Self {
+            name: name.into(),
+            base_type,
+            column_type,
+            properties,
+            is_nullable,
+        }
     }
 
     /// The precision of a decimal column. 0 for a column of another type.
     pub fn decimal_precision(&self) -> i32 {
-        if self.is_decimal() { decimal_info(&self.properties).0 } else { 0 }
+        if self.is_decimal() {
+            decimal_info(&self.properties).0
+        } else {
+            0
+        }
     }
 
     /// The scale of a decimal column. 0 for a column of another type.
     pub fn decimal_scale(&self) -> i32 {
-        if self.is_decimal() { decimal_info(&self.properties).1 } else { 0 }
+        if self.is_decimal() {
+            decimal_info(&self.properties).1
+        } else {
+            0
+        }
     }
 
     /// Whether this is a decimal column.
@@ -404,7 +438,9 @@ impl Column {
     /// `init_with_now` or `init_with_uuid`.
     pub fn has_default(&self) -> bool {
         self.properties.iter().any(|p| {
-            (p.starts_with("default(") && p.ends_with(')')) || p == "init_with_now" || p == "init_with_uuid"
+            (p.starts_with("default(") && p.ends_with(')'))
+                || p == "init_with_now"
+                || p == "init_with_uuid"
         })
     }
 
@@ -443,7 +479,9 @@ impl Column {
             if close <= open {
                 continue;
             }
-            let end = property[open..close].find(',').map_or(close, |comma| open + comma);
+            let end = property[open..close]
+                .find(',')
+                .map_or(close, |comma| open + comma);
             let element = property[open + 1..end].to_lowercase();
             return match element.as_str() {
                 e if e.starts_with("int") => Ok(Some(ColumnType::Integer)),
@@ -472,7 +510,9 @@ impl Column {
             return -1;
         };
         match (property.find('('), property.rfind(')')) {
-            (Some(open), Some(close)) if close > open => property[open + 1..close].parse().unwrap_or(-1),
+            (Some(open), Some(close)) if close > open => {
+                property[open + 1..close].parse().unwrap_or(-1)
+            }
             _ => -1,
         }
     }
@@ -564,7 +604,9 @@ fn avro_value_text(value: &RecordValue) -> String {
 /// The same name, Avro type and properties, in order.
 impl PartialEq for Column {
     fn eq(&self, other: &Self) -> bool {
-        self.name == other.name && self.base_type == other.base_type && self.properties == other.properties
+        self.name == other.name
+            && self.base_type == other.base_type
+            && self.properties == other.properties
     }
 }
 
@@ -658,11 +700,15 @@ impl Type {
                 return Err(KineticaError::Config("Name must not be empty.".to_string()));
             }
             if column.properties.iter().any(String::is_empty) {
-                return Err(KineticaError::Config("Properties must not be empty.".to_string()));
+                return Err(KineticaError::Config(
+                    "Properties must not be empty.".to_string(),
+                ));
             }
         }
         if columns.is_empty() {
-            return Err(KineticaError::Config("At least one column must be specified.".to_string()));
+            return Err(KineticaError::Config(
+                "At least one column must be specified.".to_string(),
+            ));
         }
 
         let mut column_indices = HashMap::new();
@@ -671,7 +717,10 @@ impl Type {
 
         for (idx, col) in columns.iter().enumerate() {
             if column_indices.insert(col.name.clone(), idx).is_some() {
-                return Err(KineticaError::Config(format!("Duplicate column name {} specified.", col.name)));
+                return Err(KineticaError::Config(format!(
+                    "Duplicate column name {} specified.",
+                    col.name
+                )));
             }
             if col.is_shard_key() {
                 shard_key_indices.push(idx);
@@ -706,7 +755,11 @@ impl Type {
         let schema = record.avro_schema();
         let label = serde_json::from_str::<serde_json::Value>(schema)
             .ok()
-            .and_then(|root| root.get("name").and_then(serde_json::Value::as_str).map(str::to_string))
+            .and_then(|root| {
+                root.get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+            })
             .unwrap_or_default();
         Self::from_type_schema(label, schema, &R::type_properties())
     }
@@ -722,8 +775,8 @@ impl Type {
         properties: &HashMap<String, Vec<String>>,
     ) -> Result<Self, KineticaError> {
         let invalid = |message: String| KineticaError::Config(message);
-        let root: serde_json::Value =
-            serde_json::from_str(type_schema).map_err(|_| invalid("Schema is invalid.".to_string()))?;
+        let root: serde_json::Value = serde_json::from_str(type_schema)
+            .map_err(|_| invalid("Schema is invalid.".to_string()))?;
         if root.get("type").and_then(|t| t.as_str()) != Some("record") {
             return Err(invalid("Schema must be of type record.".to_string()));
         }
@@ -818,31 +871,49 @@ impl Type {
             options: HashMap::new(),
         };
         let resp = kinetica.show_types_raw(&req).await?;
-        let (Some(found_id), Some(label), Some(schema)) =
-            (resp.type_ids.first(), resp.labels.first(), resp.type_schemas.first())
-        else {
-            return Err(KineticaError::Api(format!("Type {type_id} does not exist.")));
+        let (Some(found_id), Some(label), Some(schema)) = (
+            resp.type_ids.first(),
+            resp.labels.first(),
+            resp.type_schemas.first(),
+        ) else {
+            return Err(KineticaError::Api(format!(
+                "Type {type_id} does not exist."
+            )));
         };
         let empty = HashMap::new();
-        let mut record_type = Self::from_type_schema(label.clone(), schema, resp.properties.first().unwrap_or(&empty))?;
+        let mut record_type = Self::from_type_schema(
+            label.clone(),
+            schema,
+            resp.properties.first().unwrap_or(&empty),
+        )?;
         record_type.type_id = Some(found_id.clone());
         Ok(record_type)
     }
 
     /// Builds the type of a table from its `/show/table` response: the table
     /// must exist and have a single type.
-    pub fn from_table_response(table_name: &str, resp: &ShowTableResponse) -> Result<Self, KineticaError> {
+    pub fn from_table_response(
+        table_name: &str,
+        resp: &ShowTableResponse,
+    ) -> Result<Self, KineticaError> {
         let Some(type_id) = resp.type_ids.first() else {
-            return Err(KineticaError::Api(format!("Table {table_name} does not exist.")));
+            return Err(KineticaError::Api(format!(
+                "Table {table_name} does not exist."
+            )));
         };
         if resp.type_ids.iter().any(|t| t != type_id) {
-            return Err(KineticaError::Api(format!("Table {table_name} is not homogeneous.")));
+            return Err(KineticaError::Api(format!(
+                "Table {table_name} is not homogeneous."
+            )));
         }
 
         let empty = HashMap::new();
         let mut record_type = Self::from_type_schema(
             resp.type_labels.first().cloned().unwrap_or_default(),
-            resp.type_schemas.first().map(String::as_str).unwrap_or_default(),
+            resp.type_schemas
+                .first()
+                .map(String::as_str)
+                .unwrap_or_default(),
             resp.properties.first().unwrap_or(&empty),
         )?;
         record_type.type_id = Some(type_id.clone());
@@ -857,9 +928,15 @@ impl Type {
     /// column is named by its header, with `_2`, `_3`, ... added where a header
     /// repeats, and its data type becomes its sub-type property (`geometry` as
     /// `wkt`).
-    pub fn from_dynamic_schema(schema_string: &str, encoded_data: &[u8]) -> Result<Type, KineticaError> {
+    pub fn from_dynamic_schema(
+        schema_string: &str,
+        encoded_data: &[u8],
+    ) -> Result<Type, KineticaError> {
         let (schema, data) = decode_dynamic(schema_string, encoded_data)?;
-        let fields = schema["fields"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let fields = schema["fields"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let field_count = fields.len().saturating_sub(2);
         let api = |message: String| KineticaError::Api(message);
 
@@ -880,10 +957,14 @@ impl Type {
         let record_count = column_len(data.first());
 
         if expressions.len() < field_count {
-            return Err(api("Every field must have a corresponding expression.".to_string()));
+            return Err(api(
+                "Every field must have a corresponding expression.".to_string()
+            ));
         }
         if types.len() < field_count {
-            return Err(api("Every field must have a corresponding type.".to_string()));
+            return Err(api(
+                "Every field must have a corresponding type.".to_string()
+            ));
         }
 
         let mut columns: Vec<Column> = Vec::with_capacity(field_count);
@@ -916,13 +997,15 @@ impl Type {
                 Some("string") => ColumnBaseType::String,
                 _ => {
                     return Err(api(format!(
-                        "Field {field_name} must be of type bytes, double, float, int, long or string."
-                    )))
+                    "Field {field_name} must be of type bytes, double, float, int, long or string."
+                )))
                 }
             };
 
             if column_len(data.get(i)) != record_count {
-                return Err(api("Fields must all have the same number of elements.".to_string()));
+                return Err(api(
+                    "Fields must all have the same number of elements.".to_string()
+                ));
             }
 
             // A header that repeats an earlier column's name takes the first
@@ -943,9 +1026,11 @@ impl Type {
 
             let data_type = types[i].as_str();
             match data_type {
-                "boolean" | "char1" | "char2" | "char4" | "char8" | "char16" | "char32" | "char64"
-                | "char128" | "char256" | "date" | "datetime" | "int8" | "int16" | "ipv4" | "json"
-                | "time" | "timestamp" | "ulong" | "uuid" | "wkt" => column_properties.push(data_type.to_string()),
+                "boolean" | "char1" | "char2" | "char4" | "char8" | "char16" | "char32"
+                | "char64" | "char128" | "char256" | "date" | "datetime" | "int8" | "int16"
+                | "ipv4" | "json" | "time" | "timestamp" | "ulong" | "uuid" | "wkt" => {
+                    column_properties.push(data_type.to_string())
+                }
                 // WKT columns can be reported as "geometry"
                 "geometry" => column_properties.push("wkt".to_string()),
                 _ => {
@@ -974,7 +1059,11 @@ impl Type {
             if definition.len() > 1 {
                 definition.push(',');
             }
-            definition.push_str(&format!("[\"{}\",\"{}\"", column.name, column.base_type().avro_type()));
+            definition.push_str(&format!(
+                "[\"{}\",\"{}\"",
+                column.name,
+                column.base_type().avro_type()
+            ));
             if column.is_nullable() {
                 definition.push_str(",\"nullable\"");
             }
@@ -991,19 +1080,43 @@ impl Type {
     /// `[["id","int","primary_key"],["name","char16","nullable"]]`.
     pub fn full_definition(&self) -> String {
         const TYPE_PROPERTIES: [&str; 20] = [
-            "boolean", "char1", "char2", "char4", "char8", "char16", "char32", "char64", "char128", "char256", "date",
-            "datetime", "int8", "int16", "ipv4", "json", "time", "timestamp", "ulong", "wkt",
+            "boolean",
+            "char1",
+            "char2",
+            "char4",
+            "char8",
+            "char16",
+            "char32",
+            "char64",
+            "char128",
+            "char256",
+            "date",
+            "datetime",
+            "int8",
+            "int16",
+            "ipv4",
+            "json",
+            "time",
+            "timestamp",
+            "ulong",
+            "wkt",
         ];
         let is_type = |p: &str| {
-            TYPE_PROPERTIES.contains(&p) || ["array", "decimal", "vector"].iter().any(|prefix| p.starts_with(prefix))
+            TYPE_PROPERTIES.contains(&p)
+                || ["array", "decimal", "vector"]
+                    .iter()
+                    .any(|prefix| p.starts_with(prefix))
         };
         let mut definition = String::from("[");
         for column in &self.columns {
             if definition.len() > 1 {
                 definition.push(',');
             }
-            let (types, others): (Vec<&String>, Vec<&String>) = column.properties.iter().partition(|p| is_type(p));
-            let column_type = types.last().map_or(column.base_type().avro_type(), |p| p.as_str());
+            let (types, others): (Vec<&String>, Vec<&String>) =
+                column.properties.iter().partition(|p| is_type(p));
+            let column_type = types
+                .last()
+                .map_or(column.base_type().avro_type(), |p| p.as_str());
             definition.push_str(&format!("[\"{}\",\"{column_type}\"", column.name));
             if !others.is_empty() {
                 let others: Vec<&str> = others.iter().map(|p| p.as_str()).collect();
@@ -1037,8 +1150,14 @@ impl Type {
                 properties.insert(column.name.clone(), column.properties.clone());
             }
         }
-        let definition = format!(r#"{{"type":"record","name":"{RECORD_NAME}","fields":[{}]}}"#, fields.join(","));
-        Ok(kinetica.create_type(definition, self.label.clone(), properties).await?.type_id)
+        let definition = format!(
+            r#"{{"type":"record","name":"{RECORD_NAME}","fields":[{}]}}"#,
+            fields.join(",")
+        );
+        Ok(kinetica
+            .create_type(definition, self.label.clone(), properties)
+            .await?
+            .type_id)
     }
 
     /// Builds the type's Avro schema: a record named `type_name`, with one
@@ -1068,8 +1187,14 @@ impl Type {
 
             let mut n = 1;
             let field_name = loop {
-                let candidate = if n > 1 { format!("{sanitized}_{n}") } else { sanitized.clone() };
-                let own = column_indices.get(&candidate).is_none_or(|&index| index == i);
+                let candidate = if n > 1 {
+                    format!("{sanitized}_{n}")
+                } else {
+                    sanitized.clone()
+                };
+                let own = column_indices
+                    .get(&candidate)
+                    .is_none_or(|&index| index == i);
                 if own && !field_names.contains(&candidate) {
                     break candidate;
                 }
@@ -1088,7 +1213,10 @@ impl Type {
             field_names.insert(field_name);
         }
 
-        format!(r#"{{"type":"record","name":"{RECORD_NAME}","fields":[{}]}}"#, fields.join(","))
+        format!(
+            r#"{{"type":"record","name":"{RECORD_NAME}","fields":[{}]}}"#,
+            fields.join(",")
+        )
     }
 
     /// Get the type label/name.
@@ -1128,7 +1256,9 @@ impl Type {
 
     /// Get column index by name, or return error.
     pub fn column_index_or_error(&self, name: &str) -> Result<usize, KineticaError> {
-        self.column_indices.get(name).copied()
+        self.column_indices
+            .get(name)
+            .copied()
             .ok_or_else(|| KineticaError::Config(format!("Field '{name}' does not exist.")))
     }
 
@@ -1181,7 +1311,8 @@ impl TypeBuilder {
 
     fn finish_current_column(&mut self) {
         if let Some((name, col_type, props)) = self.current_column.take() {
-            self.columns.push(Column::with_properties(name, col_type, props));
+            self.columns
+                .push(Column::with_properties(name, col_type, props));
         }
     }
 
@@ -1317,7 +1448,12 @@ impl std::hash::Hash for Type {
 impl std::fmt::Display for Type {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let columns: Vec<String> = self.columns.iter().map(ToString::to_string).collect();
-        write!(f, "{{\"label\":{},\"columns\":[{}]}}", avro_quoted(&self.label), columns.join(","))
+        write!(
+            f,
+            "{{\"label\":{},\"columns\":[{}]}}",
+            avro_quoted(&self.label),
+            columns.join(",")
+        )
     }
 }
 
@@ -1411,28 +1547,44 @@ impl RecordValue {
 
 // Convenient From implementations
 impl From<i32> for RecordValue {
-    fn from(v: i32) -> Self { RecordValue::Int(v) }
+    fn from(v: i32) -> Self {
+        RecordValue::Int(v)
+    }
 }
 impl From<i64> for RecordValue {
-    fn from(v: i64) -> Self { RecordValue::Long(v) }
+    fn from(v: i64) -> Self {
+        RecordValue::Long(v)
+    }
 }
 impl From<f32> for RecordValue {
-    fn from(v: f32) -> Self { RecordValue::Float(v) }
+    fn from(v: f32) -> Self {
+        RecordValue::Float(v)
+    }
 }
 impl From<f64> for RecordValue {
-    fn from(v: f64) -> Self { RecordValue::Double(v) }
+    fn from(v: f64) -> Self {
+        RecordValue::Double(v)
+    }
 }
 impl From<String> for RecordValue {
-    fn from(v: String) -> Self { RecordValue::String(v) }
+    fn from(v: String) -> Self {
+        RecordValue::String(v)
+    }
 }
 impl From<&str> for RecordValue {
-    fn from(v: &str) -> Self { RecordValue::String(v.to_string()) }
+    fn from(v: &str) -> Self {
+        RecordValue::String(v.to_string())
+    }
 }
 impl From<Vec<u8>> for RecordValue {
-    fn from(v: Vec<u8>) -> Self { RecordValue::Bytes(v) }
+    fn from(v: Vec<u8>) -> Self {
+        RecordValue::Bytes(v)
+    }
 }
 impl From<bool> for RecordValue {
-    fn from(v: bool) -> Self { RecordValue::Int(if v { 1 } else { 0 }) }
+    fn from(v: bool) -> Self {
+        RecordValue::Int(if v { 1 } else { 0 })
+    }
 }
 impl<T: Into<RecordValue>> From<Option<T>> for RecordValue {
     fn from(v: Option<T>) -> Self {
@@ -1535,7 +1687,9 @@ impl GenericRecord {
         encoded
             .iter()
             .map(|record| {
-                let AvroValue::Record(values) = crate::avro_value::decode(&schema, record.as_ref())? else {
+                let AvroValue::Record(values) =
+                    crate::avro_value::decode(&schema, record.as_ref())?
+                else {
                     return Err(KineticaError::Api("Could not decode object".to_string()));
                 };
                 Ok(GenericRecord {
@@ -1568,7 +1722,13 @@ impl GenericRecord {
             .map(|row| GenericRecord {
                 record_type: record_type.clone(),
                 values: (0..column_count)
-                    .map(|c| columns.get(c).and_then(|items| items.get(row)).cloned().map_or(RecordValue::Null, record_value))
+                    .map(|c| {
+                        columns
+                            .get(c)
+                            .and_then(|items| items.get(row))
+                            .cloned()
+                            .map_or(RecordValue::Null, record_value)
+                    })
                     .collect(),
             })
             .collect())
@@ -1579,7 +1739,10 @@ impl GenericRecord {
     /// All values are initialized to Null.
     pub fn new(record_type: Arc<Type>) -> Self {
         let values = vec![RecordValue::Null; record_type.column_count()];
-        Self { record_type, values }
+        Self {
+            record_type,
+            values,
+        }
     }
 
     /// Get the type definition for this record.
@@ -1594,17 +1757,24 @@ impl GenericRecord {
 
     /// Get a value by column name.
     pub fn get_by_name(&self, name: &str) -> Option<&RecordValue> {
-        self.record_type.column_index(name)
+        self.record_type
+            .column_index(name)
             .and_then(|idx| self.values.get(idx))
     }
 
     /// Sets the value at `index`. The value is not checked against the
     /// column's type here; encoding the record does that. An index past the
     /// last column fails.
-    pub fn set<V: Into<RecordValue>>(&mut self, index: usize, value: V) -> Result<(), KineticaError> {
+    pub fn set<V: Into<RecordValue>>(
+        &mut self,
+        index: usize,
+        value: V,
+    ) -> Result<(), KineticaError> {
         let length = self.values.len();
         let slot = self.values.get_mut(index).ok_or_else(|| {
-            KineticaError::Config(format!("Column index {index} is out of range; the record has {length} columns"))
+            KineticaError::Config(format!(
+                "Column index {index} is out of range; the record has {length} columns"
+            ))
         })?;
         *slot = value.into();
         Ok(())
@@ -1612,7 +1782,11 @@ impl GenericRecord {
 
     /// Sets the value of the column `name`. A name the type does not have
     /// fails with "Field '<name>' does not exist."
-    pub fn set_by_name<V: Into<RecordValue>>(&mut self, name: &str, value: V) -> Result<(), KineticaError> {
+    pub fn set_by_name<V: Into<RecordValue>>(
+        &mut self,
+        name: &str,
+        value: V,
+    ) -> Result<(), KineticaError> {
         let index = self.record_type.column_index_or_error(name)?;
         self.set(index, value)
     }
@@ -1743,28 +1917,41 @@ impl GenericRecord {
             )
         );
         if !known {
-            let name = element_type.map_or_else(|| "null".to_string(), |t| format!("{t:?}").to_uppercase());
+            let name = element_type
+                .map_or_else(|| "null".to_string(), |t| format!("{t:?}").to_uppercase());
             return Err(KineticaError::Api(format!("Unknown array type: {name}")));
         }
         let text = self.get_string(index).unwrap_or("null");
         let elements: Vec<Json> = match serde_json::from_str(text) {
             Ok(Json::Array(elements)) => elements,
-            Ok(other) => return Err(KineticaError::Api(format!("Cannot read {other} as an array"))),
+            Ok(other) => {
+                return Err(KineticaError::Api(format!(
+                    "Cannot read {other} as an array"
+                )))
+            }
             Err(e) => return Err(KineticaError::Api(e.to_string())),
         };
-        let unreadable = |element: &Json| KineticaError::Api(format!("Cannot read {element} as an array element"));
+        let unreadable = |element: &Json| {
+            KineticaError::Api(format!("Cannot read {element} as an array element"))
+        };
         let number = |element: &Json| -> Result<Option<f64>, KineticaError> {
             match element {
                 Json::Null => Ok(None),
                 Json::Number(n) => Ok(n.as_f64()),
-                Json::String(text) => text.trim().parse().map(Some).map_err(|_| unreadable(element)),
+                Json::String(text) => text
+                    .trim()
+                    .parse()
+                    .map(Some)
+                    .map_err(|_| unreadable(element)),
                 _ => Err(unreadable(element)),
             }
         };
         let integer = |element: &Json| -> Result<Option<i64>, KineticaError> {
             match element {
                 Json::Number(n) if n.is_i64() => Ok(n.as_i64()),
-                Json::String(text) if text.trim().parse::<i64>().is_ok() => Ok(text.trim().parse().ok()),
+                Json::String(text) if text.trim().parse::<i64>().is_ok() => {
+                    Ok(text.trim().parse().ok())
+                }
                 _ => Ok(number(element)?.map(|v| v as i64)),
             }
         };
@@ -1776,7 +1963,10 @@ impl GenericRecord {
                         Json::Bool(b) => Ok(Some(*b)),
                         Json::Null => Ok(None),
                         Json::Number(n) => Ok(Some(n.as_f64() != Some(0.0))),
-                        Json::String(t) if t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("false") => {
+                        Json::String(t)
+                            if t.eq_ignore_ascii_case("true")
+                                || t.eq_ignore_ascii_case("false") =>
+                        {
                             Ok(Some(t.eq_ignore_ascii_case("true")))
                         }
                         _ => Err(unreadable(e)),
@@ -1784,24 +1974,36 @@ impl GenericRecord {
                     .collect::<Result<_, _>>()?,
             ),
             Some(ColumnType::Integer) => ArrayValue::Integer(
-                elements.iter().map(|e| Ok(integer(e)?.map(|v| v as i32))).collect::<Result<_, KineticaError>>()?,
+                elements
+                    .iter()
+                    .map(|e| Ok(integer(e)?.map(|v| v as i32)))
+                    .collect::<Result<_, KineticaError>>()?,
             ),
-            Some(ColumnType::Long) => ArrayValue::Long(elements.iter().map(integer).collect::<Result<_, _>>()?),
+            Some(ColumnType::Long) => {
+                ArrayValue::Long(elements.iter().map(integer).collect::<Result<_, _>>()?)
+            }
             Some(ColumnType::Ulong) => ArrayValue::Ulong(
                 elements
                     .iter()
                     .map(|e| match e {
                         Json::Null => Ok(None),
                         Json::Number(n) => n.as_u64().map(Some).ok_or_else(|| unreadable(e)),
-                        Json::String(t) => t.trim().parse::<u64>().map(Some).map_err(|_| unreadable(e)),
+                        Json::String(t) => {
+                            t.trim().parse::<u64>().map(Some).map_err(|_| unreadable(e))
+                        }
                         _ => Err(unreadable(e)),
                     })
                     .collect::<Result<_, _>>()?,
             ),
             Some(ColumnType::Float) => ArrayValue::Float(
-                elements.iter().map(|e| Ok(number(e)?.map(|v| v as f32))).collect::<Result<_, KineticaError>>()?,
+                elements
+                    .iter()
+                    .map(|e| Ok(number(e)?.map(|v| v as f32)))
+                    .collect::<Result<_, KineticaError>>()?,
             ),
-            Some(ColumnType::Double) => ArrayValue::Double(elements.iter().map(number).collect::<Result<_, _>>()?),
+            Some(ColumnType::Double) => {
+                ArrayValue::Double(elements.iter().map(number).collect::<Result<_, _>>()?)
+            }
             Some(ColumnType::String) => ArrayValue::String(
                 elements
                     .iter()
@@ -1849,7 +2051,13 @@ impl GenericRecord {
                 bytes.len()
             )));
         }
-        Ok(bytes.as_chunks::<4>().0.iter().take(dims).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+        Ok(bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .take(dims)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect())
     }
 
     /// [`Self::get_vector`], by column name.
@@ -1858,18 +2066,28 @@ impl GenericRecord {
     }
 
     /// A JSON column's object.
-    pub fn get_json(&self, index: usize) -> Result<serde_json::Map<String, serde_json::Value>, KineticaError> {
+    pub fn get_json(
+        &self,
+        index: usize,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, KineticaError> {
         self.column_at(index)?;
-        let text = self.get_string(index).ok_or_else(|| KineticaError::Api("The JSON column's value is null".to_string()))?;
+        let text = self
+            .get_string(index)
+            .ok_or_else(|| KineticaError::Api("The JSON column's value is null".to_string()))?;
         match serde_json::from_str(text) {
             Ok(serde_json::Value::Object(object)) => Ok(object),
-            Ok(other) => Err(KineticaError::Api(format!("Cannot read {other} as a JSON object"))),
+            Ok(other) => Err(KineticaError::Api(format!(
+                "Cannot read {other} as a JSON object"
+            ))),
             Err(e) => Err(KineticaError::Api(e.to_string())),
         }
     }
 
     /// [`Self::get_json`], by column name.
-    pub fn get_json_by_name(&self, name: &str) -> Result<serde_json::Map<String, serde_json::Value>, KineticaError> {
+    pub fn get_json_by_name(
+        &self,
+        name: &str,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, KineticaError> {
         self.get_json(self.record_type.column_index_or_error(name)?)
     }
 
@@ -1887,12 +2105,20 @@ impl GenericRecord {
 
     /// Puts an array column's value. Text goes as it is, `None` as null, and
     /// anything else (a `Vec<i32>`, say) as its JSON text.
-    pub fn set_array<V: Serialize>(&mut self, index: usize, value: &V) -> Result<(), KineticaError> {
+    pub fn set_array<V: Serialize>(
+        &mut self,
+        index: usize,
+        value: &V,
+    ) -> Result<(), KineticaError> {
         self.set_as_json(index, value)
     }
 
     /// [`Self::set_array`], by column name.
-    pub fn set_array_by_name<V: Serialize>(&mut self, name: &str, value: &V) -> Result<(), KineticaError> {
+    pub fn set_array_by_name<V: Serialize>(
+        &mut self,
+        name: &str,
+        value: &V,
+    ) -> Result<(), KineticaError> {
         let index = self.record_type.column_index_or_error(name)?;
         self.set_array(index, value)
     }
@@ -1904,7 +2130,11 @@ impl GenericRecord {
     }
 
     /// [`Self::set_json`], by column name.
-    pub fn set_json_by_name<V: Serialize>(&mut self, name: &str, value: &V) -> Result<(), KineticaError> {
+    pub fn set_json_by_name<V: Serialize>(
+        &mut self,
+        name: &str,
+        value: &V,
+    ) -> Result<(), KineticaError> {
         let index = self.record_type.column_index_or_error(name)?;
         self.set_json(index, value)
     }
@@ -1918,7 +2148,11 @@ impl GenericRecord {
     }
 
     /// [`Self::set_bytes`], by column name.
-    pub fn set_bytes_by_name(&mut self, name: &str, value: Option<Vec<u8>>) -> Result<(), KineticaError> {
+    pub fn set_bytes_by_name(
+        &mut self,
+        name: &str,
+        value: Option<Vec<u8>>,
+    ) -> Result<(), KineticaError> {
         let index = self.record_type.column_index_or_error(name)?;
         self.set_bytes(index, value)
     }
@@ -1938,14 +2172,24 @@ impl GenericRecord {
                 value.len()
             )));
         }
-        self.set(index, value.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>())
+        self.set(
+            index,
+            value
+                .iter()
+                .flat_map(|f| f.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
     }
 
     /// Puts a vector column's floats given as a JSON array: "Error reading
     /// vector string" where it is not one.
     pub fn set_vector_text(&mut self, index: usize, text: &str) -> Result<(), KineticaError> {
-        let floats: Vec<f32> = serde_json::from_str(text)
-            .map_err(|e| KineticaError::caused("Error reading vector string", KineticaError::Api(e.to_string())))?;
+        let floats: Vec<f32> = serde_json::from_str(text).map_err(|e| {
+            KineticaError::caused(
+                "Error reading vector string",
+                KineticaError::Api(e.to_string()),
+            )
+        })?;
         self.set_vector(index, &floats)
     }
 
@@ -1960,7 +2204,11 @@ impl GenericRecord {
     /// and for a NaN or infinity. Trailing zeros
     /// after the decimal point are stripped ("120.00" is "120."). A whole
     /// number at scale 0 has no decimal point, so it keeps its value.
-    pub fn set_decimal(&mut self, index: usize, value: impl Into<RecordValue>) -> Result<(), KineticaError> {
+    pub fn set_decimal(
+        &mut self,
+        index: usize,
+        value: impl Into<RecordValue>,
+    ) -> Result<(), KineticaError> {
         let scale = self.column_at(index)?.decimal_scale().max(0) as usize;
         let not_finite = |v: f64| KineticaError::Config(format!("A decimal cannot hold {v}"));
         let number = match value.into() {
@@ -1968,7 +2216,9 @@ impl GenericRecord {
             RecordValue::String(text) => return self.set(index, text),
             RecordValue::Int(v) => v.to_string(),
             RecordValue::Long(v) => v.to_string(),
-            RecordValue::Float(v) if v.is_finite() => crate::text_format::double_to_string(f64::from(v)),
+            RecordValue::Float(v) if v.is_finite() => {
+                crate::text_format::double_to_string(f64::from(v))
+            }
             RecordValue::Double(v) if v.is_finite() => crate::text_format::double_to_string(v),
             RecordValue::Float(v) => return Err(not_finite(f64::from(v))),
             RecordValue::Double(v) => return Err(not_finite(v)),
@@ -1979,20 +2229,30 @@ impl GenericRecord {
             }
         };
         let text = crate::big_decimal::number_text_at_scale(&number, scale).ok_or_else(|| {
-            KineticaError::Config(format!("{number} has more decimal places than the column's scale of {scale}"))
+            KineticaError::Config(format!(
+                "{number} has more decimal places than the column's scale of {scale}"
+            ))
         })?;
         self.set(index, text)
     }
 
     /// [`Self::set_decimal`], by column name.
-    pub fn set_decimal_by_name(&mut self, name: &str, value: impl Into<RecordValue>) -> Result<(), KineticaError> {
+    pub fn set_decimal_by_name(
+        &mut self,
+        name: &str,
+        value: impl Into<RecordValue>,
+    ) -> Result<(), KineticaError> {
         let index = self.record_type.column_index_or_error(name)?;
         self.set_decimal(index, value)
     }
 
     /// The record's values by column name, in column order.
     pub fn data_map(&self) -> Vec<(&str, &RecordValue)> {
-        self.record_type.columns().map(Column::name).zip(&self.values).collect()
+        self.record_type
+            .columns()
+            .map(Column::name)
+            .zip(&self.values)
+            .collect()
     }
 }
 
@@ -2051,9 +2311,14 @@ fn values_equal(a: &RecordValue, b: &RecordValue) -> bool {
 /// alike.
 impl PartialEq for GenericRecord {
     fn eq(&self, other: &Self) -> bool {
-        (Arc::ptr_eq(&self.record_type, &other.record_type) || self.record_type == other.record_type)
+        (Arc::ptr_eq(&self.record_type, &other.record_type)
+            || self.record_type == other.record_type)
             && self.values.len() == other.values.len()
-            && self.values.iter().zip(&other.values).all(|(a, b)| values_equal(a, b))
+            && self
+                .values
+                .iter()
+                .zip(&other.values)
+                .all(|(a, b)| values_equal(a, b))
     }
 }
 
@@ -2069,8 +2334,12 @@ impl std::hash::Hash for GenericRecord {
                 RecordValue::Null => {}
                 RecordValue::Int(v) => v.hash(state),
                 RecordValue::Long(v) => v.hash(state),
-                RecordValue::Float(v) => (if v.is_nan() { f32::NAN } else { *v }).to_bits().hash(state),
-                RecordValue::Double(v) => (if v.is_nan() { f64::NAN } else { *v }).to_bits().hash(state),
+                RecordValue::Float(v) => (if v.is_nan() { f32::NAN } else { *v })
+                    .to_bits()
+                    .hash(state),
+                RecordValue::Double(v) => (if v.is_nan() { f64::NAN } else { *v })
+                    .to_bits()
+                    .hash(state),
                 RecordValue::String(v) => v.hash(state),
                 RecordValue::Bytes(v) => v.hash(state),
             }
@@ -2087,7 +2356,9 @@ impl std::fmt::Display for GenericRecord {
             .record_type
             .columns()
             .zip(&self.values)
-            .map(|(column, value)| format!("{}:{}", avro_quoted(column.name()), avro_value_text(value)))
+            .map(|(column, value)| {
+                format!("{}:{}", avro_quoted(column.name()), avro_value_text(value))
+            })
             .collect();
         write!(f, "{{{}}}", fields.join(","))
     }
@@ -2280,11 +2551,16 @@ fn value_text(value: &RecordValue) -> String {
 /// Parses a dynamic response's schema and decodes its data, which must be a
 /// record: the first steps of `Type::from_dynamic_schema` and
 /// `GenericRecord::transpose`.
-fn decode_dynamic(schema_string: &str, encoded_data: &[u8]) -> Result<(serde_json::Value, Vec<AvroValue>), KineticaError> {
-    let schema: serde_json::Value =
-        serde_json::from_str(schema_string).map_err(|_| KineticaError::Api("Schema is invalid.".to_string()))?;
+fn decode_dynamic(
+    schema_string: &str,
+    encoded_data: &[u8],
+) -> Result<(serde_json::Value, Vec<AvroValue>), KineticaError> {
+    let schema: serde_json::Value = serde_json::from_str(schema_string)
+        .map_err(|_| KineticaError::Api("Schema is invalid.".to_string()))?;
     if schema.get("type").and_then(|t| t.as_str()) != Some("record") {
-        return Err(KineticaError::Api("Schema must be of type record.".to_string()));
+        return Err(KineticaError::Api(
+            "Schema must be of type record.".to_string(),
+        ));
     }
     match crate::avro_value::decode(&schema, encoded_data)? {
         AvroValue::Record(fields) => Ok((schema, fields)),
@@ -2303,7 +2579,9 @@ fn column_len(column: Option<&AvroValue>) -> usize {
 /// The name of a primitive Avro type schema, written as a name or as
 /// `{"type": name}`.
 fn avro_type_name(schema: &serde_json::Value) -> Option<&str> {
-    schema.as_str().or_else(|| schema.get("type").and_then(|t| t.as_str()))
+    schema
+        .as_str()
+        .or_else(|| schema.get("type").and_then(|t| t.as_str()))
 }
 
 /// A decoded Avro value as a record value.
@@ -2316,7 +2594,9 @@ fn record_value(value: AvroValue) -> RecordValue {
         AvroValue::String(v) => RecordValue::String(v),
         AvroValue::Bytes(v) => RecordValue::Bytes(v),
         AvroValue::Boolean(v) => RecordValue::Int(i32::from(v)),
-        AvroValue::Null | AvroValue::Array(_) | AvroValue::Map(_) | AvroValue::Record(_) => RecordValue::Null,
+        AvroValue::Null | AvroValue::Array(_) | AvroValue::Map(_) | AvroValue::Record(_) => {
+            RecordValue::Null
+        }
     }
 }
 
@@ -2438,9 +2718,18 @@ mod tests {
         let schema = crate::parse_fast_schema(record_type.schema_string()).unwrap();
         let encode = |change: Option<(usize, RecordValue)>| {
             let mut record = GenericRecord::new(record_type.clone());
-            for (i, v) in [Int(1), String("n".into()), Null, Double(1.0), Long(2), Float(3.0), Bytes(vec![9]), Null]
-                .into_iter()
-                .enumerate()
+            for (i, v) in [
+                Int(1),
+                String("n".into()),
+                Null,
+                Double(1.0),
+                Long(2),
+                Float(3.0),
+                Bytes(vec![9]),
+                Null,
+            ]
+            .into_iter()
+            .enumerate()
             {
                 record.set(i, v).unwrap();
             }
@@ -2449,12 +2738,23 @@ mod tests {
             }
             let mut config = serde_avro_fast::ser::SerializerConfig::new(&schema);
             serde_avro_fast::to_datum(&record, Vec::new(), &mut config)
-                .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect::<std::string::String>())
+                .map(|bytes| {
+                    bytes
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<std::string::String>()
+                })
                 .map_err(|e| e.to_string())
         };
         let ok = |hex: &str| Ok::<_, std::string::String>(hex.to_string());
-        let cast = |detail: &str| Err::<std::string::String, _>(format!("Could not encode object: Field has incorrect data type in record :: {detail}"));
-        let null = |detail: &str| Err::<std::string::String, _>(format!("Could not encode object: record :: {detail}"));
+        let cast = |detail: &str| {
+            Err::<std::string::String, _>(format!(
+                "Could not encode object: Field has incorrect data type in record :: {detail}"
+            ))
+        };
+        let null = |detail: &str| {
+            Err::<std::string::String, _>(format!("Could not encode object: record :: {detail}"))
+        };
 
         let cases = [
             ("valid", None, ok("02026e02000000000000f03f0400004040020902")),
@@ -2516,12 +2816,17 @@ mod tests {
         for maybe in [RecordValue::Null, RecordValue::Bytes(vec![7, 8])] {
             let mut record = GenericRecord::new(record_type.clone());
             record.set(0, RecordValue::Int(1)).unwrap();
-            record.set(1, RecordValue::Bytes(vec![0, 1, 2, 255])).unwrap();
+            record
+                .set(1, RecordValue::Bytes(vec![0, 1, 2, 255]))
+                .unwrap();
             record.set(2, maybe.clone()).unwrap();
 
             let encoded = crate::encode_single(&schema, &record).expect("encodes");
             let decoded = GenericRecord::decode_all(&record_type, &[encoded]).unwrap();
-            assert_eq!(decoded[0].get(1), Some(&RecordValue::Bytes(vec![0, 1, 2, 255])));
+            assert_eq!(
+                decoded[0].get(1),
+                Some(&RecordValue::Bytes(vec![0, 1, 2, 255]))
+            );
             assert_eq!(decoded[0].get(2), Some(&maybe));
         }
     }
@@ -2543,8 +2848,10 @@ mod tests {
     fn pk_only_type() -> Arc<Type> {
         Arc::new(
             Type::builder("pk_only")
-                .add_int_column("a").primary_key()
-                .add_string_column("b").primary_key()
+                .add_int_column("a")
+                .primary_key()
+                .add_string_column("b")
+                .primary_key()
                 .add_string_column("c")
                 .build()
                 .unwrap(),
@@ -2581,8 +2888,11 @@ mod tests {
     fn a_shard_key_is_used_instead_of_the_primary_key() {
         let t = Arc::new(
             Type::builder("pk_and_sk")
-                .add_int_column("a").primary_key().shard_key()
-                .add_string_column("b").primary_key()
+                .add_int_column("a")
+                .primary_key()
+                .shard_key()
+                .add_string_column("b")
+                .primary_key()
                 .build()
                 .unwrap(),
         );
@@ -2606,7 +2916,10 @@ mod tests {
             r.set(0, a).unwrap();
             r.set(1, b).unwrap();
             r.set(2, "ignored").unwrap();
-            let key = builder.build_typed(&r.shard_key_values()).expect("built").expect("key");
+            let key = builder
+                .build_typed(&r.shard_key_values())
+                .expect("built")
+                .expect("key");
             key.bytes().to_vec()
         };
 
@@ -2619,7 +2932,10 @@ mod tests {
     }
 
     fn props(pairs: &[(&str, &[&str])]) -> HashMap<String, Vec<String>> {
-        pairs.iter().map(|(k, v)| (k.to_string(), v.iter().map(|p| p.to_string()).collect())).collect()
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.iter().map(|p| p.to_string()).collect()))
+            .collect()
     }
 
     #[test]
@@ -2634,8 +2950,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(t.label(), "label");
-        assert!(t.get_column_by_name("maybe").unwrap().is_nullable(), "a union with null is nullable");
-        assert_eq!(t.get_column_by_name("shape").unwrap().column_type(), ColumnType::Wkb);
+        assert!(
+            t.get_column_by_name("maybe").unwrap().is_nullable(),
+            "a union with null is nullable"
+        );
+        assert_eq!(
+            t.get_column_by_name("shape").unwrap().column_type(),
+            ColumnType::Wkb
+        );
         assert_eq!(
             t.schema_string(),
             r#"{"type":"record","name":"type_name","fields":[{"name":"id","type":"int"},{"name":"maybe","type":["string","null"]},{"name":"shape","type":"bytes"}]}"#
@@ -2644,10 +2966,20 @@ mod tests {
 
     #[test]
     fn an_invalid_type_schema_is_refused_with_its_message() {
-        let fail = |schema: &str| Type::from_type_schema("", schema, &HashMap::new()).unwrap_err().to_string();
+        let fail = |schema: &str| {
+            Type::from_type_schema("", schema, &HashMap::new())
+                .unwrap_err()
+                .to_string()
+        };
         assert_eq!(fail("{"), "Configuration error: Schema is invalid.");
-        assert_eq!(fail(r#"{"type":"enum"}"#), "Configuration error: Schema must be of type record.");
-        assert_eq!(fail(r#"{"type":"record","fields":[]}"#), "Configuration error: Schema has no fields.");
+        assert_eq!(
+            fail(r#"{"type":"enum"}"#),
+            "Configuration error: Schema must be of type record."
+        );
+        assert_eq!(
+            fail(r#"{"type":"record","fields":[]}"#),
+            "Configuration error: Schema has no fields."
+        );
         assert_eq!(
             fail(r#"{"type":"record","fields":[{"name":"a","type":["null","int"]}]}"#),
             "Configuration error: Field a has invalid type.",
@@ -2658,7 +2990,9 @@ mod tests {
             "Configuration error: Field a must be of type bytes, double, float, int, long or string."
         );
         assert_eq!(
-            fail(r#"{"type":"record","fields":[{"name":"a","type":"int"},{"name":"a","type":"int"}]}"#),
+            fail(
+                r#"{"type":"record","fields":[{"name":"a","type":"int"},{"name":"a","type":"int"}]}"#
+            ),
             "Configuration error: Duplicate field name a."
         );
     }
@@ -2676,9 +3010,18 @@ mod tests {
         )
         .unwrap();
         let schema: serde_json::Value = serde_json::from_str(t.schema_string()).unwrap();
-        let names: Vec<&str> = schema["fields"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+        let names: Vec<&str> = schema["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["name"].as_str().unwrap())
+            .collect();
         assert_eq!(names, ["a_b_2", "a_b", "_x", "n"]);
-        assert_eq!(schema["fields"][3]["type"], serde_json::json!(["long", "null"]), "the type, then null");
+        assert_eq!(
+            schema["fields"][3]["type"],
+            serde_json::json!(["long", "null"]),
+            "the type, then null"
+        );
     }
 
     #[test]
@@ -2687,14 +3030,23 @@ mod tests {
             Type::new("", Vec::new()).unwrap_err().to_string(),
             "Configuration error: At least one column must be specified."
         );
-        let dup = vec![Column::new("a", ColumnType::Integer), Column::new("a", ColumnType::Long)];
-        assert_eq!(Type::new("", dup).unwrap_err().to_string(), "Configuration error: Duplicate column name a specified.");
+        let dup = vec![
+            Column::new("a", ColumnType::Integer),
+            Column::new("a", ColumnType::Long),
+        ];
+        assert_eq!(
+            Type::new("", dup).unwrap_err().to_string(),
+            "Configuration error: Duplicate column name a specified."
+        );
     }
 
     #[test]
     fn column_types_resolve_in_order_of_precedence() {
         let resolve = |avro: &str, props: &[&str]| {
-            ColumnType::from_avro_and_properties(avro, &props.iter().map(|p| p.to_string()).collect::<Vec<_>>())
+            ColumnType::from_avro_and_properties(
+                avro,
+                &props.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+            )
         };
         assert_eq!(resolve("string", &["char16", "date"]), ColumnType::Date);
         assert_eq!(resolve("string", &["wkt"]), ColumnType::Wkt);
@@ -2705,7 +3057,11 @@ mod tests {
         assert_eq!(resolve("string", &["ulong"]), ColumnType::Ulong);
         assert_eq!(ColumnType::Vector.base_type(), ColumnBaseType::Bytes);
         assert_eq!(ColumnType::Wkt.base_type(), ColumnBaseType::String);
-        let c = Column::from_base_type("d", ColumnBaseType::String, vec!["decimal(10,2)".to_string()]);
+        let c = Column::from_base_type(
+            "d",
+            ColumnBaseType::String,
+            vec!["decimal(10,2)".to_string()],
+        );
         assert_eq!((c.decimal_precision(), c.decimal_scale()), (10, 2));
     }
 
@@ -2713,12 +3069,16 @@ mod tests {
     fn a_table_must_exist_and_have_one_type() {
         let mut resp = ShowTableResponse::default();
         assert_eq!(
-            Type::from_table_response("t", &resp).unwrap_err().to_string(),
+            Type::from_table_response("t", &resp)
+                .unwrap_err()
+                .to_string(),
             "API error: Table t does not exist."
         );
         resp.type_ids = vec!["1".into(), "2".into()];
         assert_eq!(
-            Type::from_table_response("t", &resp).unwrap_err().to_string(),
+            Type::from_table_response("t", &resp)
+                .unwrap_err()
+                .to_string(),
             "API error: Table t is not homogeneous."
         );
     }
@@ -2736,8 +3096,16 @@ mod tests {
                 "",
                 vec![
                     Column::new("id", ColumnType::Integer),
-                    Column::with_properties("name", ColumnType::String, vec!["nullable".to_string()]),
-                    Column::with_properties("note", ColumnType::String, vec!["nullable".to_string()]),
+                    Column::with_properties(
+                        "name",
+                        ColumnType::String,
+                        vec!["nullable".to_string()],
+                    ),
+                    Column::with_properties(
+                        "note",
+                        ColumnType::String,
+                        vec!["nullable".to_string()],
+                    ),
                 ],
             )
             .unwrap(),
@@ -2748,7 +3116,14 @@ mod tests {
             name: Option<String>,
             note: Option<String>,
         }
-        let bytes = encode(t.schema_string(), &Row { id: 7, name: Some("x".into()), note: None });
+        let bytes = encode(
+            t.schema_string(),
+            &Row {
+                id: 7,
+                name: Some("x".into()),
+                note: None,
+            },
+        );
         let r = GenericRecord::decode(&t, &bytes).unwrap();
         assert_eq!(r.get(0), Some(&RecordValue::Int(7)));
         assert_eq!(r.get(1), Some(&RecordValue::String("x".into())));
@@ -2790,18 +3165,29 @@ mod tests {
         let t = Arc::new(Type::from_dynamic_schema(DYNAMIC_SCHEMA, &data).unwrap());
 
         let names: Vec<&str> = t.columns().map(Column::name).collect();
-        assert_eq!(names, ["x", "x_2", "shape"], "a repeated header takes a suffix");
+        assert_eq!(
+            names,
+            ["x", "x_2", "shape"],
+            "a repeated header takes a suffix"
+        );
         assert_eq!(t.get_column(0).unwrap().column_type(), ColumnType::Int8);
         assert!(t.get_column(1).unwrap().is_nullable());
         assert_eq!(t.get_column(1).unwrap().column_type(), ColumnType::Char4);
-        assert_eq!(t.get_column(2).unwrap().column_type(), ColumnType::Wkt, "geometry is WKT");
+        assert_eq!(
+            t.get_column(2).unwrap().column_type(),
+            ColumnType::Wkt,
+            "geometry is WKT"
+        );
 
         let rows = GenericRecord::transpose(DYNAMIC_SCHEMA, &data, &t).unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].get(0), Some(&RecordValue::Int(1)));
         assert_eq!(rows[0].get(1), Some(&RecordValue::String("a".into())));
         assert_eq!(rows[1].get(1), Some(&RecordValue::Null));
-        assert_eq!(rows[1].get(2), Some(&RecordValue::String("POINT(3 4)".into())));
+        assert_eq!(
+            rows[1].get(2),
+            Some(&RecordValue::String("POINT(3 4)".into()))
+        );
     }
 
     #[test]
@@ -2816,7 +3202,9 @@ mod tests {
     fn a_malformed_dynamic_response_fails() {
         let data = dynamic(["a", "b", "c"], ["int", "string", "string"]);
         assert_eq!(
-            Type::from_dynamic_schema("{", &data).unwrap_err().to_string(),
+            Type::from_dynamic_schema("{", &data)
+                .unwrap_err()
+                .to_string(),
             "API error: Schema is invalid."
         );
         let short = encode(
@@ -2830,7 +3218,9 @@ mod tests {
             },
         );
         assert_eq!(
-            Type::from_dynamic_schema(DYNAMIC_SCHEMA, &short).unwrap_err().to_string(),
+            Type::from_dynamic_schema(DYNAMIC_SCHEMA, &short)
+                .unwrap_err()
+                .to_string(),
             "API error: Every field must have a corresponding expression."
         );
     }
@@ -2842,11 +3232,18 @@ mod tests {
             "t",
             vec![
                 Column::new("my id", ColumnType::Integer),
-                Column::with_properties("name", ColumnType::Char16, vec!["char16".to_string(), "nullable".to_string()]),
+                Column::with_properties(
+                    "name",
+                    ColumnType::Char16,
+                    vec!["char16".to_string(), "nullable".to_string()],
+                ),
             ],
         )
         .unwrap();
-        assert_eq!(t.base_definition(), r#"[["my id","int"],["name","string","nullable"]]"#);
+        assert_eq!(
+            t.base_definition(),
+            r#"[["my id","int"],["name","string","nullable"]]"#
+        );
     }
 
     // The type property, the last of several, in place of the Avro type,
@@ -2857,9 +3254,21 @@ mod tests {
             "t",
             vec![
                 Column::with_properties("id", ColumnType::Integer, vec!["primary_key".to_string()]),
-                Column::with_properties("name", ColumnType::Char16, vec!["char16".to_string(), "nullable".to_string()]),
-                Column::with_properties("d", ColumnType::Decimal, vec!["decimal(10,2)".to_string()]),
-                Column::with_properties("u", ColumnType::Uuid, vec!["uuid".to_string(), "shard_key".to_string()]),
+                Column::with_properties(
+                    "name",
+                    ColumnType::Char16,
+                    vec!["char16".to_string(), "nullable".to_string()],
+                ),
+                Column::with_properties(
+                    "d",
+                    ColumnType::Decimal,
+                    vec!["decimal(10,2)".to_string()],
+                ),
+                Column::with_properties(
+                    "u",
+                    ColumnType::Uuid,
+                    vec!["uuid".to_string(), "shard_key".to_string()],
+                ),
                 Column::new("x", ColumnType::Double),
             ],
         )
@@ -2868,7 +3277,11 @@ mod tests {
             t.full_definition(),
             r#"[["id","int","primary_key"],["name","char16","nullable"],["d","decimal(10,2)"],["u","string","uuid,shard_key"],["x","double"]]"#
         );
-        assert_eq!(t.columns().nth(1).unwrap().properties(), ["char16", "nullable"], "the column is left as it is");
+        assert_eq!(
+            t.columns().nth(1).unwrap().properties(),
+            ["char16", "nullable"],
+            "the column is left as it is"
+        );
     }
 
     // The definition and properties sent, and the ID returned.
@@ -2884,8 +3297,11 @@ mod tests {
             if path != "/create/type" {
                 return None;
             }
-            let request: CreateTypeRequest =
-                serde_avro_fast::from_datum_slice(body, &crate::generated::CREATE_TYPE_REQUEST_SCHEMA).unwrap();
+            let request: CreateTypeRequest = serde_avro_fast::from_datum_slice(
+                body,
+                &crate::generated::CREATE_TYPE_REQUEST_SCHEMA,
+            )
+            .unwrap();
             let response = CreateTypeResponse {
                 type_id: "id-1".into(),
                 type_definition: request.type_definition.clone(),
@@ -2894,16 +3310,27 @@ mod tests {
                 info: HashMap::new(),
             };
             *log.lock() = Some(request);
-            Some(Ok(encode(&crate::generated::CREATE_TYPE_RESPONSE_SCHEMA, &response)))
+            Some(Ok(encode(
+                &crate::generated::CREATE_TYPE_RESPONSE_SCHEMA,
+                &response,
+            )))
         }));
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0);
-        let k = Kinetica::new(vec![server.url.to_string()], options).await.expect("client");
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0);
+        let k = Kinetica::new(vec![server.url.to_string()], options)
+            .await
+            .expect("client");
         let t = Type::new(
             "people",
             vec![
                 Column::with_properties("id", ColumnType::Integer, vec!["primary_key".to_string()]),
-                Column::with_properties("full name", ColumnType::String, vec!["nullable".to_string()]),
+                Column::with_properties(
+                    "full name",
+                    ColumnType::String,
+                    vec!["nullable".to_string()],
+                ),
                 Column::new("age", ColumnType::Integer),
             ],
         )
@@ -2924,9 +3351,12 @@ mod tests {
     #[test]
     fn test_type_builder() {
         let record_type = Type::builder("test_record")
-            .add_int_column("id").primary_key().shard_key()
+            .add_int_column("id")
+            .primary_key()
+            .shard_key()
             .add_string_column("name")
-            .add_double_column("score").nullable()
+            .add_double_column("score")
+            .nullable()
             .build()
             .unwrap();
 
@@ -2949,7 +3379,7 @@ mod tests {
                 .add_string_column("name")
                 .add_double_column("value")
                 .build()
-                .unwrap()
+                .unwrap(),
         );
 
         let mut record = record_type.new_record();
@@ -2970,7 +3400,7 @@ mod tests {
                 .add_int_column("id")
                 .add_string_column("name")
                 .build()
-                .unwrap()
+                .unwrap(),
         );
 
         let mut record = record_type.new_record();
@@ -3011,7 +3441,11 @@ mod tests {
     // The type and records the tests below print and compare.
     fn probe_type() -> Arc<Type> {
         let column = |name: &str, base: ColumnBaseType, properties: &[&str]| {
-            Column::from_base_type(name, base, properties.iter().map(|p| p.to_string()).collect())
+            Column::from_base_type(
+                name,
+                base,
+                properties.iter().map(|p| p.to_string()).collect(),
+            )
         };
         Arc::new(
             Type::new(
@@ -3034,7 +3468,10 @@ mod tests {
     fn types_columns_and_records_print_as_json() {
         let record_type = probe_type();
         assert_eq!(record_type.to_string(), "{\"label\":\"my \\\"type\\\"\\n\",\"columns\":[{\"name\":\"i\",\"type\":\"Integer\",\"properties\":[\"shard_key\"]},{\"name\":\"l\",\"type\":\"Long\",\"properties\":[\"timestamp\",\"nullable\"]},{\"name\":\"f\",\"type\":\"Float\",\"properties\":[]},{\"name\":\"d\",\"type\":\"Double\",\"properties\":[\"nullable\"]},{\"name\":\"s\",\"type\":\"String\",\"properties\":[\"char16\",\"nullable\"]},{\"name\":\"b\",\"type\":\"Bytes\",\"properties\":[\"nullable\"]},{\"name\":\"u\\u2028x\",\"type\":\"String\",\"properties\":[\"nullable\"]}]}");
-        assert_eq!(record_type.get_column(0).unwrap().to_string(), "{\"name\":\"i\",\"type\":\"Integer\",\"properties\":[\"shard_key\"]}");
+        assert_eq!(
+            record_type.get_column(0).unwrap().to_string(),
+            "{\"name\":\"i\",\"type\":\"Integer\",\"properties\":[\"shard_key\"]}"
+        );
 
         let record = |values: Vec<RecordValue>| {
             let mut record = GenericRecord::new(record_type.clone());
@@ -3053,17 +3490,22 @@ mod tests {
             RecordValue::Null,
         ]);
         assert_eq!(first.to_string(), "{\"i\":42,\"l\":1700000000000,\"f\":1.5,\"d\":1.0E20,\"s\":\"tab\\there \\\"q\\\" \\u0001 \u{e9} \\u20AC \\u009F\",\"b\":\"\\u0000A\u{c8}\\n\",\"u\\u2028x\":null}");
-        let values = |f: f32, d: f64| vec![
-            RecordValue::Int(-1),
-            RecordValue::Null,
-            RecordValue::Float(f),
-            RecordValue::Double(d),
-            RecordValue::String(String::new()),
-            RecordValue::Null,
-            RecordValue::String("x".into()),
-        ];
+        let values = |f: f32, d: f64| {
+            vec![
+                RecordValue::Int(-1),
+                RecordValue::Null,
+                RecordValue::Float(f),
+                RecordValue::Double(d),
+                RecordValue::String(String::new()),
+                RecordValue::Null,
+                RecordValue::String("x".into()),
+            ]
+        };
         assert_eq!(record(values(f32::NAN, f64::NEG_INFINITY)).to_string(), "{\"i\":-1,\"l\":null,\"f\":\"NaN\",\"d\":\"-Infinity\",\"s\":\"\",\"b\":null,\"u\\u2028x\":\"x\"}");
-        assert_eq!(record(values(100.0, 0.1)).to_string(), "{\"i\":-1,\"l\":null,\"f\":100.0,\"d\":0.1,\"s\":\"\",\"b\":null,\"u\\u2028x\":\"x\"}");
+        assert_eq!(
+            record(values(100.0, 0.1)).to_string(),
+            "{\"i\":-1,\"l\":null,\"f\":100.0,\"d\":0.1,\"s\":\"\",\"b\":null,\"u\\u2028x\":\"x\"}"
+        );
         assert_eq!(record(values(1.0e-5, 12_345_678.9)).to_string(), "{\"i\":-1,\"l\":null,\"f\":1.0E-5,\"d\":1.23456789E7,\"s\":\"\",\"b\":null,\"u\\u2028x\":\"x\"}");
     }
 
@@ -3072,9 +3514,18 @@ mod tests {
     #[test]
     fn types_columns_and_records_compare_by_value() {
         let plain = Column::from_base_type("i", ColumnBaseType::Integer, Vec::new());
-        assert_eq!(plain, Column::from_base_type("i", ColumnBaseType::Integer, Vec::new()));
-        assert_ne!(plain, Column::from_base_type("i", ColumnBaseType::Integer, vec!["nullable".into()]));
-        assert_ne!(plain, Column::from_base_type("i", ColumnBaseType::Long, Vec::new()));
+        assert_eq!(
+            plain,
+            Column::from_base_type("i", ColumnBaseType::Integer, Vec::new())
+        );
+        assert_ne!(
+            plain,
+            Column::from_base_type("i", ColumnBaseType::Integer, vec!["nullable".into()])
+        );
+        assert_ne!(
+            plain,
+            Column::from_base_type("i", ColumnBaseType::Long, Vec::new())
+        );
 
         let (a, b) = (probe_type(), probe_type());
         assert_eq!(*a, *b);
@@ -3093,20 +3544,48 @@ mod tests {
     #[test]
     fn a_column_s_type_follows_its_properties() {
         let timestamp = Column::new("t", ColumnType::Timestamp);
-        assert_eq!((timestamp.column_type(), timestamp.properties()), (ColumnType::Timestamp, &["timestamp".to_string()][..]));
+        assert_eq!(
+            (timestamp.column_type(), timestamp.properties()),
+            (ColumnType::Timestamp, &["timestamp".to_string()][..])
+        );
         let date = Column::with_properties("d", ColumnType::String, vec!["date".into()]);
-        assert_eq!(date.column_type(), ColumnType::Date, "the properties decide");
+        assert_eq!(
+            date.column_type(),
+            ColumnType::Date,
+            "the properties decide"
+        );
         let wkb = Column::new("g", ColumnType::Wkb);
-        assert_eq!((wkb.column_type(), wkb.base_type()), (ColumnType::Wkb, ColumnBaseType::Bytes));
-        let kept = Column::with_properties("c", ColumnType::Char16, vec!["char16".into(), "nullable".into()]);
+        assert_eq!(
+            (wkb.column_type(), wkb.base_type()),
+            (ColumnType::Wkb, ColumnBaseType::Bytes)
+        );
+        let kept = Column::with_properties(
+            "c",
+            ColumnType::Char16,
+            vec!["char16".into(), "nullable".into()],
+        );
         assert_eq!(kept.properties(), ["char16", "nullable"], "not added twice");
 
         let decimal = Column::new("x", ColumnType::Decimal);
-        assert_eq!((decimal.decimal_precision(), decimal.decimal_scale()), (18, 4));
+        assert_eq!(
+            (decimal.decimal_precision(), decimal.decimal_scale()),
+            (18, 4)
+        );
         let sized = Column::with_properties("x", ColumnType::String, vec!["decimal(10,2)".into()]);
-        assert_eq!((sized.is_decimal(), sized.decimal_precision(), sized.decimal_scale()), (true, 10, 2));
+        assert_eq!(
+            (
+                sized.is_decimal(),
+                sized.decimal_precision(),
+                sized.decimal_scale()
+            ),
+            (true, 10, 2)
+        );
         let plain = Column::new("x", ColumnType::String);
-        assert_eq!((plain.decimal_precision(), plain.decimal_scale()), (0, 0), "left 0 without a decimal property");
+        assert_eq!(
+            (plain.decimal_precision(), plain.decimal_scale()),
+            (0, 0),
+            "left 0 without a decimal property"
+        );
 
         let record_type = Type::new("t", vec![timestamp]).unwrap();
         assert!(record_type.schema_string().contains(r#""type":"long""#));
@@ -3116,20 +3595,48 @@ mod tests {
     #[test]
     fn a_column_s_helpers_read_its_properties() {
         let column = |properties: &[&str]| {
-            Column::with_properties("c", ColumnType::String, properties.iter().map(|p| p.to_string()).collect())
+            Column::with_properties(
+                "c",
+                ColumnType::String,
+                properties.iter().map(|p| p.to_string()).collect(),
+            )
         };
-        assert_eq!(column(&["default(5)"]).default_value().as_deref(), Some("5"));
-        assert_eq!(column(&["init_with_now"]).default_value().as_deref(), Some("NOW()"));
-        assert_eq!(column(&["init_with_uuid"]).default_value().as_deref(), Some("NEW_UUID()"));
+        assert_eq!(
+            column(&["default(5)"]).default_value().as_deref(),
+            Some("5")
+        );
+        assert_eq!(
+            column(&["init_with_now"]).default_value().as_deref(),
+            Some("NOW()")
+        );
+        assert_eq!(
+            column(&["init_with_uuid"]).default_value().as_deref(),
+            Some("NEW_UUID()")
+        );
         assert!(column(&["init_with_uuid"]).has_default());
         assert!(!column(&["nullable"]).has_default());
         assert_eq!(column(&["nullable"]).default_value(), None);
 
         assert!(column(&["array(int)"]).is_array());
-        assert_eq!(column(&["array(int)"]).array_type().unwrap(), Some(ColumnType::Integer));
-        assert_eq!(column(&["array(boolean,3)"]).array_type().unwrap(), Some(ColumnType::Boolean));
-        assert_eq!(column(&["array(ulong)"]).array_type().unwrap(), Some(ColumnType::Ulong));
-        assert_eq!(column(&["array(foo)"]).array_type().unwrap_err().to_string(), "API error: Unknown array type: foo");
+        assert_eq!(
+            column(&["array(int)"]).array_type().unwrap(),
+            Some(ColumnType::Integer)
+        );
+        assert_eq!(
+            column(&["array(boolean,3)"]).array_type().unwrap(),
+            Some(ColumnType::Boolean)
+        );
+        assert_eq!(
+            column(&["array(ulong)"]).array_type().unwrap(),
+            Some(ColumnType::Ulong)
+        );
+        assert_eq!(
+            column(&["array(foo)"])
+                .array_type()
+                .unwrap_err()
+                .to_string(),
+            "API error: Unknown array type: foo"
+        );
         assert_eq!(column(&["nullable"]).array_type().unwrap(), None);
 
         let vector = Column::with_properties("v", ColumnType::Bytes, vec!["vector(3)".into()]);
@@ -3144,9 +3651,16 @@ mod tests {
     #[test]
     fn a_type_refuses_an_invalid_column() {
         let refused = |column: Column| Type::new("t", vec![column]).unwrap_err().to_string();
-        assert_eq!(refused(Column::new("", ColumnType::Integer)), "Configuration error: Name must not be empty.");
         assert_eq!(
-            refused(Column::with_properties("c", ColumnType::Integer, vec![String::new()])),
+            refused(Column::new("", ColumnType::Integer)),
+            "Configuration error: Name must not be empty."
+        );
+        assert_eq!(
+            refused(Column::with_properties(
+                "c",
+                ColumnType::Integer,
+                vec![String::new()]
+            )),
             "Configuration error: Properties must not be empty."
         );
     }
@@ -3154,7 +3668,11 @@ mod tests {
     // A record of the columns the helpers read and write.
     fn helper_record() -> GenericRecord {
         let column = |name: &str, base: ColumnBaseType, properties: &[&str]| {
-            Column::from_base_type(name, base, properties.iter().map(|p| p.to_string()).collect())
+            Column::from_base_type(
+                name,
+                base,
+                properties.iter().map(|p| p.to_string()).collect(),
+            )
         };
         let record_type = Type::new(
             "t",
@@ -3181,37 +3699,74 @@ mod tests {
 
         record.set_array(0, &vec![Some(1), None, Some(3)]).unwrap();
         assert_eq!(record.get_string(0), Some("[1,null,3]"));
-        assert_eq!(record.get_array(0).unwrap(), ArrayValue::Integer(vec![Some(1), None, Some(3)]));
+        assert_eq!(
+            record.get_array(0).unwrap(),
+            ArrayValue::Integer(vec![Some(1), None, Some(3)])
+        );
         record.set_array(0, &"[2.9, \"4\"]").unwrap();
-        assert_eq!(record.get_array(0).unwrap(), ArrayValue::Integer(vec![Some(2), Some(4)]), "values coerced to integers");
+        assert_eq!(
+            record.get_array(0).unwrap(),
+            ArrayValue::Integer(vec![Some(2), Some(4)]),
+            "values coerced to integers"
+        );
 
-        record.set_array_by_name("flags", &vec![true, false]).unwrap();
-        assert_eq!(record.get_array_by_name("flags").unwrap(), ArrayValue::Boolean(vec![Some(true), Some(false)]));
+        record
+            .set_array_by_name("flags", &vec![true, false])
+            .unwrap();
+        assert_eq!(
+            record.get_array_by_name("flags").unwrap(),
+            ArrayValue::Boolean(vec![Some(true), Some(false)])
+        );
         record.set(2, "[\"a\",null,1]").unwrap();
-        assert_eq!(record.get_array(2).unwrap(), ArrayValue::String(vec![Some("a".into()), None, Some("1".into())]));
+        assert_eq!(
+            record.get_array(2).unwrap(),
+            ArrayValue::String(vec![Some("a".into()), None, Some("1".into())])
+        );
         record.set(3, "[\"AB\",258,0,-1,255,null]").unwrap();
         assert_eq!(
             record.get_array(3).unwrap(),
-            ArrayValue::Bytes(vec![Some(b"AB".to_vec()), Some(vec![1, 2]), Some(vec![0]), Some(vec![0xff]), Some(vec![0, 0xff]), None])
+            ArrayValue::Bytes(vec![
+                Some(b"AB".to_vec()),
+                Some(vec![1, 2]),
+                Some(vec![0]),
+                Some(vec![0xff]),
+                Some(vec![0, 0xff]),
+                None
+            ])
         );
-        assert_eq!(record.get_array(7).unwrap_err().to_string(), "API error: Unknown array type: null");
+        assert_eq!(
+            record.get_array(7).unwrap_err().to_string(),
+            "API error: Unknown array type: null"
+        );
 
         record.set_vector(4, &[1.0, -2.5, 3.25]).unwrap();
         assert_eq!(record.get_vector(4).unwrap(), [1.0, -2.5, 3.25]);
-        assert_eq!(record.get_array(4).unwrap(), ArrayValue::Vector(vec![1.0, -2.5, 3.25]));
+        assert_eq!(
+            record.get_array(4).unwrap(),
+            ArrayValue::Vector(vec![1.0, -2.5, 3.25])
+        );
         assert_eq!(
             record.set_vector(4, &[1.0]).unwrap_err().to_string(),
             "API error: Unmatched vector dimensions: found 1 but expected 3"
         );
-        assert_eq!(record.set_vector(0, &[1.0]).unwrap_err().to_string(), "API error: Not a vector column");
+        assert_eq!(
+            record.set_vector(0, &[1.0]).unwrap_err().to_string(),
+            "API error: Not a vector column"
+        );
         record.set_vector_text(4, "[4, 5, 6]").unwrap();
         assert_eq!(record.get_vector_by_name("v").unwrap(), [4.0, 5.0, 6.0]);
 
-        record.set_json(5, &serde_json::json!({"a": [1, 2]})).unwrap();
+        record
+            .set_json(5, &serde_json::json!({"a": [1, 2]}))
+            .unwrap();
         assert_eq!(record.get_string(5), Some(r#"{"a":[1,2]}"#));
         assert_eq!(record.get_json(5).unwrap()["a"], serde_json::json!([1, 2]));
         record.set_json_by_name("doc", &r#"{"b":true}"#).unwrap();
-        assert_eq!(record.get_json_by_name("doc").unwrap()["b"], serde_json::json!(true), "text as it is");
+        assert_eq!(
+            record.get_json_by_name("doc").unwrap()["b"],
+            serde_json::json!(true),
+            "text as it is"
+        );
         record.set_json(5, &None::<String>).unwrap();
         assert!(record.get(5).unwrap().is_null());
 
@@ -3252,7 +3807,11 @@ mod tests {
         record.set_decimal_by_name("price", 1.5).unwrap();
         assert_eq!(record.get_string(6), Some("1.5"));
         record.set_decimal(6, 100).unwrap();
-        assert_eq!(record.get_string(6), Some("100."), "the trailing zeros go; the point stays");
+        assert_eq!(
+            record.get_string(6),
+            Some("100."),
+            "the trailing zeros go; the point stays"
+        );
         record.set_decimal(6, "12.345").unwrap();
         assert_eq!(record.get_string(6), Some("12.345"), "text as it is");
         assert_eq!(
@@ -3264,8 +3823,15 @@ mod tests {
             "Configuration error: A decimal cannot hold NaN"
         );
 
-        let map: Vec<&str> = record.data_map().into_iter().map(|(name, _)| name).collect();
-        assert_eq!(map, ["ints", "flags", "words", "blobs", "v", "doc", "price", "plain"]);
+        let map: Vec<&str> = record
+            .data_map()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(
+            map,
+            ["ints", "flags", "words", "blobs", "v", "doc", "price", "plain"]
+        );
     }
 }
 
@@ -3273,7 +3839,10 @@ mod tests {
 #[cfg(test)]
 mod record_type_tests {
     use super::*;
-    use crate::{avro_schema, AvroSchemaBuilder, KineticaColumnProperties, KineticaRecord, TypePropertiesBuilder};
+    use crate::{
+        avro_schema, AvroSchemaBuilder, KineticaColumnProperties, KineticaRecord,
+        TypePropertiesBuilder,
+    };
 
     #[derive(serde::Serialize, Default)]
     struct Order {
@@ -3294,7 +3863,10 @@ mod record_type_tests {
 
         fn type_properties() -> HashMap<String, Vec<String>> {
             TypePropertiesBuilder::new()
-                .column("id", KineticaColumnProperties::new().primary_key().shard_key())
+                .column(
+                    "id",
+                    KineticaColumnProperties::new().primary_key().shard_key(),
+                )
                 .column("customer", KineticaColumnProperties::new().char_n(16))
                 .column("paid", KineticaColumnProperties::new().boolean())
                 .build()
@@ -3318,7 +3890,10 @@ mod record_type_tests {
                 ("paid", ColumnType::Boolean, false),
             ]
         );
-        assert!(record_type.get_column_by_name("id").unwrap().has_property("primary_key"));
+        assert!(record_type
+            .get_column_by_name("id")
+            .unwrap()
+            .has_property("primary_key"));
     }
 }
 
@@ -3341,16 +3916,29 @@ mod date_time_recipe_tests {
 
     fn date(text: &str, read: &Read, offset: FixedOffset) -> String {
         match read {
-            Read::Date(format) => NaiveDate::parse_from_str(text, format).unwrap().format(DATE).to_string(),
-            Read::DateTime(format) => NaiveDateTime::parse_from_str(text, format).unwrap().format(DATE).to_string(),
-            Read::Zoned => DateTime::parse_from_rfc3339(text).unwrap().with_timezone(&offset).format(DATE).to_string(),
+            Read::Date(format) => NaiveDate::parse_from_str(text, format)
+                .unwrap()
+                .format(DATE)
+                .to_string(),
+            Read::DateTime(format) => NaiveDateTime::parse_from_str(text, format)
+                .unwrap()
+                .format(DATE)
+                .to_string(),
+            Read::Zoned => DateTime::parse_from_rfc3339(text)
+                .unwrap()
+                .with_timezone(&offset)
+                .format(DATE)
+                .to_string(),
             Read::Time(_) => unreachable!(),
         }
     }
 
     fn time(text: &str, read: &Read, offset: FixedOffset) -> String {
         match read {
-            Read::Time(format) => NaiveTime::parse_from_str(text, format).unwrap().format(TIME).to_string(),
+            Read::Time(format) => NaiveTime::parse_from_str(text, format)
+                .unwrap()
+                .format(TIME)
+                .to_string(),
             // A time with an offset, on any day
             Read::Zoned => DateTime::parse_from_rfc3339(&format!("2000-01-01T{text}"))
                 .unwrap()
@@ -3363,11 +3951,20 @@ mod date_time_recipe_tests {
 
     fn datetime(text: &str, read: &Read, offset: FixedOffset) -> String {
         match read {
-            Read::Date(format) => {
-                NaiveDate::parse_from_str(text, format).unwrap().and_time(NaiveTime::MIN).format(DATETIME).to_string()
-            }
-            Read::DateTime(format) => NaiveDateTime::parse_from_str(text, format).unwrap().format(DATETIME).to_string(),
-            Read::Zoned => DateTime::parse_from_rfc3339(text).unwrap().with_timezone(&offset).format(DATETIME).to_string(),
+            Read::Date(format) => NaiveDate::parse_from_str(text, format)
+                .unwrap()
+                .and_time(NaiveTime::MIN)
+                .format(DATETIME)
+                .to_string(),
+            Read::DateTime(format) => NaiveDateTime::parse_from_str(text, format)
+                .unwrap()
+                .format(DATETIME)
+                .to_string(),
+            Read::Zoned => DateTime::parse_from_rfc3339(text)
+                .unwrap()
+                .with_timezone(&offset)
+                .format(DATETIME)
+                .to_string(),
             Read::Time(_) => unreachable!(),
         }
     }
@@ -3378,28 +3975,151 @@ mod date_time_recipe_tests {
     #[test]
     fn the_recipe_writes_the_expected_text() {
         let cases: &[(&str, &str, Read, &str, &str)] = &[
-            ("d", "2024-01-15", Read::Date("%Y-%m-%d"), "2024-01-15", "2024-01-15"),
-            ("d", "01/15/2024", Read::Date("%m/%d/%Y"), "2024-01-15", "2024-01-15"),
-            ("d", "15.01.2024", Read::Date("%d.%m.%Y"), "2024-01-15", "2024-01-15"),
-            ("d", "2024-01-15 23:30", Read::DateTime("%Y-%m-%d %H:%M"), "2024-01-15", "2024-01-15"),
-            ("d", "2024-01-15T23:30:00Z", Read::Zoned, "2024-01-16", "2024-01-15"),
-            ("d", "2024-01-15T20:00:00-05:00", Read::Zoned, "2024-01-16", "2024-01-15"),
-            ("t", "10:30", Read::Time("%H:%M"), "10:30:00.000", "10:30:00.000"),
-            ("t", "10:30:45", Read::Time("%H:%M:%S"), "10:30:45.000", "10:30:45.000"),
-            ("t", "10:30:45.123999", Read::Time("%H:%M:%S%.f"), "10:30:45.123", "10:30:45.123"),
-            ("t", "10:30:45.5", Read::Time("%H:%M:%S%.f"), "10:30:45.500", "10:30:45.500"),
-            ("t", "10:30:00Z", Read::Zoned, "16:00:00.000", "05:30:00.000"),
-            ("t", "23:30:00+05:30", Read::Zoned, "23:30:00.000", "13:00:00.000"),
-            ("dt", "2024-01-15", Read::Date("%Y-%m-%d"), "2024-01-15 00:00:00.000", "2024-01-15 00:00:00.000"),
-            ("dt", "2024-01-15 10:30", Read::DateTime("%Y-%m-%d %H:%M"), "2024-01-15 10:30:00.000", "2024-01-15 10:30:00.000"),
-            ("dt", "01/15/2024 10:30:45", Read::DateTime("%m/%d/%Y %H:%M:%S"), "2024-01-15 10:30:45.000", "2024-01-15 10:30:45.000"),
-            ("dt", "15.01.2024 10:30:45.123456", Read::DateTime("%d.%m.%Y %H:%M:%S%.f"), "2024-01-15 10:30:45.123", "2024-01-15 10:30:45.123"),
-            ("dt", "2024-01-15T10:30:00Z", Read::Zoned, "2024-01-15 16:00:00.000", "2024-01-15 05:30:00.000"),
-            ("dt", "2024-07-15T10:30:00Z", Read::Zoned, "2024-07-15 16:00:00.000", "2024-07-15 05:30:00.000"),
-            ("dt", "2024-07-15T10:30:00.987654+02:00", Read::Zoned, "2024-07-15 14:00:00.987", "2024-07-15 03:30:00.987"),
-            ("dt", "0999-01-15 10:30", Read::DateTime("%Y-%m-%d %H:%M"), "0999-01-15 10:30:00.000", "0999-01-15 10:30:00.000"),
+            (
+                "d",
+                "2024-01-15",
+                Read::Date("%Y-%m-%d"),
+                "2024-01-15",
+                "2024-01-15",
+            ),
+            (
+                "d",
+                "01/15/2024",
+                Read::Date("%m/%d/%Y"),
+                "2024-01-15",
+                "2024-01-15",
+            ),
+            (
+                "d",
+                "15.01.2024",
+                Read::Date("%d.%m.%Y"),
+                "2024-01-15",
+                "2024-01-15",
+            ),
+            (
+                "d",
+                "2024-01-15 23:30",
+                Read::DateTime("%Y-%m-%d %H:%M"),
+                "2024-01-15",
+                "2024-01-15",
+            ),
+            (
+                "d",
+                "2024-01-15T23:30:00Z",
+                Read::Zoned,
+                "2024-01-16",
+                "2024-01-15",
+            ),
+            (
+                "d",
+                "2024-01-15T20:00:00-05:00",
+                Read::Zoned,
+                "2024-01-16",
+                "2024-01-15",
+            ),
+            (
+                "t",
+                "10:30",
+                Read::Time("%H:%M"),
+                "10:30:00.000",
+                "10:30:00.000",
+            ),
+            (
+                "t",
+                "10:30:45",
+                Read::Time("%H:%M:%S"),
+                "10:30:45.000",
+                "10:30:45.000",
+            ),
+            (
+                "t",
+                "10:30:45.123999",
+                Read::Time("%H:%M:%S%.f"),
+                "10:30:45.123",
+                "10:30:45.123",
+            ),
+            (
+                "t",
+                "10:30:45.5",
+                Read::Time("%H:%M:%S%.f"),
+                "10:30:45.500",
+                "10:30:45.500",
+            ),
+            (
+                "t",
+                "10:30:00Z",
+                Read::Zoned,
+                "16:00:00.000",
+                "05:30:00.000",
+            ),
+            (
+                "t",
+                "23:30:00+05:30",
+                Read::Zoned,
+                "23:30:00.000",
+                "13:00:00.000",
+            ),
+            (
+                "dt",
+                "2024-01-15",
+                Read::Date("%Y-%m-%d"),
+                "2024-01-15 00:00:00.000",
+                "2024-01-15 00:00:00.000",
+            ),
+            (
+                "dt",
+                "2024-01-15 10:30",
+                Read::DateTime("%Y-%m-%d %H:%M"),
+                "2024-01-15 10:30:00.000",
+                "2024-01-15 10:30:00.000",
+            ),
+            (
+                "dt",
+                "01/15/2024 10:30:45",
+                Read::DateTime("%m/%d/%Y %H:%M:%S"),
+                "2024-01-15 10:30:45.000",
+                "2024-01-15 10:30:45.000",
+            ),
+            (
+                "dt",
+                "15.01.2024 10:30:45.123456",
+                Read::DateTime("%d.%m.%Y %H:%M:%S%.f"),
+                "2024-01-15 10:30:45.123",
+                "2024-01-15 10:30:45.123",
+            ),
+            (
+                "dt",
+                "2024-01-15T10:30:00Z",
+                Read::Zoned,
+                "2024-01-15 16:00:00.000",
+                "2024-01-15 05:30:00.000",
+            ),
+            (
+                "dt",
+                "2024-07-15T10:30:00Z",
+                Read::Zoned,
+                "2024-07-15 16:00:00.000",
+                "2024-07-15 05:30:00.000",
+            ),
+            (
+                "dt",
+                "2024-07-15T10:30:00.987654+02:00",
+                Read::Zoned,
+                "2024-07-15 14:00:00.987",
+                "2024-07-15 03:30:00.987",
+            ),
+            (
+                "dt",
+                "0999-01-15 10:30",
+                Read::DateTime("%Y-%m-%d %H:%M"),
+                "0999-01-15 10:30:00.000",
+                "0999-01-15 10:30:00.000",
+            ),
         ];
-        let offsets = [FixedOffset::east_opt(5 * 3600 + 1800).unwrap(), FixedOffset::west_opt(5 * 3600).unwrap()];
+        let offsets = [
+            FixedOffset::east_opt(5 * 3600 + 1800).unwrap(),
+            FixedOffset::west_opt(5 * 3600).unwrap(),
+        ];
         for (column, text, read, india, new_york) in cases {
             for (offset, expected) in offsets.iter().zip([india, new_york]) {
                 let written = match *column {

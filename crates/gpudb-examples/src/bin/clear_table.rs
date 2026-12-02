@@ -15,7 +15,7 @@
 
 use gpudb_examples::common;
 
-use gpudb_api::{Kinetica, ClearTableRequest};
+use gpudb_api::{ClearTableRequest, Kinetica};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::time::{sleep, Duration};

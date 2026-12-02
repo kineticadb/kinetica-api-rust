@@ -43,7 +43,9 @@ impl TrustStore {
 ///
 /// Fails if the store cannot be read: a file that cannot be opened or a
 /// password that does not open it.
-pub(crate) fn from_options(options: &KineticaOptions) -> Result<Option<Arc<TrustStore>>, KineticaError> {
+pub(crate) fn from_options(
+    options: &KineticaOptions,
+) -> Result<Option<Arc<TrustStore>>, KineticaError> {
     if options.bypass_ssl_cert_check {
         // Logged once, here, rather than by each HTTP client the connection
         // makes
@@ -53,22 +55,30 @@ pub(crate) fn from_options(options: &KineticaOptions) -> Result<Option<Arc<Trust
     let path = &options.trust_store_file_path;
     debug!(
         "Using {} trust store for HTTPS connections: ",
-        if path.is_empty() { "null" } else { path.as_str() }
+        if path.is_empty() {
+            "null"
+        } else {
+            path.as_str()
+        }
     );
     if path.is_empty() || options.trust_store_password.is_empty() {
         return Ok(None);
     }
-    load(path, &options.trust_store_password).map(|store| Some(Arc::new(store))).map_err(|message| {
-        error!("Error : {message}");
-        KineticaError::Config(message)
-    })
+    load(path, &options.trust_store_password)
+        .map(|store| Some(Arc::new(store)))
+        .map_err(|message| {
+            error!("Error : {message}");
+            KineticaError::Config(message)
+        })
 }
 
 /// Reads the trust store at `path`, opened with `password`.
 pub(crate) fn load(path: &str, password: &str) -> Result<TrustStore, String> {
     let data = std::fs::read(path).map_err(|e| {
         let reason = e.to_string();
-        let reason = reason.find(" (os error ").map_or(reason.as_str(), |at| &reason[..at]);
+        let reason = reason
+            .find(" (os error ")
+            .map_or(reason.as_str(), |at| &reason[..at]);
         format!("{path} ({reason})")
     })?;
     let certificates = if data.starts_with(&JKS_MAGIC) {
@@ -80,28 +90,42 @@ pub(crate) fn load(path: &str, password: &str) -> Result<TrustStore, String> {
     } else {
         pkcs12_certificates(&data, password)?
     };
-    Ok(TrustStore { path: path.to_string(), certificates })
+    Ok(TrustStore {
+        path: path.to_string(),
+        certificates,
+    })
 }
 
 /// Whether the data is PEM text.
 fn is_pem(data: &[u8]) -> bool {
-    let start = data.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(data.len());
+    let start = data
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(data.len());
     data[start..].starts_with(b"-----BEGIN")
 }
 
 /// The certificates a PKCS#12 store trusts: certificates marked as trusted,
 /// and the first certificate of each key entry.
-fn pkcs12_certificates(data: &[u8], password: &str) -> Result<Vec<CertificateDer<'static>>, String> {
+fn pkcs12_certificates(
+    data: &[u8],
+    password: &str,
+) -> Result<Vec<CertificateDer<'static>>, String> {
     use p12_keystore::{KeyStore, KeyStoreEntry, Pkcs12ImportPolicy};
-    let store = KeyStore::from_pkcs12(data, password, Pkcs12ImportPolicy::Strict).map_err(|e| match e {
-        p12_keystore::error::Error::MacError(_) => "the trust store password is incorrect".to_string(),
-        other => other.to_string(),
-    })?;
+    let store =
+        KeyStore::from_pkcs12(data, password, Pkcs12ImportPolicy::Strict).map_err(|e| match e {
+            p12_keystore::error::Error::MacError(_) => {
+                "the trust store password is incorrect".to_string()
+            }
+            other => other.to_string(),
+        })?;
     Ok(store
         .entries()
         .filter_map(|(_, entry)| match entry {
             KeyStoreEntry::Certificate(certificate) => Some(certificate.as_der().to_vec()),
-            KeyStoreEntry::PrivateKeyChain(chain) => chain.certs().first().map(|c| c.as_der().to_vec()),
+            KeyStoreEntry::PrivateKeyChain(chain) => {
+                chain.certs().first().map(|c| c.as_der().to_vec())
+            }
             _ => None,
         })
         .map(CertificateDer::from)
@@ -142,7 +166,11 @@ fn jks_certificates(data: &[u8], password: &str) -> Result<Vec<CertificateDer<'s
             }
             // A trusted certificate
             2 => certificates.push(reader.certificate(version).ok_or_else(invalid)?),
-            _ => return Err(format!("the trust store has an entry of unknown kind {tag}")),
+            _ => {
+                return Err(format!(
+                    "the trust store has an entry of unknown kind {tag}"
+                ))
+            }
         }
     }
 
@@ -208,11 +236,20 @@ pub(crate) struct TrustStoreVerifier {
 }
 
 impl TrustStoreVerifier {
-    pub(crate) fn new(store: Arc<TrustStore>, provider: Arc<rustls::crypto::CryptoProvider>) -> Self {
+    pub(crate) fn new(
+        store: Arc<TrustStore>,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> Self {
         let mut roots = RootCertStore::empty();
         roots.add_parsable_certificates(store.certificates.iter().cloned());
-        let chain = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone()).build().ok();
-        Self { store, chain, provider }
+        let chain = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+            .build()
+            .ok();
+        Self {
+            store,
+            chain,
+            provider,
+        }
     }
 }
 
@@ -226,15 +263,25 @@ impl ServerCertVerifier for TrustStoreVerifier {
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         if self.store.certificates.is_empty() {
-            error!("User supplied truststore {} contains no certificates", self.store.path);
+            error!(
+                "User supplied truststore {} contains no certificates",
+                self.store.path
+            );
         }
         // The server's own certificate, in the store
-        if self.store.certificates.iter().any(|c| c.as_ref() == end_entity.as_ref()) {
+        if self
+            .store
+            .certificates
+            .iter()
+            .any(|c| c.as_ref() == end_entity.as_ref())
+        {
             return Ok(ServerCertVerified::assertion());
         }
         // Else its chain, leading to one, whatever the server's name
         let Some(chain) = &self.chain else {
-            return Err(rustls::Error::General("the trust store holds no certificates to trust".to_string()));
+            return Err(rustls::Error::General(
+                "the trust store holds no certificates to trust".to_string(),
+            ));
         };
         match chain.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now) {
             Err(rustls::Error::InvalidCertificate(
@@ -250,7 +297,12 @@ impl ServerCertVerifier for TrustStoreVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
@@ -259,11 +311,18 @@ impl ServerCertVerifier for TrustStoreVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider.signature_verification_algorithms.supported_schemes()
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
@@ -276,14 +335,29 @@ mod tests {
     // client a connection makes.
     #[test]
     fn a_certificate_bypass_is_logged_once_at_debug() {
-        let options = KineticaOptions { bypass_ssl_cert_check: true, ..Default::default() };
+        let options = KineticaOptions {
+            bypass_ssl_cert_check: true,
+            ..Default::default()
+        };
         let (store, records) = crate::test_log::capture(|| from_options(&options));
         assert!(store.unwrap().is_none());
-        assert_eq!(records, [(log::Level::Debug, "Bypassing SSL certificate check for HTTPS connections".to_string())]);
+        assert_eq!(
+            records,
+            [(
+                log::Level::Debug,
+                "Bypassing SSL certificate check for HTTPS connections".to_string()
+            )]
+        );
 
-        let config = HttpClientConfig { bypass_ssl_cert_check: true, ..Default::default() };
+        let config = HttpClientConfig {
+            bypass_ssl_cert_check: true,
+            ..Default::default()
+        };
         let (_, records) = crate::test_log::capture(|| HyperClient::with_config(&config));
-        assert!(records.iter().all(|(level, _)| *level > log::Level::Info), "{records:?}");
+        assert!(
+            records.iter().all(|(level, _)| *level > log::Level::Info),
+            "{records:?}"
+        );
     }
     use rustls_pki_types::PrivateKeyDer;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -293,7 +367,10 @@ mod tests {
     // `changeit`; `openssl.p12` holds it too, but made by OpenSSL, without
     // the attribute that marks it as trusted.
     fn fixture(name: &str) -> String {
-        format!("{}/src/testdata/trust_store/{name}", env!("CARGO_MANIFEST_DIR"))
+        format!(
+            "{}/src/testdata/trust_store/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        )
     }
 
     // Whether the fixtures are here to test with. The public repository leaves
@@ -326,33 +403,52 @@ mod tests {
             let store = load(&fixture(name), "changeit").unwrap();
             assert_eq!(store.certificates(), [certificate()], "{name}");
         }
-        assert!(load(&fixture("openssl.p12"), "changeit").unwrap().certificates().is_empty());
+        assert!(load(&fixture("openssl.p12"), "changeit")
+            .unwrap()
+            .certificates()
+            .is_empty());
 
         assert_eq!(
             load(&fixture("truststore.jks"), "wrong").unwrap_err(),
             "the trust store is damaged, or its password is incorrect"
         );
-        assert_eq!(load(&fixture("truststore.p12"), "wrong").unwrap_err(), "the trust store password is incorrect");
+        assert_eq!(
+            load(&fixture("truststore.p12"), "wrong").unwrap_err(),
+            "the trust store password is incorrect"
+        );
         let missing = fixture("missing.p12");
-        assert_eq!(load(&missing, "changeit").unwrap_err(), format!("{missing} (No such file or directory)"));
+        assert_eq!(
+            load(&missing, "changeit").unwrap_err(),
+            format!("{missing} (No such file or directory)")
+        );
     }
 
     /// A TLS server on `host` presenting `chain`, answering every request.
-    async fn tls_server(host: &str, chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> String {
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(chain, key)
-            .unwrap();
+    async fn tls_server(
+        host: &str,
+        chain: Vec<CertificateDer<'static>>,
+        key: PrivateKeyDer<'static>,
+    ) -> String {
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(chain, key)
+        .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-        let listener = tokio::net::TcpListener::bind(format!("{host}:0")).await.unwrap();
+        let listener = tokio::net::TcpListener::bind(format!("{host}:0"))
+            .await
+            .unwrap();
         let url = format!("https://{}/", listener.local_addr().unwrap());
         tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 let acceptor = acceptor.clone();
                 tokio::spawn(async move {
-                    let Ok(mut tls) = acceptor.accept(stream).await else { return };
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
                     let mut head = Vec::new();
                     let mut byte = [0u8; 1];
                     while !head.ends_with(b"\r\n\r\n") {
@@ -361,7 +457,11 @@ mod tests {
                         }
                         head.push(byte[0]);
                     }
-                    let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+                    let _ = tls
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
                     let _ = tls.shutdown().await;
                 });
             }
@@ -382,7 +482,10 @@ mod tests {
     }
 
     fn store_of(certificates: Vec<CertificateDer<'static>>) -> TrustStore {
-        TrustStore { path: "test".to_string(), certificates }
+        TrustStore {
+            path: "test".to_string(),
+            certificates,
+        }
     }
 
     // A server is trusted by its own certificate in the store, or by a chain
@@ -397,10 +500,19 @@ mod tests {
         // which names some other host
         let key = PrivateKeyDer::from_pem_file(fixture("key.pem")).unwrap();
         let pinned = tls_server("127.0.0.171", vec![certificate()], key).await;
-        assert_eq!(request(&pinned, Some(load(&fixture("truststore.jks"), "changeit").unwrap())).await, Ok(200));
+        assert_eq!(
+            request(
+                &pinned,
+                Some(load(&fixture("truststore.jks"), "changeit").unwrap())
+            )
+            .await,
+            Ok(200)
+        );
         let refused = request(&pinned, None).await.unwrap_err();
         assert!(
-            refused.contains("<No trust store was specified, but server requires SSL certificate validation.>"),
+            refused.contains(
+                "<No trust store was specified, but server requires SSL certificate validation.>"
+            ),
             "{refused}"
         );
 
@@ -408,8 +520,12 @@ mod tests {
         // signed
         let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        ca_params.distinguished_name.push(rcgen::DnType::CommonName, "Test CA");
-        let ca = rcgen::CertifiedIssuer::self_signed(ca_params, rcgen::KeyPair::generate().unwrap()).unwrap();
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Test CA");
+        let ca =
+            rcgen::CertifiedIssuer::self_signed(ca_params, rcgen::KeyPair::generate().unwrap())
+                .unwrap();
         let leaf_key = rcgen::KeyPair::generate().unwrap();
         let leaf = rcgen::CertificateParams::new(vec!["elsewhere.example".to_string()])
             .unwrap()
@@ -421,14 +537,27 @@ mod tests {
             PrivateKeyDer::try_from(leaf_key.serialize_der()).unwrap(),
         )
         .await;
-        assert_eq!(request(&chained, Some(store_of(vec![ca.der().clone()]))).await, Ok(200));
+        assert_eq!(
+            request(&chained, Some(store_of(vec![ca.der().clone()]))).await,
+            Ok(200)
+        );
 
         // A store trusting neither
         let unrelated = rcgen::generate_simple_self_signed(vec!["x".to_string()]).unwrap();
-        let refused = request(&chained, Some(store_of(vec![unrelated.cert.der().clone()]))).await.unwrap_err();
-        assert!(refused.contains("<No trust store was specified"), "{refused}");
-        let refused = request(&chained, Some(store_of(Vec::new()))).await.unwrap_err();
-        assert!(refused.contains("the trust store holds no certificates to trust"), "{refused}");
+        let refused = request(&chained, Some(store_of(vec![unrelated.cert.der().clone()])))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.contains("<No trust store was specified"),
+            "{refused}"
+        );
+        let refused = request(&chained, Some(store_of(Vec::new())))
+            .await
+            .unwrap_err();
+        assert!(
+            refused.contains("the trust store holds no certificates to trust"),
+            "{refused}"
+        );
     }
 
     // A certificate the client does not trust fails the same way on every
@@ -439,17 +568,21 @@ mod tests {
     async fn an_untrusted_certificate_is_reported_without_a_re_send() {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
         let signed = rcgen::generate_simple_self_signed(vec!["127.0.0.174".to_string()]).unwrap();
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![signed.cert.der().clone()],
-                PrivateKeyDer::try_from(signed.signing_key.serialize_der()).unwrap(),
-            )
-            .unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![signed.cert.der().clone()],
+            PrivateKeyDer::try_from(signed.signing_key.serialize_der()).unwrap(),
+        )
+        .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-        let listener = tokio::net::TcpListener::bind("127.0.0.174:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.174:0")
+            .await
+            .unwrap();
         let url = format!("https://{}/", listener.local_addr().unwrap());
         let connections = Arc::new(AtomicUsize::new(0));
         let counted = connections.clone();
@@ -470,7 +603,10 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, crate::KineticaError::Config(_)), "{err:?}");
-        assert!(err.to_string().contains("Specify a trust store"), "with advice: {err}");
+        assert!(
+            err.to_string().contains("Specify a trust store"),
+            "with advice: {err}"
+        );
         assert_eq!(connections.load(SeqCst), 1, "not re-sent");
     }
 
@@ -482,15 +618,24 @@ mod tests {
             return;
         }
         let mut options = KineticaOptions::default();
-        options.set_trust_store_file_path(fixture("truststore.p12")).set_trust_store_password("wrong");
-        let Err(err) = crate::Kinetica::new(vec!["https://127.0.0.173:1".to_string()], options.clone()).await else {
+        options
+            .set_trust_store_file_path(fixture("truststore.p12"))
+            .set_trust_store_password("wrong");
+        let Err(err) =
+            crate::Kinetica::new(vec!["https://127.0.0.173:1".to_string()], options.clone()).await
+        else {
             panic!("the store does not open");
         };
-        assert_eq!(err.to_string(), "Configuration error: the trust store password is incorrect");
+        assert_eq!(
+            err.to_string(),
+            "Configuration error: the trust store password is incorrect"
+        );
 
         options.set_trust_store_password("");
         assert!(from_options(&options).unwrap().is_none());
-        options.set_trust_store_password("wrong").set_bypass_ssl_cert_check(true);
+        options
+            .set_trust_store_password("wrong")
+            .set_bypass_ssl_cert_check(true);
         assert!(from_options(&options).unwrap().is_none());
     }
 }

@@ -3,16 +3,16 @@
 //! This module contains the shared infrastructure used by `BulkInserter`.
 
 use crate::{
+    record_key_builder::{Column, KineticaType},
     KineticaError, RawInsertRecordsRequest, ShowTableResponse,
-    record_key_builder::{KineticaType, Column},
 };
+use parking_lot::Mutex;
 use serde::Serialize;
 use serde_avro_fast::Schema as FastSchema;
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use parking_lot::Mutex;
 use smallvec::SmallVec;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 // ============================================================================
 // Shard Key Types
@@ -221,7 +221,12 @@ impl BatchOrder {
         let mut state = self.state.lock();
         let number = state.next_ticket;
         state.next_ticket += 1;
-        send(Ticket { order: self.clone(), number, keys: Vec::new(), registered: false })
+        send(Ticket {
+            order: self.clone(),
+            number,
+            keys: Vec::new(),
+            registered: false,
+        })
     }
 
     /// Waits until `ready` holds of the state.
@@ -261,7 +266,9 @@ impl Ticket {
     /// before.
     pub(crate) async fn wait_for_turn(&mut self, keys: Vec<u64>) {
         let number = self.number;
-        self.order.wait_until(|state| state.registered == number).await;
+        self.order
+            .wait_until(|state| state.registered == number)
+            .await;
         let after = {
             let mut state = self.order.state.lock();
             let mut after = Vec::new();
@@ -280,7 +287,9 @@ impl Ticket {
         self.keys = keys;
         self.registered = true;
         self.order.turn.notify_waiters();
-        self.order.wait_until(|state| after.iter().all(|earlier| !state.unsent.contains(earlier))).await;
+        self.order
+            .wait_until(|state| after.iter().all(|earlier| !state.unsent.contains(earlier)))
+            .await;
     }
 }
 
@@ -343,7 +352,9 @@ impl WorkerUrlCache {
         // Text that is not a URL is joined as it is, though the addresses
         // here always are URLs
         let insert_url = match url::Url::parse(&base_url) {
-            Ok(url) => Arc::from(crate::gpudb::append_path_to_url(&url, "/insert/records").as_str()),
+            Ok(url) => {
+                Arc::from(crate::gpudb::append_path_to_url(&url, "/insert/records").as_str())
+            }
             Err(_) => Arc::from(format!("{}/insert/records", base_url.trim_end_matches('/'))),
         };
         Self { insert_url }
@@ -455,7 +466,11 @@ pub(crate) fn encode_insert_records_body<T: Serialize>(
         let mut record_bytes = Vec::with_capacity(256);
         for (index, record) in records.iter().enumerate() {
             record_bytes.clear();
-            match serde_avro_fast::to_datum(record.as_ref(), std::mem::take(&mut record_bytes), &mut config) {
+            match serde_avro_fast::to_datum(
+                record.as_ref(),
+                std::mem::take(&mut record_bytes),
+                &mut config,
+            ) {
                 Ok(bytes) => {
                     write_avro_long(&mut body, bytes.len() as i64);
                     body.extend_from_slice(&bytes);
@@ -483,7 +498,9 @@ pub(crate) fn encode_insert_records_body<T: Serialize>(
 // ============================================================================
 
 /// Build KineticaType from ShowTableResponse
-pub(crate) fn build_kinetica_type(table_resp: &ShowTableResponse) -> Result<KineticaType, KineticaError> {
+pub(crate) fn build_kinetica_type(
+    table_resp: &ShowTableResponse,
+) -> Result<KineticaType, KineticaError> {
     if table_resp.type_schemas.is_empty() {
         return Err(KineticaError::Internal);
     }
@@ -493,7 +510,8 @@ pub(crate) fn build_kinetica_type(table_resp: &ShowTableResponse) -> Result<Kine
     let schema: serde_json::Value = serde_json::from_str(schema_str)
         .map_err(|e| KineticaError::Avro(format!("Failed to parse schema JSON: {e}")))?;
 
-    let fields = schema.get("fields")
+    let fields = schema
+        .get("fields")
         .and_then(|f| f.as_array())
         .ok_or_else(|| KineticaError::Avro("Schema missing fields array".into()))?;
 
@@ -507,7 +525,8 @@ pub(crate) fn build_kinetica_type(table_resp: &ShowTableResponse) -> Result<Kine
     let mut columns = Vec::new();
 
     for field in fields {
-        let name = field.get("name")
+        let name = field
+            .get("name")
             .and_then(|n| n.as_str())
             .ok_or_else(|| KineticaError::Avro("Field missing name".into()))?
             .to_string();
@@ -517,9 +536,7 @@ pub(crate) fn build_kinetica_type(table_resp: &ShowTableResponse) -> Result<Kine
         let data_type = extract_data_type(avro_type)?;
 
         // Get properties for this column
-        let col_props = properties.get(&name)
-            .cloned()
-            .unwrap_or_default();
+        let col_props = properties.get(&name).cloned().unwrap_or_default();
 
         // The key type is resolved from the base type and the properties
         // together; see ShardColumnType.
@@ -534,7 +551,9 @@ pub(crate) fn build_kinetica_type(table_resp: &ShowTableResponse) -> Result<Kine
 }
 
 /// Extract base data type from Avro type definition
-pub(crate) fn extract_data_type(avro_type: Option<&serde_json::Value>) -> Result<String, KineticaError> {
+pub(crate) fn extract_data_type(
+    avro_type: Option<&serde_json::Value>,
+) -> Result<String, KineticaError> {
     match avro_type {
         Some(serde_json::Value::String(s)) => Ok(s.clone()),
         Some(serde_json::Value::Array(arr)) => {
@@ -567,7 +586,9 @@ pub(crate) fn extract_data_type(avro_type: Option<&serde_json::Value>) -> Result
 /// Get a Vec from the batch pool or create a new one with the specified capacity.
 #[inline]
 pub(crate) fn pooled_vec<T>(pool: &Mutex<Vec<Vec<Arc<T>>>>, batch_size: usize) -> Vec<Arc<T>> {
-    pool.lock().pop().unwrap_or_else(|| Vec::with_capacity(batch_size))
+    pool.lock()
+        .pop()
+        .unwrap_or_else(|| Vec::with_capacity(batch_size))
 }
 
 /// Return a Vec to the batch pool for reuse.
@@ -714,7 +735,10 @@ fn random_rank(routing_table: &[i32]) -> i32 {
 }
 
 /// The queue serving `rank`.
-fn worker_for_rank(rank: i32, rank_to_worker_array: &[Option<usize>]) -> Result<usize, RouteFailure> {
+fn worker_for_rank(
+    rank: i32,
+    rank_to_worker_array: &[Option<usize>],
+) -> Result<usize, RouteFailure> {
     // Map rank to worker index using array lookup (faster than HashMap). An
     // empty slot is a rank removed from the cluster, and an out-of-range rank
     // means the mapping is ahead of the worker list; neither can serve the
@@ -838,7 +862,10 @@ mod removed_rank_routing_tests {
         let mut counts = [0usize; 3];
         for _ in 0..4000 {
             let worker = compute_worker_index_from_values(
-                &[("a", ShardKeyValue::Int(1))], &unkeyed, &routing_table, &rank_to_worker,
+                &[("a", ShardKeyValue::Int(1))],
+                &unkeyed,
+                &routing_table,
+                &rank_to_worker,
             )
             .expect("routed");
             counts[worker] += 1;
@@ -847,14 +874,20 @@ mod removed_rank_routing_tests {
         // Every worker gets records, the one holding two shards about twice as
         // many; the bounds are loose enough never to fail by chance.
         assert!(counts.iter().all(|&c| c > 600), "counts: {counts:?}");
-        assert!(counts[2] > counts[0] && counts[2] > counts[1], "counts: {counts:?}");
+        assert!(
+            counts[2] > counts[0] && counts[2] > counts[1],
+            "counts: {counts:?}"
+        );
     }
 
     #[test]
     fn a_table_without_a_key_still_needs_the_shard_mapping() {
         let unkeyed = builder(&[("a", "int", &[])]);
         let routed = compute_worker_index_from_values(
-            &[("a", ShardKeyValue::Int(1))], &unkeyed, &[], &[None, Some(0)],
+            &[("a", ShardKeyValue::Int(1))],
+            &unkeyed,
+            &[],
+            &[None, Some(0)],
         );
         assert!(matches!(routed, Err(RouteFailure::NoShardMapping)));
     }
@@ -865,11 +898,17 @@ mod removed_rank_routing_tests {
         let routing_table = [1, 2, 3, 3];
         let rank_to_worker = [None, Some(0), Some(1), Some(2)];
 
-        let key = keyed.build_typed(&[("a", ShardKeyValue::Int(42))]).expect("built").expect("key");
+        let key = keyed
+            .build_typed(&[("a", ShardKeyValue::Int(42))])
+            .expect("built")
+            .expect("key");
         let expected = rank_to_worker[key.route(&routing_table) + 1].expect("live rank");
         for _ in 0..10 {
             let worker = compute_worker_index_from_values(
-                &[("a", ShardKeyValue::Int(42))], &keyed, &routing_table, &rank_to_worker,
+                &[("a", ShardKeyValue::Int(42))],
+                &keyed,
+                &routing_table,
+                &rank_to_worker,
             );
             assert_eq!(worker.expect("routed"), expected);
         }
@@ -892,19 +931,28 @@ mod insert_body_tests {
             r#"{"type":"record","name":"Rec","fields":[{"name":"id","type":"long"},{"name":"name","type":"string"}]}"#,
         )
         .unwrap();
-        let request = crate::parse_fast_schema(crate::KineticaRecord::avro_schema(&RawInsertRecordsRequest {
-            table_name: String::new(),
-            list: Vec::new(),
-            list_str: Vec::new(),
-            list_encoding: String::new(),
-            options: HashMap::new(),
-        }))
+        let request = crate::parse_fast_schema(crate::KineticaRecord::avro_schema(
+            &RawInsertRecordsRequest {
+                table_name: String::new(),
+                list: Vec::new(),
+                list_str: Vec::new(),
+                list_encoding: String::new(),
+                options: HashMap::new(),
+            },
+        ))
         .unwrap();
         (record, request)
     }
 
     fn records(n: i64) -> Vec<Arc<Rec>> {
-        (0..n).map(|i| Arc::new(Rec { id: i * 7_919, name: "n".repeat((i % 300) as usize) })).collect()
+        (0..n)
+            .map(|i| {
+                Arc::new(Rec {
+                    id: i * 7_919,
+                    name: "n".repeat((i % 300) as usize),
+                })
+            })
+            .collect()
     }
 
     /// The request as it was sent before: each record encoded alone, then the
@@ -915,7 +963,10 @@ mod insert_body_tests {
         options: &HashMap<String, String>,
         records: &[Arc<Rec>],
     ) -> RawInsertRecordsRequest {
-        let list = records.iter().map(|r| ByteBuf::from(crate::encode_single(record_schema, r.as_ref()).unwrap())).collect();
+        let list = records
+            .iter()
+            .map(|r| ByteBuf::from(crate::encode_single(record_schema, r.as_ref()).unwrap()))
+            .collect();
         RawInsertRecordsRequest {
             table_name: table.to_string(),
             list,
@@ -936,11 +987,25 @@ mod insert_body_tests {
     fn the_body_is_the_serialized_request() {
         let schemas = schemas();
         let options = HashMap::from([("update_on_existing_pk".to_string(), "true".to_string())]);
-        for (table, n) in [("t", 1), ("perf.t", 63), (&*"long_".repeat(30), 1000), ("t", 0)] {
+        for (table, n) in [
+            ("t", 1),
+            ("perf.t", 63),
+            (&*"long_".repeat(30), 1000),
+            ("t", 0),
+        ] {
             for options in [&HashMap::new(), &options] {
                 let records = records(n);
-                let (body, failures) = encode_insert_records_body(&schemas.0, &schemas.1, table, options, &records).unwrap();
-                assert_eq!(body, to_bytes(&schemas.1, &serialized(&schemas.0, table, options, &records)), "{table}, {n}");
+                let (body, failures) =
+                    encode_insert_records_body(&schemas.0, &schemas.1, table, options, &records)
+                        .unwrap();
+                assert_eq!(
+                    body,
+                    to_bytes(
+                        &schemas.1,
+                        &serialized(&schemas.0, table, options, &records)
+                    ),
+                    "{table}, {n}"
+                );
                 assert!(failures.is_empty());
             }
         }
@@ -951,11 +1016,14 @@ mod insert_body_tests {
     #[test]
     fn the_body_reads_back_as_the_request() {
         let schemas = schemas();
-        let options: HashMap<String, String> =
-            (0..20).map(|i| (format!("option_{i}"), "v".repeat(i))).collect();
+        let options: HashMap<String, String> = (0..20)
+            .map(|i| (format!("option_{i}"), "v".repeat(i)))
+            .collect();
         let records = records(500);
-        let (body, _) = encode_insert_records_body(&schemas.0, &schemas.1, "s.t", &options, &records).unwrap();
-        let read: RawInsertRecordsRequest = serde_avro_fast::from_datum_slice(&body, &schemas.1).unwrap();
+        let (body, _) =
+            encode_insert_records_body(&schemas.0, &schemas.1, "s.t", &options, &records).unwrap();
+        let read: RawInsertRecordsRequest =
+            serde_avro_fast::from_datum_slice(&body, &schemas.1).unwrap();
         let expected = serialized(&schemas.0, "s.t", &options, &records);
         assert_eq!(read.table_name, expected.table_name);
         assert_eq!(read.list, expected.list);
@@ -969,7 +1037,8 @@ mod insert_body_tests {
     #[test]
     fn a_record_that_does_not_encode_is_sent_empty_and_reported() {
         use crate::generic_record::{Column, ColumnType, GenericRecord, RecordValue, Type};
-        let record_type = Arc::new(Type::new("t", vec![Column::new("id", ColumnType::Integer)]).unwrap());
+        let record_type =
+            Arc::new(Type::new("t", vec![Column::new("id", ColumnType::Integer)]).unwrap());
         let record_schema = crate::parse_fast_schema(record_type.schema_string()).unwrap();
         let (_, request_schema) = schemas();
         let record = |value: RecordValue| {
@@ -985,8 +1054,14 @@ mod insert_body_tests {
             record(RecordValue::Int(5)),
         ];
 
-        let (body, failures) =
-            encode_insert_records_body(&record_schema, &request_schema, "t", &HashMap::new(), &records).unwrap();
+        let (body, failures) = encode_insert_records_body(
+            &record_schema,
+            &request_schema,
+            "t",
+            &HashMap::new(),
+            &records,
+        )
+        .unwrap();
         assert_eq!(
             failures,
             vec![
@@ -996,9 +1071,23 @@ mod insert_body_tests {
                 (3, "Could not encode object: record :: null value for (non-nullable) int at type_name.id".to_string()),
             ]
         );
-        let read: RawInsertRecordsRequest = serde_avro_fast::from_datum_slice(&body, &request_schema).unwrap();
-        let encoded = |id: i32| ByteBuf::from(crate::encode_single(&record_schema, &*record(RecordValue::Int(id))).unwrap());
-        assert_eq!(read.list, vec![encoded(1), ByteBuf::new(), encoded(3), ByteBuf::new(), encoded(5)]);
+        let read: RawInsertRecordsRequest =
+            serde_avro_fast::from_datum_slice(&body, &request_schema).unwrap();
+        let encoded = |id: i32| {
+            ByteBuf::from(
+                crate::encode_single(&record_schema, &*record(RecordValue::Int(id))).unwrap(),
+            )
+        };
+        assert_eq!(
+            read.list,
+            vec![
+                encoded(1),
+                ByteBuf::new(),
+                encoded(3),
+                ByteBuf::new(),
+                encoded(5)
+            ]
+        );
     }
 
     // A record type that is not a GenericRecord fails with its encoder's
@@ -1011,11 +1100,25 @@ mod insert_body_tests {
             id: String,
             name: String,
         }
-        let records = vec![Arc::new(Wrong { id: "x".into(), name: "n".into() })];
-        let (_, failures) =
-            encode_insert_records_body(&record_schema, &request_schema, "t", &HashMap::new(), &records).unwrap();
+        let records = vec![Arc::new(Wrong {
+            id: "x".into(),
+            name: "n".into(),
+        })];
+        let (_, failures) = encode_insert_records_body(
+            &record_schema,
+            &request_schema,
+            "t",
+            &HashMap::new(),
+            &records,
+        )
+        .unwrap();
         assert_eq!(failures.len(), 1);
-        assert!(failures[0].1.starts_with("Could not encode object: record :: "), "{failures:?}");
+        assert!(
+            failures[0]
+                .1
+                .starts_with("Could not encode object: record :: "),
+            "{failures:?}"
+        );
     }
 
     #[test]
@@ -1031,7 +1134,10 @@ mod insert_body_tests {
         assert_eq!(write(63), [126]);
         assert_eq!(write(64), [0x80, 1]);
         assert_eq!(write(-65), [0x81, 1]);
-        assert_eq!(write(i64::MAX), [0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1]);
+        assert_eq!(
+            write(i64::MAX),
+            [0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1]
+        );
     }
 }
 
@@ -1049,13 +1155,21 @@ mod stripe_tests {
         assert!((0..1000).all(|_| current_thread_stripe(STRIPES) == mine));
 
         let others: Vec<usize> = (0..8)
-            .map(|_| std::thread::spawn(|| current_thread_stripe(STRIPES)).join().unwrap())
+            .map(|_| {
+                std::thread::spawn(|| current_thread_stripe(STRIPES))
+                    .join()
+                    .unwrap()
+            })
             .collect();
         let mut all = others.clone();
         all.push(mine);
         all.sort_unstable();
         all.dedup();
-        assert_eq!(all.len(), 9, "each thread has a stripe of its own: {mine} and {others:?}");
+        assert_eq!(
+            all.len(),
+            9,
+            "each thread has a stripe of its own: {mine} and {others:?}"
+        );
     }
 
     #[test]
@@ -1063,7 +1177,11 @@ mod stripe_tests {
         for stripes in [1, 2, 3, 12] {
             assert!(current_thread_stripe(stripes) < stripes);
         }
-        assert_eq!(current_thread_stripe(0), 0, "a queue cannot have no stripes, but this does not divide by zero");
+        assert_eq!(
+            current_thread_stripe(0),
+            0,
+            "a queue cannot have no stripes, but this does not divide by zero"
+        );
     }
 }
 
@@ -1075,7 +1193,9 @@ mod batch_order_tests {
     use std::time::Duration;
 
     fn tickets(order: &Arc<BatchOrder>, count: usize) -> Vec<Ticket> {
-        (0..count).map(|_| order.dispatch(|ticket| ticket)).collect()
+        (0..count)
+            .map(|_| order.dispatch(|ticket| ticket))
+            .collect()
     }
 
     /// Each waits for the ones dispatched before it, whatever order the
@@ -1098,7 +1218,10 @@ mod batch_order_tests {
             }));
         }
         for task in tasks {
-            tokio::time::timeout(Duration::from_secs(5), task).await.expect("no batch waits forever").unwrap();
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("no batch waits forever")
+                .unwrap();
         }
         assert_eq!(*sent.lock(), [0, 1, 2, 3, 4]);
     }
@@ -1118,6 +1241,9 @@ mod batch_order_tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert!(!waiting.is_finished(), "still behind the first");
         drop(first);
-        tokio::time::timeout(Duration::from_secs(2), waiting).await.expect("the turn came").unwrap();
+        tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("the turn came")
+            .unwrap();
     }
 }

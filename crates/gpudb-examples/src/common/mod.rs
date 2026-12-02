@@ -56,14 +56,13 @@ pub fn connection_config() -> (Vec<String>, KineticaOptions) {
         .unwrap_or(false);
 
     let mut options = KineticaOptions::new();
-    options.set_username(username)
-           .set_password(password)
-           // On-prem deployments commonly present a self-signed certificate;
-           // set KINETICA_BYPASS_SSL=1 to accept it.
-           .set_bypass_ssl_cert_check(
-               std::env::var("KINETICA_BYPASS_SSL").as_deref() == Ok("1"),
-           )
-           .set_use_snappy(use_snappy);
+    options
+        .set_username(username)
+        .set_password(password)
+        // On-prem deployments commonly present a self-signed certificate;
+        // set KINETICA_BYPASS_SSL=1 to accept it.
+        .set_bypass_ssl_cert_check(std::env::var("KINETICA_BYPASS_SSL").as_deref() == Ok("1"))
+        .set_use_snappy(use_snappy);
 
     (vec![url], options)
 }

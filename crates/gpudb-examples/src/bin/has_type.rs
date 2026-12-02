@@ -12,7 +12,7 @@
 
 use gpudb_examples::common;
 
-use gpudb_api::{Kinetica, HasTypeRequest};
+use gpudb_api::{HasTypeRequest, Kinetica};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -62,7 +62,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         match kinetica.has_type_raw(&request).await {
             Ok(response) => {
-                let status = if response.type_exists { "✓ EXISTS" } else { "✗ DOES NOT EXIST" };
+                let status = if response.type_exists {
+                    "✓ EXISTS"
+                } else {
+                    "✗ DOES NOT EXIST"
+                };
                 println!("  Checking '{type_name}'... {status}");
             }
             Err(e) => {

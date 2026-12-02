@@ -2,7 +2,7 @@
 //!
 //! Run with: cargo run -p gpudb-examples --bin cleanup_all
 
-use gpudb_api::{Kinetica, ExecuteSqlRequest, KineticaError};
+use gpudb_api::{ExecuteSqlRequest, Kinetica, KineticaError};
 use std::sync::Arc;
 
 #[tokio::main]
@@ -13,12 +13,12 @@ async fn main() -> Result<(), KineticaError> {
 
     println!("Cleaning up all test/example schemas and tables from {url}...");
     println!("{}", "=".repeat(60));
-    
+
     // All schemas to drop (CASCADE will drop all contained tables)
     let schemas = vec![
         // Example schemas
         "complete_workflow",
-        "bulk_insert_mt_fast", 
+        "bulk_insert_mt_fast",
         "bulk_insert_mt_json",
         "bulk_insert_mt_bin",
         "insert_and_get_records_json",
@@ -88,27 +88,26 @@ async fn main() -> Result<(), KineticaError> {
         "test_agg_groupby_limit",
         "test_context",
     ];
-    
+
     // Standalone tables (not in a schema)
-    let tables = vec![
-        "employees",
-        "employee_data",
-        "load_gen_test",
-    ];
-    
+    let tables = vec!["employees", "employee_data", "load_gen_test"];
+
     let mut dropped_schemas = 0;
     let mut dropped_tables = 0;
-    
+
     // Drop schemas
     for schema in &schemas {
         let sql = format!("DROP SCHEMA IF EXISTS {schema} CASCADE");
-        match kinetica.execute_sql_raw(&ExecuteSqlRequest {
-            statement: sql,
-            offset: 0,
-            limit: -9999,
-            encoding: "json".to_string(),
-            ..Default::default()
-        }).await {
+        match kinetica
+            .execute_sql_raw(&ExecuteSqlRequest {
+                statement: sql,
+                offset: 0,
+                limit: -9999,
+                encoding: "json".to_string(),
+                ..Default::default()
+            })
+            .await
+        {
             Ok(_) => {
                 println!("  Dropped schema: {schema}");
                 dropped_schemas += 1;
@@ -122,17 +121,20 @@ async fn main() -> Result<(), KineticaError> {
             }
         }
     }
-    
+
     // Drop standalone tables
     for table in &tables {
         let sql = format!("DROP TABLE IF EXISTS {table}");
-        match kinetica.execute_sql_raw(&ExecuteSqlRequest {
-            statement: sql,
-            offset: 0,
-            limit: -9999,
-            encoding: "json".to_string(),
-            ..Default::default()
-        }).await {
+        match kinetica
+            .execute_sql_raw(&ExecuteSqlRequest {
+                statement: sql,
+                offset: 0,
+                limit: -9999,
+                encoding: "json".to_string(),
+                ..Default::default()
+            })
+            .await
+        {
             Ok(_) => {
                 println!("  Dropped table: {table}");
                 dropped_tables += 1;
@@ -145,9 +147,9 @@ async fn main() -> Result<(), KineticaError> {
             }
         }
     }
-    
+
     println!("{}", "=".repeat(60));
     println!("Cleanup complete: {dropped_schemas} schemas, {dropped_tables} tables processed");
-    
+
     Ok(())
 }

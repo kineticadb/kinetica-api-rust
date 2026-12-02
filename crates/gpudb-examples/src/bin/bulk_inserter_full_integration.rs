@@ -80,9 +80,9 @@
 
 use gpudb_api::{
     BatchInsertionListener, BatchInsertionResult, BulkInserter, BulkInserterOptions,
-    CreateSchemaRequest, CreateTableRequest, CreateTypeRequest, ExecuteSqlRequest,
-    FlushOptions, Kinetica, KineticaError, KineticaRecord,
-    ShardKeyExtractor, ShardKeyValue, ShardKeyValues, TypePropertiesBuilder,
+    CreateSchemaRequest, CreateTableRequest, CreateTypeRequest, ExecuteSqlRequest, FlushOptions,
+    Kinetica, KineticaError, KineticaRecord, ShardKeyExtractor, ShardKeyValue, ShardKeyValues,
+    TypePropertiesBuilder,
 };
 use gpudb_examples::common::connection_config;
 use smallvec::smallvec;
@@ -257,8 +257,16 @@ impl BatchStatsListener {
         BatchStats {
             total_batches: batches,
             total_records: records,
-            avg_encode_ms: if batches > 0 { encode_ms as f64 / batches as f64 } else { 0.0 },
-            avg_network_ms: if batches > 0 { network_ms as f64 / batches as f64 } else { 0.0 },
+            avg_encode_ms: if batches > 0 {
+                encode_ms as f64 / batches as f64
+            } else {
+                0.0
+            },
+            avg_network_ms: if batches > 0 {
+                network_ms as f64 / batches as f64
+            } else {
+                0.0
+            },
             failed_batches: failed,
         }
     }
@@ -267,9 +275,12 @@ impl BatchStatsListener {
 impl BatchInsertionListener for BatchStatsListener {
     fn on_batch_inserted(&self, result: &BatchInsertionResult) {
         self.total_batches.fetch_add(1, Ordering::Relaxed);
-        self.total_records.fetch_add(result.batch_size as u64, Ordering::Relaxed);
-        self.total_encode_ms.fetch_add(result.encode_time_ms as u64, Ordering::Relaxed);
-        self.total_network_ms.fetch_add(result.network_time_ms as u64, Ordering::Relaxed);
+        self.total_records
+            .fetch_add(result.batch_size as u64, Ordering::Relaxed);
+        self.total_encode_ms
+            .fetch_add(result.encode_time_ms as u64, Ordering::Relaxed);
+        self.total_network_ms
+            .fetch_add(result.network_time_ms as u64, Ordering::Relaxed);
 
         if !result.success {
             self.failed_batches.fetch_add(1, Ordering::Relaxed);
@@ -323,8 +334,9 @@ struct Monitor<T> {
     prev_timestamp: RwLock<Instant>,
 }
 
-impl<T: serde::Serialize + KineticaRecord + ShardKeyExtractor + Send + Sync + 'static + Default>
-    Monitor<T>
+impl<
+        T: serde::Serialize + KineticaRecord + ShardKeyExtractor + Send + Sync + 'static + Default,
+    > Monitor<T>
 {
     fn new(inserter: Arc<BulkInserter<T>>) -> Self {
         Self {
@@ -393,8 +405,16 @@ async fn run_producer(
     running: Arc<AtomicBool>,
     stats: Arc<ProducerStats>,
 ) -> Result<usize, KineticaError> {
-    let locations = ["warehouse-a", "warehouse-b", "factory-1", "factory-2",
-        "office-hq", "office-branch", "datacenter-1", "datacenter-2"];
+    let locations = [
+        "warehouse-a",
+        "warehouse-b",
+        "factory-1",
+        "factory-2",
+        "office-hq",
+        "office-branch",
+        "datacenter-1",
+        "datacenter-2",
+    ];
 
     let batch_size = 1000;
     let mut total_sent = 0;
@@ -417,12 +437,16 @@ async fn run_producer(
             })
             .collect();
 
-        stats.records_generated.fetch_add(records_in_batch as u64, Ordering::Relaxed);
+        stats
+            .records_generated
+            .fetch_add(records_in_batch as u64, Ordering::Relaxed);
 
         // Insert batch with backpressure control
         inserter.insert_batch(batch)?;
 
-        stats.records_queued.fetch_add(records_in_batch as u64, Ordering::Relaxed);
+        stats
+            .records_queued
+            .fetch_add(records_in_batch as u64, Ordering::Relaxed);
         stats.batches_sent.fetch_add(1, Ordering::Relaxed);
 
         total_sent += records_in_batch;
@@ -475,7 +499,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  Kinetica URL: {url}");
     println!("  Producers: {}", config.num_producers);
     println!("  Records per producer: {}", config.records_per_producer);
-    println!("  Total records: {}", config.num_producers * config.records_per_producer);
+    println!(
+        "  Total records: {}",
+        config.num_producers * config.records_per_producer
+    );
     println!("  Batch size: {}", config.batch_size);
     println!("  Flush workers: {}", config.num_workers);
     println!("  Max in-flight batches: {}", config.max_in_flight);
@@ -551,7 +578,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("✓ BulkInserter created");
     println!("  Workers: {}", inserter.worker_count());
-    println!("  Multi-head: {}", if inserter.is_multi_head_enabled() { "enabled" } else { "disabled" });
+    println!(
+        "  Multi-head: {}",
+        if inserter.is_multi_head_enabled() {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
     println!("  Shard columns: {}", inserter.shard_column_count());
     println!();
 
@@ -696,19 +730,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let total_accounted = total_db + failed_record_count as i64;
 
     println!("║  RECORDS                                                                     ║");
-    println!("║    Generated:     {:>12}                                               ║", format_number(total_produced as i64));
-    println!("║    Inserted:      {:>12}                                               ║", format_number(inserted));
-    println!("║    Updated:       {:>12}                                               ║", format_number(updated));
-    println!("║    Failed:        {:>12}                                               ║", format_number(failed_record_count as i64));
-    println!("║    Total in DB:   {:>12}                                               ║", format_number(total_db));
-    println!("║    Accounted:     {:>12}  (inserted + updated + failed)                ║", format_number(total_accounted));
+    println!(
+        "║    Generated:     {:>12}                                               ║",
+        format_number(total_produced as i64)
+    );
+    println!(
+        "║    Inserted:      {:>12}                                               ║",
+        format_number(inserted)
+    );
+    println!(
+        "║    Updated:       {:>12}                                               ║",
+        format_number(updated)
+    );
+    println!(
+        "║    Failed:        {:>12}                                               ║",
+        format_number(failed_record_count as i64)
+    );
+    println!(
+        "║    Total in DB:   {:>12}                                               ║",
+        format_number(total_db)
+    );
+    println!(
+        "║    Accounted:     {:>12}  (inserted + updated + failed)                ║",
+        format_number(total_accounted)
+    );
 
     // Timing
     println!("╠══════════════════════════════════════════════════════════════════════════════╣");
     println!("║  TIMING                                                                      ║");
-    println!("║    Produce time:  {:>10.2}s                                                ║", produce_duration.as_secs_f64());
-    println!("║    Flush time:    {:>10.2}s                                                ║", flush_duration.as_secs_f64());
-    println!("║    Total time:    {:>10.2}s                                                ║", total_duration.as_secs_f64());
+    println!(
+        "║    Produce time:  {:>10.2}s                                                ║",
+        produce_duration.as_secs_f64()
+    );
+    println!(
+        "║    Flush time:    {:>10.2}s                                                ║",
+        flush_duration.as_secs_f64()
+    );
+    println!(
+        "║    Total time:    {:>10.2}s                                                ║",
+        total_duration.as_secs_f64()
+    );
 
     // Throughput
     let throughput = if total_duration.as_secs_f64() > 0.0 {
@@ -719,16 +780,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("╠══════════════════════════════════════════════════════════════════════════════╣");
     println!("║  THROUGHPUT                                                                  ║");
-    println!("║    Overall:       {throughput:>10.0} rec/s                                          ║");
+    println!(
+        "║    Overall:       {throughput:>10.0} rec/s                                          ║"
+    );
 
     // Batch statistics
     let batch_stats = batch_listener.stats();
     println!("╠══════════════════════════════════════════════════════════════════════════════╣");
     println!("║  BATCH STATISTICS                                                            ║");
-    println!("║    Total batches: {:>12}                                               ║", batch_stats.total_batches);
-    println!("║    Failed batches:{:>12}                                               ║", batch_stats.failed_batches);
-    println!("║    Avg encode:    {:>10.1}ms                                               ║", batch_stats.avg_encode_ms);
-    println!("║    Avg network:   {:>10.1}ms                                               ║", batch_stats.avg_network_ms);
+    println!(
+        "║    Total batches: {:>12}                                               ║",
+        batch_stats.total_batches
+    );
+    println!(
+        "║    Failed batches:{:>12}                                               ║",
+        batch_stats.failed_batches
+    );
+    println!(
+        "║    Avg encode:    {:>10.1}ms                                               ║",
+        batch_stats.avg_encode_ms
+    );
+    println!(
+        "║    Avg network:   {:>10.1}ms                                               ║",
+        batch_stats.avg_network_ms
+    );
 
     // Errors
     let errors = inserter.drain_errors();
@@ -736,19 +811,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("╠══════════════════════════════════════════════════════════════════════════════╣");
     println!("║  ERRORS & WARNINGS                                                           ║");
-    println!("║    Errors:        {:>12}                                               ║", errors.len());
-    println!("║    Warnings:      {:>12}                                               ║", warnings.len());
+    println!(
+        "║    Errors:        {:>12}                                               ║",
+        errors.len()
+    );
+    println!(
+        "║    Warnings:      {:>12}                                               ║",
+        warnings.len()
+    );
 
     if !errors.is_empty() {
-        println!("║                                                                              ║");
-        println!("║    Recent errors:                                                            ║");
+        println!(
+            "║                                                                              ║"
+        );
+        println!(
+            "║    Recent errors:                                                            ║"
+        );
         for (i, err) in errors.iter().take(5).enumerate() {
             let msg = if err.message.len() > 40 {
                 format!("{}...", &err.message[..37])
             } else {
                 err.message.clone()
             };
-            println!("║      {}. {} ({} records)                       ║", i + 1, msg, err.record_count);
+            println!(
+                "║      {}. {} ({} records)                       ║",
+                i + 1,
+                msg,
+                err.record_count
+            );
         }
     }
 
@@ -766,38 +856,86 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if records_unaccounted > 0 {
         // This should NEVER happen - indicates a bug in the BulkInserter
         println!();
-        println!("╔══════════════════════════════════════════════════════════════════════════════╗");
-        println!("║  🚨 CRITICAL: UNACCOUNTED RECORDS                                             ║");
-        println!("╠══════════════════════════════════════════════════════════════════════════════╣");
-        println!("║    Unaccounted:   {:>12} ({:.2}% of generated)                       ║",
+        println!(
+            "╔══════════════════════════════════════════════════════════════════════════════╗"
+        );
+        println!(
+            "║  🚨 CRITICAL: UNACCOUNTED RECORDS                                             ║"
+        );
+        println!(
+            "╠══════════════════════════════════════════════════════════════════════════════╣"
+        );
+        println!(
+            "║    Unaccounted:   {:>12} ({:.2}% of generated)                       ║",
             format_number(records_unaccounted),
-            (records_unaccounted as f64 / total_produced as f64) * 100.0);
-        println!("║                                                                              ║");
-        println!("║  This indicates a BUG - records were neither inserted nor tracked as failed! ║");
-        println!("║  Please report this issue with logs and reproduction steps.                  ║");
-        println!("╚══════════════════════════════════════════════════════════════════════════════╝");
+            (records_unaccounted as f64 / total_produced as f64) * 100.0
+        );
+        println!(
+            "║                                                                              ║"
+        );
+        println!(
+            "║  This indicates a BUG - records were neither inserted nor tracked as failed! ║"
+        );
+        println!(
+            "║  Please report this issue with logs and reproduction steps.                  ║"
+        );
+        println!(
+            "╚══════════════════════════════════════════════════════════════════════════════╝"
+        );
     } else if has_failures {
         // Records failed but are accounted for - user can decide what to do
         println!();
-        println!("╔══════════════════════════════════════════════════════════════════════════════╗");
-        println!("║  ⚠️  SOME RECORDS FAILED TO INSERT                                            ║");
-        println!("╠══════════════════════════════════════════════════════════════════════════════╣");
-        println!("║    Failed records:{:>12} ({:.2}% of generated)                       ║",
+        println!(
+            "╔══════════════════════════════════════════════════════════════════════════════╗"
+        );
+        println!(
+            "║  ⚠️  SOME RECORDS FAILED TO INSERT                                            ║"
+        );
+        println!(
+            "╠══════════════════════════════════════════════════════════════════════════════╣"
+        );
+        println!(
+            "║    Failed records:{:>12} ({:.2}% of generated)                       ║",
             format_number(records_failed),
-            (records_failed as f64 / total_produced as f64) * 100.0);
-        println!("║    Failed batches:{:>12}                                               ║", batch_stats.failed_batches);
-        println!("║                                                                              ║");
-        println!("║  All records are accounted for (inserted + failed = generated).              ║");
-        println!("║  To retry failed records, check the error queue and resubmit.                ║");
-        println!("║                                                                              ║");
-        println!("║  Common causes:                                                              ║");
-        println!("║    1. Network timeouts (increase max_retries)                                ║");
-        println!("║    2. Schema mismatch (check column types)                                   ║");
-        println!("║    3. Server overload (reduce batch_size or num_workers)                     ║");
-        println!("╚══════════════════════════════════════════════════════════════════════════════╝");
+            (records_failed as f64 / total_produced as f64) * 100.0
+        );
+        println!(
+            "║    Failed batches:{:>12}                                               ║",
+            batch_stats.failed_batches
+        );
+        println!(
+            "║                                                                              ║"
+        );
+        println!(
+            "║  All records are accounted for (inserted + failed = generated).              ║"
+        );
+        println!(
+            "║  To retry failed records, check the error queue and resubmit.                ║"
+        );
+        println!(
+            "║                                                                              ║"
+        );
+        println!(
+            "║  Common causes:                                                              ║"
+        );
+        println!(
+            "║    1. Network timeouts (increase max_retries)                                ║"
+        );
+        println!(
+            "║    2. Schema mismatch (check column types)                                   ║"
+        );
+        println!(
+            "║    3. Server overload (reduce batch_size or num_workers)                     ║"
+        );
+        println!(
+            "╚══════════════════════════════════════════════════════════════════════════════╝"
+        );
     } else {
         println!();
-        println!("✅ DATA INTEGRITY CHECK PASSED: All {} records inserted successfully.", format_number(total_produced as i64));
+        println!(
+            "✅ DATA INTEGRITY CHECK PASSED: All {} records inserted successfully.",
+            format_number(total_produced as i64)
+        );
     }
 
     // ========================================================================
@@ -828,7 +966,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Return error if records failed (non-zero exit code, different from unaccounted)
     if records_failed > 0 {
         println!();
-        eprintln!("❌ FAILED: {records_failed} records failed to insert (but are tracked in error queue)");
+        eprintln!(
+            "❌ FAILED: {records_failed} records failed to insert (but are tracked in error queue)"
+        );
         std::process::exit(1);
     }
 

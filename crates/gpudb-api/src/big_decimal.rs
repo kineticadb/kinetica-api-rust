@@ -115,7 +115,11 @@ impl Decimal {
         if remainder * 2 >= divisor {
             quotient += 1;
         }
-        Some(if self.unscaled.is_negative() { -quotient } else { quotient })
+        Some(if self.unscaled.is_negative() {
+            -quotient
+        } else {
+            quotient
+        })
     }
 
     /// The value at `scale`, or `None` where digits other than zero would be
@@ -157,10 +161,18 @@ impl Decimal {
         // value × 10^4 against the i64 range, scaled to a common exponent.
         let shift = LEGACY_SCALE as i64 - self.scale;
         let (value, min, max) = if shift >= 0 {
-            (&self.unscaled * pow10(shift as u64), BigInt::from(i64::MIN), BigInt::from(i64::MAX))
+            (
+                &self.unscaled * pow10(shift as u64),
+                BigInt::from(i64::MIN),
+                BigInt::from(i64::MAX),
+            )
         } else {
             let factor = pow10((-shift) as u64);
-            (self.unscaled.clone(), BigInt::from(i64::MIN) * &factor, BigInt::from(i64::MAX) * factor)
+            (
+                self.unscaled.clone(),
+                BigInt::from(i64::MIN) * &factor,
+                BigInt::from(i64::MAX) * factor,
+            )
         };
         value >= min && value <= max
     }
@@ -186,8 +198,14 @@ pub(crate) fn parse_decimal_value(text: &str, precision: usize, scale: usize) ->
 /// ("120.00" is "120."). Only zeros after a decimal point are stripped, so a
 /// whole number at scale 0 keeps its value.
 pub(crate) fn number_text_at_scale(number: &str, scale: usize) -> Option<String> {
-    let plain = Decimal::parse(number)?.rescaled_exactly(scale as i64)?.to_plain_string();
-    Some(if plain.contains('.') { plain.trim_end_matches('0').to_string() } else { plain })
+    let plain = Decimal::parse(number)?
+        .rescaled_exactly(scale as i64)?
+        .to_plain_string();
+    Some(if plain.contains('.') {
+        plain.trim_end_matches('0').to_string()
+    } else {
+        plain
+    })
 }
 
 /// `value` reduced to its low `bits` bits, two's complement.
@@ -221,7 +239,9 @@ mod tests {
         assert_eq!(parsed("1E+3"), Some((1, -3)));
         assert_eq!(parsed("1.5e-2"), Some((15, 3)));
         assert_eq!(parsed("007"), Some((7, 0)));
-        for bad in ["", "+", "-", ".", "1e", "e5", "1.2.3", " 1", "1 ", "abc", "1e+", "NaN", "1_000"] {
+        for bad in [
+            "", "+", "-", ".", "1e", "e5", "1.2.3", " 1", "1 ", "abc", "1e+", "NaN", "1_000",
+        ] {
             assert_eq!(parsed(bad), None, "{bad:?}");
         }
         // The exponent has to fit in an int.
@@ -230,7 +250,8 @@ mod tests {
 
     #[test]
     fn values_round_half_up_away_from_zero() {
-        let at = |text: &str, scale| parse_decimal_value(text, 18, scale).map(|v| v.to_i64().unwrap());
+        let at =
+            |text: &str, scale| parse_decimal_value(text, 18, scale).map(|v| v.to_i64().unwrap());
         // The case a double gets wrong: 1.005 is just below 1.005 in binary.
         assert_eq!(at("1.005", 2), Some(101));
         assert_eq!(at("-1.005", 2), Some(-101));
@@ -245,7 +266,10 @@ mod tests {
     #[test]
     fn values_wider_than_the_precision_are_refused() {
         assert_eq!(parse_decimal_value("12345.678", 5, 2), None);
-        assert_eq!(parse_decimal_value("123.456", 5, 2).map(|v| v.to_i64().unwrap()), Some(12346));
+        assert_eq!(
+            parse_decimal_value("123.456", 5, 2).map(|v| v.to_i64().unwrap()),
+            Some(12346)
+        );
         assert_eq!(parse_decimal_value("1e999999999", 30, 4), None);
         assert_eq!(parse_decimal_value("abc", 18, 4), None);
     }
@@ -254,8 +278,14 @@ mod tests {
     fn decimal_18_4_keeps_its_legacy_19_digit_range() {
         let max = "922337203685477.5807";
         let min = "-922337203685477.5808";
-        assert_eq!(parse_decimal_value(max, 18, 4).map(|v| v.to_i64().unwrap()), Some(i64::MAX));
-        assert_eq!(parse_decimal_value(min, 18, 4).map(|v| v.to_i64().unwrap()), Some(i64::MIN));
+        assert_eq!(
+            parse_decimal_value(max, 18, 4).map(|v| v.to_i64().unwrap()),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            parse_decimal_value(min, 18, 4).map(|v| v.to_i64().unwrap()),
+            Some(i64::MIN)
+        );
         assert_eq!(parse_decimal_value("922337203685477.5808", 18, 4), None);
         // Only decimal(18,4) has the legacy range.
         assert_eq!(parse_decimal_value("100000000000000000.0", 18, 1), None);
@@ -280,7 +310,10 @@ mod tests {
     fn low_bits_wrap_as_twos_complement() {
         assert_eq!(low_bits(&BigInt::from(-1), 64), (u64::MAX, 0));
         assert_eq!(low_bits(&BigInt::from(-1), 96), (u64::MAX, u32::MAX));
-        assert_eq!(low_bits(&BigInt::from(-10000), 96), ((-10000i64) as u64, u32::MAX));
+        assert_eq!(
+            low_bits(&BigInt::from(-10000), 96),
+            ((-10000i64) as u64, u32::MAX)
+        );
         let big = BigInt::from(1u128 << 70) + 5;
         assert_eq!(low_bits(&big, 96), (5, 1 << 6));
     }

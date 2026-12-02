@@ -12,7 +12,7 @@
 
 use gpudb_examples::common;
 
-use gpudb_api::{Kinetica, HasTableRequest};
+use gpudb_api::{HasTableRequest, Kinetica};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -62,7 +62,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         match kinetica.has_table_raw(&request).await {
             Ok(response) => {
-                let status = if response.table_exists { "✓ EXISTS" } else { "✗ DOES NOT EXIST" };
+                let status = if response.table_exists {
+                    "✓ EXISTS"
+                } else {
+                    "✗ DOES NOT EXIST"
+                };
                 println!("  Checking '{table}'... {status}");
             }
             Err(e) => {

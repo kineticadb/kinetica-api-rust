@@ -54,7 +54,9 @@ fn release_version() -> String {
 
 /// The build number: the time of the build, `yyyyMMddHHmmss`, in UTC.
 fn build_number() -> String {
-    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) as i64;
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()) as i64;
     utc_timestamp(seconds)
 }
 

@@ -32,12 +32,10 @@ struct SimpleRecord {
 impl KineticaRecord for SimpleRecord {
     fn avro_schema(&self) -> &'static str {
         // Using the avro_schema! macro for efficient static allocation
-        avro_schema!(
-            AvroSchemaBuilder::new("SimpleRecord")
-                .int_field("id")
-                .string_field("name")
-                .double_field("value")
-        )
+        avro_schema!(AvroSchemaBuilder::new("SimpleRecord")
+            .int_field("id")
+            .string_field("name")
+            .double_field("value"))
     }
 
     fn type_properties() -> HashMap<String, Vec<String>> {
@@ -68,17 +66,15 @@ struct SensorReading {
 
 impl KineticaRecord for SensorReading {
     fn avro_schema(&self) -> &'static str {
-        avro_schema!(
-            AvroSchemaBuilder::new("SensorReading")
-                .namespace("com.example.sensors")
-                .doc("Sensor telemetry data")
-                .string_field("sensor_id")
-                .timestamp_field("timestamp_ms")
-                .nullable_double_field("temperature")
-                .nullable_double_field("humidity")
-                .bytes_field("raw_data")
-                .bool_field("is_valid")
-        )
+        avro_schema!(AvroSchemaBuilder::new("SensorReading")
+            .namespace("com.example.sensors")
+            .doc("Sensor telemetry data")
+            .string_field("sensor_id")
+            .timestamp_field("timestamp_ms")
+            .nullable_double_field("temperature")
+            .nullable_double_field("humidity")
+            .bytes_field("raw_data")
+            .bool_field("is_valid"))
     }
 
     fn type_properties() -> HashMap<String, Vec<String>> {
@@ -140,13 +136,19 @@ fn main() {
     println!("1. SimpleRecord schema:");
     let simple = SimpleRecord::default();
     println!("{}\n", simple.avro_schema());
-    println!("   Type properties: {:?}\n", SimpleRecord::type_properties());
+    println!(
+        "   Type properties: {:?}\n",
+        SimpleRecord::type_properties()
+    );
 
     // Example 2: Complex record with nullable fields
     println!("2. SensorReading schema:");
     let sensor = SensorReading::default();
     println!("{}\n", sensor.avro_schema());
-    println!("   Type properties: {:?}\n", SensorReading::type_properties());
+    println!(
+        "   Type properties: {:?}\n",
+        SensorReading::type_properties()
+    );
 
     // Example 3: LogEntry with custom AvroType
     println!("3. LogEntry schema:");

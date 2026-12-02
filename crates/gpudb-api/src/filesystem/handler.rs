@@ -1,24 +1,23 @@
 //! Main KiFS file handler API.
 
+use log::error;
 use std::collections::HashMap;
 use std::sync::Arc;
-use log::error;
 
-use crate::{
-    Kinetica, KineticaError,
-    CreateDirectoryRequest, DeleteDirectoryRequest, DeleteFilesRequest,
-    ShowDirectoriesRequest, ShowFilesRequest,
-};
 use super::downloader::FileDownloader;
 use super::file_operation::{local_dir_exists, local_file_exists};
 use super::ingest::{FileIngestor, IngestOptions, IngestResult, TableCreationOptions};
 use super::listeners::{FileDownloadListener, FileUploadListener};
 use super::options::{
-    DownloadOptions, KifsFileHandlerOptions, UploadOptions, DEFAULT_FULL_FILE_DISPATCHER_THREADPOOL_SIZE,
-    DEFAULT_THREAD_POOL_TERMINATION_TIMEOUT,
+    DownloadOptions, KifsFileHandlerOptions, UploadOptions,
+    DEFAULT_FULL_FILE_DISPATCHER_THREADPOOL_SIZE, DEFAULT_THREAD_POOL_TERMINATION_TIMEOUT,
 };
 use super::types::{KifsDirectoryInfo, KifsFileInfo, OperationResult};
 use super::uploader::FileUploader;
+use crate::{
+    CreateDirectoryRequest, DeleteDirectoryRequest, DeleteFilesRequest, Kinetica, KineticaError,
+    ShowDirectoriesRequest, ShowFilesRequest,
+};
 
 /// Main class for interacting with the Kinetica File System (KiFS).
 ///
@@ -136,8 +135,13 @@ impl KifsFileHandler {
         upload_options: Option<UploadOptions>,
         callback: Option<&dyn FileUploadListener>,
     ) -> Result<Vec<OperationResult>, KineticaError> {
-        self.upload_multiple(vec![file_name.to_string()], remote_dir_name, upload_options, callback)
-            .await
+        self.upload_multiple(
+            vec![file_name.to_string()],
+            remote_dir_name,
+            upload_options,
+            callback,
+        )
+        .await
     }
 
     /// Uploads multiple files to a KiFS directory.
@@ -172,7 +176,9 @@ impl KifsFileHandler {
     ) -> Result<Vec<OperationResult>, KineticaError> {
         // Validate remote directory exists
         if !self.kifs_directory_exists(remote_dir_name).await {
-            return Err(KineticaError::Api("Remote directory does not exist".to_string()));
+            return Err(KineticaError::Api(
+                "Remote directory does not exist".to_string(),
+            ));
         }
 
         // Validate that explicit files exist. A glob pattern passes this
@@ -195,7 +201,10 @@ impl KifsFileHandler {
 
         let names = file_names.clone();
         let non_existent: Vec<String> = tokio::task::spawn_blocking(move || {
-            names.into_iter().filter(|n| !local_file_exists(n)).collect()
+            names
+                .into_iter()
+                .filter(|n| !local_file_exists(n))
+                .collect()
         })
         .await
         .map_err(|e| KineticaError::Config(format!("Local file check failed: {e}")))?;
@@ -365,7 +374,13 @@ impl KifsFileHandler {
         let response = self.db.show_files_raw(&request).await?;
 
         if !response.file_names.is_empty() {
-            return self.download_multiple(response.file_names, local_dir_name, download_options, callback)
+            return self
+                .download_multiple(
+                    response.file_names,
+                    local_dir_name,
+                    download_options,
+                    callback,
+                )
                 .await;
         }
 
@@ -396,17 +411,25 @@ impl KifsFileHandler {
         create_table_options: Option<TableCreationOptions>,
     ) -> Result<IngestResult, KineticaError> {
         if file_names.is_empty() {
-            return Err(KineticaError::Config("List of files to ingest cannot be empty".to_string()));
+            return Err(KineticaError::Config(
+                "List of files to ingest cannot be empty".to_string(),
+            ));
         }
         if file_names.iter().any(String::is_empty) {
-            return Err(KineticaError::Config("Name of file to ingest cannot be empty".to_string()));
+            return Err(KineticaError::Config(
+                "Name of file to ingest cannot be empty".to_string(),
+            ));
         }
 
         let names = file_names.clone();
-        let non_existent: Vec<String> =
-            tokio::task::spawn_blocking(move || names.into_iter().filter(|n| !local_file_exists(n)).collect())
-                .await
-                .map_err(|e| KineticaError::Config(format!("Local file check failed: {e}")))?;
+        let non_existent: Vec<String> = tokio::task::spawn_blocking(move || {
+            names
+                .into_iter()
+                .filter(|n| !local_file_exists(n))
+                .collect()
+        })
+        .await
+        .map_err(|e| KineticaError::Config(format!("Local file check failed: {e}")))?;
         if !non_existent.is_empty() {
             return Err(KineticaError::Config(format!(
                 "Input file names [[{}]] to ingest are not found ",
@@ -414,11 +437,19 @@ impl KifsFileHandler {
             )));
         }
 
-        let result = FileIngestor::new(self.db.clone(), table_name, file_names, ingest_options, create_table_options)
-            .ingest_from_files()
-            .await;
+        let result = FileIngestor::new(
+            self.db.clone(),
+            table_name,
+            file_names,
+            ingest_options,
+            create_table_options,
+        )
+        .ingest_from_files()
+        .await;
         match result.error_message() {
-            Some(message) if result.error().is_some() => Err(KineticaError::Api(message.to_string())),
+            Some(message) if result.error().is_some() => {
+                Err(KineticaError::Api(message.to_string()))
+            }
             _ => Ok(result),
         }
     }
@@ -439,7 +470,12 @@ impl KifsFileHandler {
         let mut options = HashMap::new();
         options.insert(
             "no_error_if_not_exists".to_string(),
-            if no_error_if_not_exists { "true" } else { "false" }.to_string(),
+            if no_error_if_not_exists {
+                "true"
+            } else {
+                "false"
+            }
+            .to_string(),
         );
 
         let request = DeleteFilesRequest {
@@ -472,7 +508,8 @@ impl KifsFileHandler {
         };
 
         let response = self.db.show_files_raw(&show_request).await?;
-        self.delete_files(response.file_names, no_error_if_not_exists).await
+        self.delete_files(response.file_names, no_error_if_not_exists)
+            .await
     }
 
     /// Returns statistics about the given KiFS files and/or directories.
@@ -484,7 +521,10 @@ impl KifsFileHandler {
     /// # Returns
     ///
     /// List of `KifsFileInfo` objects containing statistics about the files.
-    pub async fn show_files(&self, remote_paths: Vec<String>) -> Result<Vec<KifsFileInfo>, KineticaError> {
+    pub async fn show_files(
+        &self,
+        remote_paths: Vec<String>,
+    ) -> Result<Vec<KifsFileInfo>, KineticaError> {
         if remote_paths.is_empty() {
             return Err(KineticaError::Config(
                 "List of KiFS directory names cannot be empty".to_string(),
@@ -560,7 +600,12 @@ impl KifsFileHandler {
         );
         options.insert(
             "no_error_if_not_exists".to_string(),
-            if no_error_if_not_exists { "true" } else { "false" }.to_string(),
+            if no_error_if_not_exists {
+                "true"
+            } else {
+                "false"
+            }
+            .to_string(),
         );
 
         let request = DeleteDirectoryRequest {
@@ -582,7 +627,8 @@ impl KifsFileHandler {
         &self,
         remote_dir_names: Vec<String>,
     ) -> Result<Vec<KifsDirectoryInfo>, KineticaError> {
-        self.show_directories_with_options(remote_dir_names, HashMap::new()).await
+        self.show_directories_with_options(remote_dir_names, HashMap::new())
+            .await
     }
 
     /// Returns statistics about the given KiFS directories, one entry for
@@ -603,7 +649,8 @@ impl KifsFileHandler {
         for dir_name in &remote_dir_names {
             if dir_name.trim_matches(|c: char| c <= ' ').is_empty() {
                 return Err(KineticaError::Config(
-                    "Set of KiFS directory names cannot contain an empty directory name".to_string(),
+                    "Set of KiFS directory names cannot contain an empty directory name"
+                        .to_string(),
                 ));
             }
 
@@ -615,9 +662,11 @@ impl KifsFileHandler {
             let response = self.db.show_directories_raw(&request).await?;
 
             fn first<T: Clone>(list: &[T]) -> Result<T, KineticaError> {
-                list.first()
-                    .cloned()
-                    .ok_or_else(|| KineticaError::Api("The /show/directories response is missing an entry".to_string()))
+                list.first().cloned().ok_or_else(|| {
+                    KineticaError::Api(
+                        "The /show/directories response is missing an entry".to_string(),
+                    )
+                })
             }
             results.push(KifsDirectoryInfo {
                 kifs_path: first(&response.directories)?,
@@ -640,8 +689,12 @@ impl KifsFileHandler {
     /// # Returns
     ///
     /// List of `KifsDirectoryInfo` objects (may include subdirectories).
-    pub async fn show_directory(&self, remote_dir_name: &str) -> Result<Vec<KifsDirectoryInfo>, KineticaError> {
-        self.show_directory_with_options(remote_dir_name, HashMap::new()).await
+    pub async fn show_directory(
+        &self,
+        remote_dir_name: &str,
+    ) -> Result<Vec<KifsDirectoryInfo>, KineticaError> {
+        self.show_directory_with_options(remote_dir_name, HashMap::new())
+            .await
     }
 
     /// Returns statistics about a single KiFS directory, passing `options`
@@ -806,7 +859,10 @@ mod tests {
 
     /// A handler on a server knowing the directories `dirs`, each holding no
     /// files, and recording what it is asked to delete.
-    async fn handler(host: &str, dirs: &'static [&'static str]) -> (fake_server::FakeServer, KifsFileHandler) {
+    async fn handler(
+        host: &str,
+        dirs: &'static [&'static str],
+    ) -> (fake_server::FakeServer, KifsFileHandler) {
         let server = fake_server::start(host).await;
         *server.behavior.properties.lock() = cluster_properties(&address(&server), &[]);
         *server.behavior.handler.lock() = Some(Arc::new(move |path: &str, _: &[u8]| {
@@ -823,15 +879,27 @@ mod tests {
                         ..Default::default()
                     },
                 ),
-                "/show/files" => encode(&crate::generated::SHOW_FILES_RESPONSE_SCHEMA, &ShowFilesResponse::default()),
-                "/delete/files" => encode(&crate::generated::DELETE_FILES_RESPONSE_SCHEMA, &DeleteFilesResponse::default()),
+                "/show/files" => encode(
+                    &crate::generated::SHOW_FILES_RESPONSE_SCHEMA,
+                    &ShowFilesResponse::default(),
+                ),
+                "/delete/files" => encode(
+                    &crate::generated::DELETE_FILES_RESPONSE_SCHEMA,
+                    &DeleteFilesResponse::default(),
+                ),
                 _ => return None,
             };
             Some(Ok(reply))
         }));
         let mut options = KineticaOptions::default();
-        options.set_server_connection_timeout(500).set_max_retries(0);
-        let k = Arc::new(Kinetica::new(vec![server.url.to_string()], options).await.expect("client"));
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0);
+        let k = Arc::new(
+            Kinetica::new(vec![server.url.to_string()], options)
+                .await
+                .expect("client"),
+        );
         (server, KifsFileHandler::new(k, None))
     }
 
@@ -839,11 +907,18 @@ mod tests {
     #[tokio::test]
     async fn directories_are_shown_one_entry_each() {
         let (_server, handler) = handler("127.0.0.131", &["a", "a/b"]).await;
-        let dirs = handler.show_directories(vec!["a".into(), "x".into()]).await.unwrap();
+        let dirs = handler
+            .show_directories(vec!["a".into(), "x".into()])
+            .await
+            .unwrap();
         let paths: Vec<&str> = dirs.iter().map(|d| d.kifs_path.as_str()).collect();
         assert_eq!(paths, ["a", "a"]);
         assert_eq!(dirs[0].permission, "write");
-        assert_eq!(handler.show_directory("a").await.unwrap().len(), 2, "a single directory's every entry");
+        assert_eq!(
+            handler.show_directory("a").await.unwrap().len(),
+            2,
+            "a single directory's every entry"
+        );
 
         let message = |e: KineticaError| e.to_string();
         assert_eq!(
@@ -878,7 +953,12 @@ mod tests {
         let (_server, handler) = handler("127.0.0.133", &["a"]).await;
         let message = |e: KineticaError| e.to_string();
         assert_eq!(
-            message(handler.upload("/no/such/file.txt", "missing", None, None).await.unwrap_err()),
+            message(
+                handler
+                    .upload("/no/such/file.txt", "missing", None, None)
+                    .await
+                    .unwrap_err()
+            ),
             "API error: Remote directory does not exist"
         );
         assert_eq!(
@@ -891,10 +971,21 @@ mod tests {
             "Configuration error: Input files [[/no/such/1.txt, /no/such/2.txt]] not found (patterns must match valid Glob syntax)"
         );
         assert_eq!(
-            message(handler.download("a/f.txt", "/no/such/dir", None, None).await.unwrap_err()),
+            message(
+                handler
+                    .download("a/f.txt", "/no/such/dir", None, None)
+                    .await
+                    .unwrap_err()
+            ),
             "Configuration error: Local directory /no/such/dir does not exist"
         );
-        assert_eq!(KifsFileHandler::default_thread_pool_termination_timeout(), 90);
-        assert_eq!(KifsFileHandler::default_full_file_dispatcher_threadpool_size(), 5);
+        assert_eq!(
+            KifsFileHandler::default_thread_pool_termination_timeout(),
+            90
+        );
+        assert_eq!(
+            KifsFileHandler::default_full_file_dispatcher_threadpool_size(),
+            5
+        );
     }
 }

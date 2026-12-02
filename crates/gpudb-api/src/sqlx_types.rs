@@ -95,7 +95,9 @@ use serde::Serialize;
 use sqlx::encode::IsNull;
 use sqlx::error::BoxDynError;
 use sqlx::postgres::types::Oid;
-use sqlx::postgres::{PgArgumentBuffer, PgTypeInfo, PgTypeKind, PgValueFormat, PgValueRef, Postgres};
+use sqlx::postgres::{
+    PgArgumentBuffer, PgTypeInfo, PgTypeKind, PgValueFormat, PgValueRef, Postgres,
+};
 use sqlx::{Decode, Encode, Type, ValueRef};
 
 /// The PostgreSQL type of a parameter sent as text.
@@ -262,7 +264,10 @@ impl ToKineticaText for chrono::NaiveDateTime {
 
 impl FromKineticaText for chrono::NaiveDateTime {
     fn from_kinetica_text(text: &str) -> Result<Self, BoxDynError> {
-        Ok(chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f")?)
+        Ok(chrono::NaiveDateTime::parse_from_str(
+            text,
+            "%Y-%m-%d %H:%M:%S%.f",
+        )?)
     }
 }
 
@@ -342,7 +347,8 @@ impl<T: Serialize> Encode<'_, Postgres> for KineticaJson<T> {
 
 impl<'r, T: DeserializeOwned> Decode<'r, Postgres> for KineticaJson<T> {
     fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-        let jsonb = value.format() == PgValueFormat::Binary && value.type_info().oid() == Some(JSONB_OID);
+        let jsonb =
+            value.format() == PgValueFormat::Binary && value.type_info().oid() == Some(JSONB_OID);
         let bytes = value.as_bytes()?;
         // JSONB's binary form starts with its version, 1
         let bytes = match bytes.split_first() {
@@ -397,7 +403,8 @@ impl<'r> Decode<'r, Postgres> for KineticaTimestamp {
         } else {
             <i64 as Decode<Postgres>>::decode(value)?
         };
-        Self::from_millis(millis).ok_or_else(|| format!("{millis} ms is not a representable timestamp").into())
+        Self::from_millis(millis)
+            .ok_or_else(|| format!("{millis} ms is not a representable timestamp").into())
     }
 }
 
@@ -484,7 +491,10 @@ fn parse_vector(text: &str) -> Result<Vec<f32>, BoxDynError> {
     if inner.trim().is_empty() {
         return Ok(Vec::new());
     }
-    inner.split(',').map(|v| Ok(v.trim().parse::<f32>()?)).collect()
+    inner
+        .split(',')
+        .map(|v| Ok(v.trim().parse::<f32>()?))
+        .collect()
 }
 
 // ============================================================================
@@ -526,7 +536,13 @@ fn present<T>(value: Option<T>) -> Result<T, BoxDynError> {
 
 /// Takes the `N` bytes of a fixed-width element.
 fn fixed<const N: usize>(bytes: &[u8]) -> Result<[u8; N], BoxDynError> {
-    bytes.try_into().map_err(|_| format!("an array element of {} bytes where {N} were expected", bytes.len()).into())
+    bytes.try_into().map_err(|_| {
+        format!(
+            "an array element of {} bytes where {N} were expected",
+            bytes.len()
+        )
+        .into()
+    })
 }
 
 macro_rules! numeric_element {
@@ -700,9 +716,7 @@ fn array_json<T: KineticaArrayElement>(elements: &[T]) -> String {
 
 /// Reads a big-endian `i32` at `*at`, moving past it.
 fn read_i32(bytes: &[u8], at: &mut usize) -> Result<i32, BoxDynError> {
-    let value = bytes
-        .get(*at..*at + 4)
-        .ok_or("the array ends early")?;
+    let value = bytes.get(*at..*at + 4).ok_or("the array ends early")?;
     *at += 4;
     Ok(i32::from_be_bytes(fixed::<4>(value)?))
 }
@@ -758,7 +772,10 @@ fn decode_binary_array<T: KineticaArrayElement>(bytes: &[u8]) -> Result<Vec<T>, 
 fn decode_text_array<T: KineticaArrayElement>(text: &str) -> Result<Vec<T>, BoxDynError> {
     let text = text.trim();
     let text = match text.strip_prefix('[') {
-        Some(_) => text.split_once('=').map(|(_, rest)| rest).ok_or("an array's bounds without its values")?,
+        Some(_) => text
+            .split_once('=')
+            .map(|(_, rest)| rest)
+            .ok_or("an array's bounds without its values")?,
         None => text,
     };
     let inner = text
@@ -812,7 +829,9 @@ fn decode_text_array<T: KineticaArrayElement>(text: &str) -> Result<Vec<T>, BoxD
 
 /// The character of a JSON `\\uXXXX` escape, whose `\\u` has been read: one
 /// code unit, or a surrogate pair written as two escapes.
-fn unicode_escape(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<char, BoxDynError> {
+fn unicode_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+) -> Result<char, BoxDynError> {
     fn code_unit(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<u32, BoxDynError> {
         let hex: String = chars.by_ref().take(4).collect();
         if hex.len() != 4 {
@@ -860,45 +879,91 @@ mod tests {
     /// captured from the server.
     #[test]
     fn kinetica_s_binary_arrays_are_read() {
-        let ints = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 23, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 3];
+        let ints = [
+            0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 23, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 1, 0,
+            0, 0, 4, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 3,
+        ];
         assert_eq!(decode_binary_array::<i32>(&ints).unwrap(), vec![1, 2, 3]);
-        let strings = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 4, 19, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 120, 255, 255, 255, 255, 0, 0, 0, 2, 122, 122];
+        let strings = [
+            0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 4, 19, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 1, 120, 255, 255,
+            255, 255, 0, 0, 0, 2, 122, 122,
+        ];
         assert_eq!(
             decode_binary_array::<Option<String>>(&strings).unwrap(),
             vec![Some("x".to_string()), None, Some("zz".to_string())]
         );
-        assert!(decode_binary_array::<String>(&strings).unwrap_err().to_string().contains("KineticaArray<Option<_>>"));
+        assert!(decode_binary_array::<String>(&strings)
+            .unwrap_err()
+            .to_string()
+            .contains("KineticaArray<Option<_>>"));
         let empty = [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 23, 0, 0, 0, 0, 0, 0, 0, 0];
         assert!(decode_binary_array::<i32>(&empty).unwrap().is_empty());
     }
 
     #[test]
     fn every_element_type_is_read_in_binary() {
-        assert_eq!(decode_binary_array::<i64>(&binary(20, &[Some(&9_000_000_000i64.to_be_bytes())])).unwrap(), vec![9_000_000_000]);
-        assert_eq!(decode_binary_array::<f32>(&binary(700, &[Some(&1.5f32.to_be_bytes())])).unwrap(), vec![1.5]);
-        assert_eq!(decode_binary_array::<f64>(&binary(701, &[Some(&2.5f64.to_be_bytes())])).unwrap(), vec![2.5]);
-        assert_eq!(decode_binary_array::<bool>(&binary(16, &[Some(&[1]), Some(&[0])])).unwrap(), vec![true, false]);
+        assert_eq!(
+            decode_binary_array::<i64>(&binary(20, &[Some(&9_000_000_000i64.to_be_bytes())]))
+                .unwrap(),
+            vec![9_000_000_000]
+        );
+        assert_eq!(
+            decode_binary_array::<f32>(&binary(700, &[Some(&1.5f32.to_be_bytes())])).unwrap(),
+            vec![1.5]
+        );
+        assert_eq!(
+            decode_binary_array::<f64>(&binary(701, &[Some(&2.5f64.to_be_bytes())])).unwrap(),
+            vec![2.5]
+        );
+        assert_eq!(
+            decode_binary_array::<bool>(&binary(16, &[Some(&[1]), Some(&[0])])).unwrap(),
+            vec![true, false]
+        );
         assert_eq!(
             decode_binary_array::<u64>(&binary(1043, &[Some(b"18446744073709551615")])).unwrap(),
             vec![u64::MAX]
         );
-        assert!(decode_binary_array::<i32>(&binary(20, &[Some(&1i64.to_be_bytes())])).is_err(), "a BIGINT[] is not an INTEGER[]");
+        assert!(
+            decode_binary_array::<i32>(&binary(20, &[Some(&1i64.to_be_bytes())])).is_err(),
+            "a BIGINT[] is not an INTEGER[]"
+        );
     }
 
     /// `sqlx::raw_sql` gets arrays as text.
     #[test]
     fn text_arrays_are_read() {
         assert_eq!(decode_text_array::<i32>("{1,2,3}").unwrap(), vec![1, 2, 3]);
-        assert_eq!(decode_text_array::<i32>("[0:2]={1,2,3}").unwrap(), vec![1, 2, 3]);
+        assert_eq!(
+            decode_text_array::<i32>("[0:2]={1,2,3}").unwrap(),
+            vec![1, 2, 3]
+        );
         assert_eq!(
             decode_text_array::<Option<String>>(r#"{"x",NULL,"z\"z",plain}"#).unwrap(),
-            vec![Some("x".into()), None, Some("z\"z".into()), Some("plain".into())]
+            vec![
+                Some("x".into()),
+                None,
+                Some("z\"z".into()),
+                Some("plain".into())
+            ]
         );
-        assert_eq!(decode_text_array::<bool>("{t,f}").unwrap(), vec![true, false]);
+        assert_eq!(
+            decode_text_array::<bool>("{t,f}").unwrap(),
+            vec![true, false]
+        );
         // Kinetica escapes quoted elements as JSON does
         assert_eq!(
-            decode_text_array::<String>(r#"{"new\nline","tab\tx","cr\rx","back\\slash","q\"uote","\u00e9\ud83d\ude00"}"#).unwrap(),
-            vec!["new\nline", "tab\tx", "cr\rx", "back\\slash", "q\"uote", "é😀"]
+            decode_text_array::<String>(
+                r#"{"new\nline","tab\tx","cr\rx","back\\slash","q\"uote","\u00e9\ud83d\ude00"}"#
+            )
+            .unwrap(),
+            vec![
+                "new\nline",
+                "tab\tx",
+                "cr\rx",
+                "back\\slash",
+                "q\"uote",
+                "é😀"
+            ]
         );
         assert!(decode_text_array::<i32>("{}").unwrap().is_empty());
     }
@@ -906,7 +971,10 @@ mod tests {
     #[test]
     fn arrays_are_written_as_kinetica_s_json() {
         assert_eq!(array_json(&[1i32, 2, 3]), "[1,2,3]");
-        assert_eq!(array_json(&[Some("x".to_string()), None, Some("a\"b".to_string())]), r#"["x",null,"a\"b"]"#);
+        assert_eq!(
+            array_json(&[Some("x".to_string()), None, Some("a\"b".to_string())]),
+            r#"["x",null,"a\"b"]"#
+        );
         assert_eq!(array_json(&[true, false]), "[true,false]");
         assert_eq!(array_json(&[1.5f64]), "[1.5]");
         assert_eq!(array_json::<i32>(&[]), "[]");
@@ -919,22 +987,47 @@ mod tests {
         assert_eq!(42i32.to_kinetica_text(), "42");
         assert_eq!(2.25f64.to_kinetica_text(), "2.25");
         assert_eq!(u64::MAX.to_kinetica_text(), "18446744073709551615");
-        let at = chrono::NaiveDate::from_ymd_opt(2026, 10, 8).unwrap().and_hms_milli_opt(12, 34, 56, 789).unwrap();
+        let at = chrono::NaiveDate::from_ymd_opt(2026, 10, 8)
+            .unwrap()
+            .and_hms_milli_opt(12, 34, 56, 789)
+            .unwrap();
         assert_eq!(at.to_kinetica_text(), "2026-10-08 12:34:56.789");
         assert_eq!(at.date().to_kinetica_text(), "2026-10-08");
         assert_eq!(at.time().to_kinetica_text(), "12:34:56.789");
-        assert_eq!(uuid::Uuid::nil().to_kinetica_text(), "00000000-0000-0000-0000-000000000000");
-        assert_eq!(serde_json::json!({"a": [1, null]}).to_kinetica_text(), r#"{"a":[1,null]}"#);
+        assert_eq!(
+            uuid::Uuid::nil().to_kinetica_text(),
+            "00000000-0000-0000-0000-000000000000"
+        );
+        assert_eq!(
+            serde_json::json!({"a": [1, null]}).to_kinetica_text(),
+            r#"{"a":[1,null]}"#
+        );
     }
 
     #[test]
     fn values_are_read_from_kinetica_s_text() {
         let at = chrono::NaiveDateTime::from_kinetica_text("2026-10-08 12:34:56.789").unwrap();
         assert_eq!(at.and_utc().timestamp_subsec_millis(), 789);
-        assert_eq!(chrono::NaiveTime::from_kinetica_text("12:34:56.789").unwrap().to_kinetica_text(), "12:34:56.789");
-        assert_eq!(chrono::NaiveTime::from_kinetica_text("12:34:56").unwrap().to_kinetica_text(), "12:34:56.000");
-        assert_eq!(u64::from_kinetica_text("18446744073709551615").unwrap(), u64::MAX);
-        assert_eq!(Ipv4Addr::from_kinetica_text("192.168.1.1").unwrap(), Ipv4Addr::new(192, 168, 1, 1));
+        assert_eq!(
+            chrono::NaiveTime::from_kinetica_text("12:34:56.789")
+                .unwrap()
+                .to_kinetica_text(),
+            "12:34:56.789"
+        );
+        assert_eq!(
+            chrono::NaiveTime::from_kinetica_text("12:34:56")
+                .unwrap()
+                .to_kinetica_text(),
+            "12:34:56.000"
+        );
+        assert_eq!(
+            u64::from_kinetica_text("18446744073709551615").unwrap(),
+            u64::MAX
+        );
+        assert_eq!(
+            Ipv4Addr::from_kinetica_text("192.168.1.1").unwrap(),
+            Ipv4Addr::new(192, 168, 1, 1)
+        );
         assert!(bool::from_kinetica_text("1").unwrap());
     }
 
@@ -942,9 +1035,18 @@ mod tests {
     #[test]
     fn json_form_arrays_are_read() {
         assert_eq!(decode_array_text::<i32>("[1,2,3]").unwrap(), vec![1, 2, 3]);
-        assert_eq!(decode_array_text::<u64>("[18446744073709551615]").unwrap(), vec![u64::MAX]);
-        assert_eq!(decode_array_text::<f64>("[1.5,-2e-3]").unwrap(), vec![1.5, -0.002]);
-        assert_eq!(decode_array_text::<bool>("[true,false]").unwrap(), vec![true, false]);
+        assert_eq!(
+            decode_array_text::<u64>("[18446744073709551615]").unwrap(),
+            vec![u64::MAX]
+        );
+        assert_eq!(
+            decode_array_text::<f64>("[1.5,-2e-3]").unwrap(),
+            vec![1.5, -0.002]
+        );
+        assert_eq!(
+            decode_array_text::<bool>("[true,false]").unwrap(),
+            vec![true, false]
+        );
         assert_eq!(
             decode_array_text::<Option<String>>(r#"["a\"b",null,"{x}"]"#).unwrap(),
             vec![Some("a\"b".into()), None, Some("{x}".into())]

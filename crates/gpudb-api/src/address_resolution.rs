@@ -43,7 +43,8 @@ pub(crate) const SYSTEM_PROPERTIES_RESPONSE_HEAD_NODE_URLS: &str = "conf.ha_ring
 pub(crate) const SYSTEM_PROPERTIES_RESPONSE_SERVER_URLS: &str = "conf.worker_http_server_urls";
 /// A semicolon-separated list of rank URLs for the cluster; each entry is
 /// generated using the host's configured internal address.
-pub(crate) const SYSTEM_PROPERTIES_RESPONSE_SERVER_URLS_PRIVATE: &str = "conf.worker_http_server_urls_private";
+pub(crate) const SYSTEM_PROPERTIES_RESPONSE_SERVER_URLS_PRIVATE: &str =
+    "conf.worker_http_server_urls_private";
 /// The host interface addresses each rank's host carries.
 pub(crate) const SYSTEM_PROPERTIES_RESPONSE_SERVER_IPS: &str = "conf.worker_http_server_ips";
 /// The ports to be matched with the entries of the interface addresses.
@@ -215,8 +216,15 @@ fn int_property(system_properties: &HashMap<String, String>, key: &str, fallback
 /// The host manager port the deployment reports, or `fallback`. The fallback
 /// is normally the caller's configured port, which is why it is not defaulted
 /// here.
-pub(crate) fn published_host_manager_port(system_properties: &HashMap<String, String>, fallback: i32) -> i32 {
-    int_property(system_properties, SYSTEM_PROPERTIES_RESPONSE_HM_PORT, fallback)
+pub(crate) fn published_host_manager_port(
+    system_properties: &HashMap<String, String>,
+    fallback: i32,
+) -> i32 {
+    int_property(
+        system_properties,
+        SYSTEM_PROPERTIES_RESPONSE_HM_PORT,
+        fallback,
+    )
 }
 
 /// A value that differs between two clusters whose configurations differ,
@@ -268,7 +276,10 @@ pub(crate) async fn is_local_address(host: &str) -> bool {
     }
 
     // A literal needs no lookup; an IPv6 one arrives in brackets
-    let literal = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
     let addresses: Vec<std::net::IpAddr> = match literal.parse::<std::net::IpAddr>() {
         Ok(address) => vec![address],
         Err(_) => match tokio::net::lookup_host((literal, 0)).await {
@@ -281,13 +292,16 @@ pub(crate) async fn is_local_address(host: &str) -> bool {
     };
 
     // An IPv4-mapped address is taken as the IPv4 one
-    let addresses: Vec<std::net::IpAddr> = addresses.into_iter().map(|a| a.to_canonical()).collect();
+    let addresses: Vec<std::net::IpAddr> =
+        addresses.into_iter().map(|a| a.to_canonical()).collect();
     if addresses.iter().any(std::net::IpAddr::is_loopback) {
         return true;
     }
 
     match if_addrs::get_if_addrs() {
-        Ok(interfaces) => interfaces.iter().any(|interface| addresses.contains(&interface.ip())),
+        Ok(interfaces) => interfaces
+            .iter()
+            .any(|interface| addresses.contains(&interface.ip())),
         Err(e) => {
             debug!("Could not classify <{host}> as local: {e}");
             false
@@ -307,7 +321,11 @@ pub(crate) async fn is_local_address(host: &str) -> bool {
 /// accepted where `server_is_local`. `locality_cache` holds the verdicts
 /// reached so far, by host name, so that a host repeated across ranks costs
 /// one lookup.
-async fn is_credible_address(url: Option<&Url>, server_is_local: bool, locality_cache: &mut HashMap<String, bool>) -> bool {
+async fn is_credible_address(
+    url: Option<&Url>,
+    server_is_local: bool,
+    locality_cache: &mut HashMap<String, bool>,
+) -> bool {
     let Some(url) = url else {
         return true;
     };
@@ -392,7 +410,9 @@ pub(crate) async fn retain_credible_urls(
         if is_credible_address(Some(&url), server_is_local, &mut locality_cache).await {
             retained.push(url);
         } else {
-            debug!("Skipping {what} <{url}>: it names this machine, not a server reached elsewhere");
+            debug!(
+                "Skipping {what} <{url}>: it names this machine, not a server reached elsewhere"
+            );
         }
     }
 
@@ -437,7 +457,9 @@ pub(crate) fn host_of(address: &str) -> Option<String> {
     } else {
         format!("http://{address}")
     };
-    Url::parse(&with_scheme).ok().and_then(|url| url.host_str().map(str::to_string))
+    Url::parse(&with_scheme)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
 }
 
 /// Names a rank for a user-facing message; rank 0 is the head.
@@ -454,7 +476,10 @@ pub(crate) fn rank_label(rank_index: usize) -> String {
 ///
 /// Asked when the regex matches nothing the server advertises, to decide
 /// whether the connection can continue head-node-only rather than fail.
-pub(crate) fn urls_accepted_by_hostname_regex(urls: &[Url], hostname_regex: Option<&HostnameRegex>) -> Vec<Url> {
+pub(crate) fn urls_accepted_by_hostname_regex(
+    urls: &[Url],
+    hostname_regex: Option<&HostnameRegex>,
+) -> Vec<Url> {
     let Some(regex) = hostname_regex else {
         return urls.to_vec();
     };
@@ -471,7 +496,10 @@ pub(crate) fn extract_rank_urls(
     system_properties: &HashMap<String, String>,
     hostname_regex: Option<&HostnameRegex>,
 ) -> Result<Vec<Option<Url>>, KineticaError> {
-    select_rank_urls(&extract_rank_candidate_urls(system_properties), hostname_regex)
+    select_rank_urls(
+        &extract_rank_candidate_urls(system_properties),
+        hostname_regex,
+    )
 }
 
 /// Splits one comma-separated alternate list into the usable addresses, in
@@ -538,7 +566,11 @@ pub(crate) fn rank_slot_field<'a>(fields: &[&'a str], slot: usize) -> &'a str {
 /// addresses, which arrive bare: the scheme is the rank's own (`conf.use_https`),
 /// not the one dressing the advertised URLs, and the port is the rank's. An
 /// IPv6 literal is skipped rather than emitted unbracketed.
-pub(crate) fn build_enumerated_candidate_urls(ips_field: &str, port_field: &str, use_https: bool) -> Vec<Url> {
+pub(crate) fn build_enumerated_candidate_urls(
+    ips_field: &str,
+    port_field: &str,
+    use_https: bool,
+) -> Vec<Url> {
     let mut built = Vec::new();
     if ips_field.is_empty() || port_field.is_empty() {
         return built;
@@ -572,9 +604,15 @@ pub(crate) fn build_enumerated_candidate_urls(ips_field: &str, port_field: &str,
 /// whose host is also enumerated was discovered, any other was configured. So
 /// the order is configured advertised, private, discovered advertised, then
 /// enumerated.
-pub(crate) fn order_rank_candidate_urls(advertised: Vec<Url>, private_urls: Vec<Url>, enumerated: Vec<Url>) -> Vec<Url> {
-    let enumerated_hosts: HashSet<String> =
-        enumerated.iter().filter_map(|url| url.host_str().map(str::to_string)).collect();
+pub(crate) fn order_rank_candidate_urls(
+    advertised: Vec<Url>,
+    private_urls: Vec<Url>,
+    enumerated: Vec<Url>,
+) -> Vec<Url> {
+    let enumerated_hosts: HashSet<String> = enumerated
+        .iter()
+        .filter_map(|url| url.host_str().map(str::to_string))
+        .collect();
 
     let (discovered_advertised, configured_advertised): (Vec<Url>, Vec<Url>) = advertised
         .into_iter()
@@ -582,7 +620,12 @@ pub(crate) fn order_rank_candidate_urls(advertised: Vec<Url>, private_urls: Vec<
 
     let mut ordered = Vec::new();
     let mut seen = HashSet::new();
-    for tier in [configured_advertised, private_urls, discovered_advertised, enumerated] {
+    for tier in [
+        configured_advertised,
+        private_urls,
+        discovered_advertised,
+        enumerated,
+    ] {
         for url in tier {
             if seen.insert(url.to_string()) {
                 ordered.push(url);
@@ -595,7 +638,10 @@ pub(crate) fn order_rank_candidate_urls(advertised: Vec<Url>, private_urls: Vec<
 /// The host names/IPs advertised under more than one host, which identify
 /// none of them (a container bridge gateway is the same string on every
 /// machine of a fleet). `rank_host` maps a rank slot to its host, or `None`.
-pub(crate) fn non_identifying_hosts(candidate_urls: &RankCandidates, rank_host: &[Option<usize>]) -> HashSet<String> {
+pub(crate) fn non_identifying_hosts(
+    candidate_urls: &RankCandidates,
+    rank_host: &[Option<usize>],
+) -> HashSet<String> {
     let mut first_host_by_address: HashMap<String, usize> = HashMap::new();
     let mut non_identifying = HashSet::new();
 
@@ -627,7 +673,10 @@ pub(crate) fn non_identifying_hosts(candidate_urls: &RankCandidates, rank_host: 
 /// ambiguous ones after them in their established order. Applied where the
 /// address chosen becomes the one a cluster is addressed by. Ambiguous
 /// candidates are deprioritized, never dropped.
-pub(crate) fn order_urls_by_unique_hosts_first(candidates: Vec<Url>, non_identifying: &HashSet<String>) -> Vec<Url> {
+pub(crate) fn order_urls_by_unique_hosts_first(
+    candidates: Vec<Url>,
+    non_identifying: &HashSet<String>,
+) -> Vec<Url> {
     if non_identifying.is_empty() {
         return candidates;
     }
@@ -646,7 +695,10 @@ pub(crate) fn order_urls_by_unique_hosts_first(candidates: Vec<Url>, non_identif
 /// first, the rest after them in their established order. Matched on the host
 /// alone: the preferred address was proven by a different rank, with its own
 /// port and path.
-pub(crate) fn order_urls_by_preferred_host_first(candidates: &[Url], preferred_host: Option<&str>) -> Vec<Url> {
+pub(crate) fn order_urls_by_preferred_host_first(
+    candidates: &[Url],
+    preferred_host: Option<&str>,
+) -> Vec<Url> {
     let Some(preferred_host) = preferred_host else {
         return candidates.to_vec();
     };
@@ -661,7 +713,10 @@ pub(crate) fn order_urls_by_preferred_host_first(candidates: &[Url], preferred_h
 /// Maps each rank slot to the host it runs on, by the join
 /// `conf.rank<r>_ip_address == conf.host<h>_address` on the raw configured
 /// values. `None` where the rank is removed or its host cannot be identified.
-pub(crate) fn extract_rank_host_mapping(system_properties: &HashMap<String, String>, rank_slots: usize) -> Vec<Option<usize>> {
+pub(crate) fn extract_rank_host_mapping(
+    system_properties: &HashMap<String, String>,
+    rank_slots: usize,
+) -> Vec<Option<usize>> {
     let mut rank_host = vec![None; rank_slots];
 
     let host_count = match system_properties
@@ -709,7 +764,9 @@ pub(crate) fn extract_rank_host_mapping(system_properties: &HashMap<String, Stri
 /// four address properties, in intent order. See [`RankCandidates`] for the
 /// three states of a slot; an empty list is a rank that advertised addresses
 /// none of which was usable.
-pub(crate) fn extract_rank_candidate_urls(system_properties: &HashMap<String, String>) -> RankCandidates {
+pub(crate) fn extract_rank_candidate_urls(
+    system_properties: &HashMap<String, String>,
+) -> RankCandidates {
     let mut candidates = Vec::new();
 
     if !is_multi_head_enabled(system_properties) {
@@ -725,14 +782,21 @@ pub(crate) fn extract_rank_candidate_urls(system_properties: &HashMap<String, St
         }
     };
 
-    debug!("Known rank URLs <{SYSTEM_PROPERTIES_RESPONSE_SERVER_URLS}> from server: {property_val}");
+    debug!(
+        "Known rank URLs <{SYSTEM_PROPERTIES_RESPONSE_SERVER_URLS}> from server: {property_val}"
+    );
 
     // The other three address properties are emitted together under the same
     // server setting; an absent one (an older server) contributes nothing.
     let advertised_fields = split_dropping_trailing_empty(property_val, ";");
-    let private_fields = extract_rank_slot_fields(system_properties, SYSTEM_PROPERTIES_RESPONSE_SERVER_URLS_PRIVATE);
-    let ips_fields = extract_rank_slot_fields(system_properties, SYSTEM_PROPERTIES_RESPONSE_SERVER_IPS);
-    let port_fields = extract_rank_slot_fields(system_properties, SYSTEM_PROPERTIES_RESPONSE_SERVER_PORTS);
+    let private_fields = extract_rank_slot_fields(
+        system_properties,
+        SYSTEM_PROPERTIES_RESPONSE_SERVER_URLS_PRIVATE,
+    );
+    let ips_fields =
+        extract_rank_slot_fields(system_properties, SYSTEM_PROPERTIES_RESPONSE_SERVER_IPS);
+    let port_fields =
+        extract_rank_slot_fields(system_properties, SYSTEM_PROPERTIES_RESPONSE_SERVER_PORTS);
     let use_https = is_true(system_properties, SYSTEM_PROPERTIES_RESPONSE_USE_HTTPS);
 
     for (i, advertised_field) in advertised_fields.iter().enumerate() {
@@ -743,13 +807,18 @@ pub(crate) fn extract_rank_candidate_urls(system_properties: &HashMap<String, St
             continue;
         }
         let advertised = parse_usable_alternate_urls(advertised_field, "rank URL");
-        let private_urls = parse_usable_alternate_urls(rank_slot_field(&private_fields, i), "private rank URL");
+        let private_urls =
+            parse_usable_alternate_urls(rank_slot_field(&private_fields, i), "private rank URL");
         let enumerated = build_enumerated_candidate_urls(
             rank_slot_field(&ips_fields, i),
             rank_slot_field(&port_fields, i),
             use_https,
         );
-        candidates.push(Some(order_rank_candidate_urls(advertised, private_urls, enumerated)));
+        candidates.push(Some(order_rank_candidate_urls(
+            advertised,
+            private_urls,
+            enumerated,
+        )));
     }
     candidates
 }
@@ -798,7 +867,10 @@ pub(crate) fn retain_matching_rank_candidate_urls(
             continue;
         };
         if rank_candidates.is_empty() {
-            return Err(KineticaError::Api(format!("No valid IP/hostname found for {}", rank_label(i))));
+            return Err(KineticaError::Api(format!(
+                "No valid IP/hostname found for {}",
+                rank_label(i)
+            )));
         }
         let retained = filter_urls_by_hostname_regex(rank_candidates, hostname_regex, "rank URL");
         if retained.is_empty() {
@@ -827,7 +899,11 @@ pub(crate) fn host_names_from_system_properties(
 
     let num_hosts_str = system_properties
         .get(SYSTEM_PROPERTIES_RESPONSE_NUM_HOSTS)
-        .ok_or_else(|| KineticaError::Api(format!("Missing value for {SYSTEM_PROPERTIES_RESPONSE_NUM_HOSTS}")))?;
+        .ok_or_else(|| {
+            KineticaError::Api(format!(
+                "Missing value for {SYSTEM_PROPERTIES_RESPONSE_NUM_HOSTS}"
+            ))
+        })?;
     let num_hosts: i32 = num_hosts_str.parse().map_err(|_| {
         KineticaError::Api(format!(
             "Unparsable entry for '{SYSTEM_PROPERTIES_RESPONSE_NUM_HOSTS}' ({num_hosts_str}); need an integer"
@@ -837,9 +913,9 @@ pub(crate) fn host_names_from_system_properties(
     let mut cluster_hostnames = HashSet::new();
     for i in 0..num_hosts.max(0) {
         let hostname_key = format!("conf.host{i}_public_urls");
-        let hostname_str = system_properties
-            .get(&hostname_key)
-            .ok_or_else(|| KineticaError::Api(format!("Missing value for {i}th hostname '{hostname_key}'")))?;
+        let hostname_str = system_properties.get(&hostname_key).ok_or_else(|| {
+            KineticaError::Api(format!("Missing value for {i}th hostname '{hostname_key}'"))
+        })?;
 
         // Collect the usable ones first, so that "advertised nothing usable"
         // and "the regex rejected what was advertised" stay apart.
@@ -847,10 +923,16 @@ pub(crate) fn host_names_from_system_properties(
         for hostname in split_dropping_trailing_empty(hostname_str, ",") {
             // Strip the protocol
             let split_hostname = split_dropping_trailing_empty(hostname, "://");
-            let host = if split_hostname.len() > 1 { split_hostname[1] } else { split_hostname[0] };
+            let host = if split_hostname.len() > 1 {
+                split_hostname[1]
+            } else {
+                split_hostname[0]
+            };
 
             let host_text = host_of(host);
-            if !has_usable_host_text(host) || !host_text.as_deref().is_some_and(has_usable_host_text) {
+            if !has_usable_host_text(host)
+                || !host_text.as_deref().is_some_and(has_usable_host_text)
+            {
                 debug!("Skipping host entry naming no host <{hostname}>");
                 continue;
             }
@@ -858,7 +940,9 @@ pub(crate) fn host_names_from_system_properties(
         }
 
         if usable_hosts.is_empty() {
-            return Err(KineticaError::Api(format!("No matching hostname found for host #{i}.")));
+            return Err(KineticaError::Api(format!(
+                "No matching hostname found for host #{i}."
+            )));
         }
 
         let mut selected = None;
@@ -901,7 +985,8 @@ pub(crate) fn ha_ring_head_node_urls(
     if !is_true(system_properties, SYSTEM_PROPERTIES_RESPONSE_ENABLE_HA) {
         return Ok(ha_ring_head_node_urls);
     }
-    let ha_ring_head_nodes = match system_properties.get(SYSTEM_PROPERTIES_RESPONSE_HEAD_NODE_URLS) {
+    let ha_ring_head_nodes = match system_properties.get(SYSTEM_PROPERTIES_RESPONSE_HEAD_NODE_URLS)
+    {
         Some(v) if !v.is_empty() => v,
         _ => return Ok(ha_ring_head_node_urls),
     };
@@ -913,7 +998,8 @@ pub(crate) fn ha_ring_head_node_urls(
                 "No matching IP/hostname found for cluster with head node URLs {cluster_urls}"
             )));
         }
-        let retained = filter_urls_by_hostname_regex(&cluster_candidates, hostname_regex, "head node URL");
+        let retained =
+            filter_urls_by_hostname_regex(&cluster_candidates, hostname_regex, "head node URL");
         let Some(first) = retained.into_iter().next() else {
             return Err(KineticaError::HostnameRegexFailure(format!(
                 "No matching IP/hostname found for cluster with head node URLs {cluster_urls} (given hostname regex {})",
@@ -931,7 +1017,10 @@ mod tests {
     use super::*;
 
     fn props(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        let mut p = HashMap::from([(SYSTEM_PROPERTIES_RESPONSE_ENABLE_MH.to_string(), "TRUE".to_string())]);
+        let mut p = HashMap::from([(
+            SYSTEM_PROPERTIES_RESPONSE_ENABLE_MH.to_string(),
+            "TRUE".to_string(),
+        )]);
         for (k, v) in pairs {
             p.insert((*k).to_string(), (*v).to_string());
         }
@@ -947,17 +1036,25 @@ mod tests {
     }
 
     fn text(urls: &[Url]) -> Vec<String> {
-        urls.iter().map(|u| u.as_str().trim_end_matches('/').to_string()).collect()
+        urls.iter()
+            .map(|u| u.as_str().trim_end_matches('/').to_string())
+            .collect()
     }
 
     fn candidates_for(p: &HashMap<String, String>, rank: usize) -> Option<Vec<String>> {
         extract_rank_candidate_urls(p)[rank].as_deref().map(text)
     }
 
-    fn select(rank_urls: Option<&str>, pattern: Option<&str>) -> Result<Vec<Option<String>>, KineticaError> {
+    fn select(
+        rank_urls: Option<&str>,
+        pattern: Option<&str>,
+    ) -> Result<Vec<Option<String>>, KineticaError> {
         let mut p = props(&[]);
         if let Some(v) = rank_urls {
-            p.insert(SYSTEM_PROPERTIES_RESPONSE_SERVER_URLS.to_string(), v.to_string());
+            p.insert(
+                SYSTEM_PROPERTIES_RESPONSE_SERVER_URLS.to_string(),
+                v.to_string(),
+            );
         }
         let regex = pattern.map(regex);
         Ok(extract_rank_urls(&p, regex.as_ref())?
@@ -984,19 +1081,31 @@ mod tests {
     fn a_configured_public_address_leads_and_the_enumerated_one_follows_it() {
         let p = props(&[
             ("conf.worker_http_server_urls", "http://127.0.0.1:9191"),
-            ("conf.worker_http_server_urls_private", "http://127.0.0.1:9191"),
+            (
+                "conf.worker_http_server_urls_private",
+                "http://127.0.0.1:9191",
+            ),
             ("conf.worker_http_server_ips", "172.17.0.2"),
             ("conf.worker_http_server_ports", "9191"),
             ("conf.use_https", "FALSE"),
         ]);
-        assert_eq!(candidates_for(&p, 0).unwrap(), ["http://127.0.0.1:9191", "http://172.17.0.2:9191"]);
+        assert_eq!(
+            candidates_for(&p, 0).unwrap(),
+            ["http://127.0.0.1:9191", "http://172.17.0.2:9191"]
+        );
     }
 
     #[test]
     fn a_proxied_cluster_yields_three_addresses_advertised_first_direct_last() {
         let p = props(&[
-            ("conf.worker_http_server_urls", "https://44.222.79.53:8082/gpudb-0"),
-            ("conf.worker_http_server_urls_private", "https://10.223.0.12:8082/gpudb-0"),
+            (
+                "conf.worker_http_server_urls",
+                "https://44.222.79.53:8082/gpudb-0",
+            ),
+            (
+                "conf.worker_http_server_urls_private",
+                "https://10.223.0.12:8082/gpudb-0",
+            ),
             ("conf.worker_http_server_ips", "10.223.0.12"),
             ("conf.worker_http_server_ports", "9191"),
             ("conf.enable_httpd_proxy", "TRUE"),
@@ -1005,14 +1114,21 @@ mod tests {
         ]);
         assert_eq!(
             candidates_for(&p, 0).unwrap(),
-            ["https://44.222.79.53:8082/gpudb-0", "https://10.223.0.12:8082/gpudb-0", "http://10.223.0.12:9191"]
+            [
+                "https://44.222.79.53:8082/gpudb-0",
+                "https://10.223.0.12:8082/gpudb-0",
+                "http://10.223.0.12:9191"
+            ]
         );
     }
 
     #[test]
     fn with_no_public_address_configured_the_private_address_leads_the_enumeration() {
         let p = props(&[
-            ("conf.worker_http_server_urls", "http://10.1.0.5:9191,http://10.2.0.5:9191"),
+            (
+                "conf.worker_http_server_urls",
+                "http://10.1.0.5:9191,http://10.2.0.5:9191",
+            ),
             ("conf.worker_http_server_urls_private", "http://myhost:9191"),
             ("conf.worker_http_server_ips", "10.1.0.5,10.2.0.5"),
             ("conf.worker_http_server_ports", "9191"),
@@ -1020,7 +1136,11 @@ mod tests {
         ]);
         assert_eq!(
             candidates_for(&p, 0).unwrap(),
-            ["http://myhost:9191", "http://10.1.0.5:9191", "http://10.2.0.5:9191"]
+            [
+                "http://myhost:9191",
+                "http://10.1.0.5:9191",
+                "http://10.2.0.5:9191"
+            ]
         );
     }
 
@@ -1028,7 +1148,10 @@ mod tests {
     fn an_address_reached_through_two_properties_appears_once() {
         let p = props(&[
             ("conf.worker_http_server_urls", "http://10.1.0.5:9191"),
-            ("conf.worker_http_server_urls_private", "http://10.1.0.5:9191"),
+            (
+                "conf.worker_http_server_urls_private",
+                "http://10.1.0.5:9191",
+            ),
             ("conf.worker_http_server_ips", "10.1.0.5"),
             ("conf.worker_http_server_ports", "9191"),
             ("conf.use_https", "FALSE"),
@@ -1044,21 +1167,32 @@ mod tests {
             ("conf.worker_http_server_ports", "9191"),
             ("conf.use_https", "TRUE"),
         ]);
-        assert!(candidates_for(&p, 0).unwrap().contains(&"https://10.1.0.5:9191".to_string()));
+        assert!(candidates_for(&p, 0)
+            .unwrap()
+            .contains(&"https://10.1.0.5:9191".to_string()));
     }
 
     #[test]
     fn a_removed_rank_keeps_its_slot_across_all_four_properties() {
         let p = props(&[
-            ("conf.worker_http_server_urls", "http://h0:9191;;http://h2:9193"),
-            ("conf.worker_http_server_urls_private", "http://p0:9191;;http://p2:9193"),
+            (
+                "conf.worker_http_server_urls",
+                "http://h0:9191;;http://h2:9193",
+            ),
+            (
+                "conf.worker_http_server_urls_private",
+                "http://p0:9191;;http://p2:9193",
+            ),
             ("conf.worker_http_server_ips", "10.0.0.1;;10.0.0.3"),
             ("conf.worker_http_server_ports", "9191;;9193"),
             ("conf.use_https", "FALSE"),
         ]);
         let all = extract_rank_candidate_urls(&p);
         assert_eq!(all.len(), 3);
-        assert!(all[1].is_none(), "the vacated slot must still be a placeholder");
+        assert!(
+            all[1].is_none(),
+            "the vacated slot must still be a placeholder"
+        );
         let rank2 = candidates_for(&p, 2).unwrap();
         assert!(rank2.contains(&"http://h2:9193".to_string()));
         assert!(rank2.contains(&"http://10.0.0.3:9193".to_string()));
@@ -1072,7 +1206,10 @@ mod tests {
             ("conf.worker_http_server_ports", "9191"),
             ("conf.use_https", "FALSE"),
         ]);
-        assert_eq!(candidates_for(&p, 0).unwrap(), ["http://public:9191", "http://10.1.0.5:9191"]);
+        assert_eq!(
+            candidates_for(&p, 0).unwrap(),
+            ["http://public:9191", "http://10.1.0.5:9191"]
+        );
     }
 
     #[test]
@@ -1091,7 +1228,10 @@ mod tests {
             ("conf.rank1_ip_address", "10.223.0.12"),
             ("conf.rank2_ip_address", "10.223.0.252"),
         ]);
-        assert_eq!(extract_rank_host_mapping(&p, 3), [Some(0), Some(0), Some(1)]);
+        assert_eq!(
+            extract_rank_host_mapping(&p, 3),
+            [Some(0), Some(0), Some(1)]
+        );
     }
 
     #[test]
@@ -1119,32 +1259,61 @@ mod tests {
 
     #[test]
     fn a_candidate_on_the_hosts_proven_address_is_tried_first() {
-        let c = urls(&["https://public.example:8082/gpudb-2", "https://10.0.0.7:8082/gpudb-2", "http://10.0.0.7:9193"]);
+        let c = urls(&[
+            "https://public.example:8082/gpudb-2",
+            "https://10.0.0.7:8082/gpudb-2",
+            "http://10.0.0.7:9193",
+        ]);
         assert_eq!(
             text(&order_urls_by_preferred_host_first(&c, Some("10.0.0.7"))),
-            ["https://10.0.0.7:8082/gpudb-2", "http://10.0.0.7:9193", "https://public.example:8082/gpudb-2"]
+            [
+                "https://10.0.0.7:8082/gpudb-2",
+                "http://10.0.0.7:9193",
+                "https://public.example:8082/gpudb-2"
+            ]
         );
     }
 
     #[test]
     fn the_preference_matches_on_host_alone() {
-        let c = urls(&["https://other.example:8082/gpudb-5", "https://10.0.0.7:9999/gpudb-5"]);
-        assert_eq!(text(&order_urls_by_preferred_host_first(&c, Some("10.0.0.7")))[0], "https://10.0.0.7:9999/gpudb-5");
+        let c = urls(&[
+            "https://other.example:8082/gpudb-5",
+            "https://10.0.0.7:9999/gpudb-5",
+        ]);
+        assert_eq!(
+            text(&order_urls_by_preferred_host_first(&c, Some("10.0.0.7")))[0],
+            "https://10.0.0.7:9999/gpudb-5"
+        );
     }
 
     #[test]
     fn without_a_matching_proven_address_the_order_is_untouched() {
         let c = urls(&["http://a:1", "http://b:2"]);
-        assert_eq!(text(&order_urls_by_preferred_host_first(&c, None)), ["http://a:1", "http://b:2"]);
-        assert_eq!(text(&order_urls_by_preferred_host_first(&c, Some("c"))), ["http://a:1", "http://b:2"]);
+        assert_eq!(
+            text(&order_urls_by_preferred_host_first(&c, None)),
+            ["http://a:1", "http://b:2"]
+        );
+        assert_eq!(
+            text(&order_urls_by_preferred_host_first(&c, Some("c"))),
+            ["http://a:1", "http://b:2"]
+        );
     }
 
     #[test]
     fn a_bridge_address_advertised_under_several_hosts_is_flagged() {
         let c: RankCandidates = vec![
-            Some(urls(&["http://172.31.33.30:9191", "http://172.17.0.1:9191"])),
-            Some(urls(&["http://172.31.33.30:9192", "http://172.17.0.1:9192"])),
-            Some(urls(&["http://172.31.33.31:9193", "http://172.17.0.1:9193"])),
+            Some(urls(&[
+                "http://172.31.33.30:9191",
+                "http://172.17.0.1:9191",
+            ])),
+            Some(urls(&[
+                "http://172.31.33.30:9192",
+                "http://172.17.0.1:9192",
+            ])),
+            Some(urls(&[
+                "http://172.31.33.31:9193",
+                "http://172.17.0.1:9193",
+            ])),
             Some(urls(&["http://172.31.33.32:9194"])),
         ];
         assert_eq!(
@@ -1155,10 +1324,17 @@ mod tests {
 
     #[test]
     fn an_address_shared_on_one_host_or_by_an_ungrouped_rank_still_identifies() {
-        let c: RankCandidates = vec![Some(urls(&["http://10.0.0.7:9191"])), Some(urls(&["http://10.0.0.7:9192"]))];
+        let c: RankCandidates = vec![
+            Some(urls(&["http://10.0.0.7:9191"])),
+            Some(urls(&["http://10.0.0.7:9192"])),
+        ];
         assert!(non_identifying_hosts(&c, &[Some(0), Some(0)]).is_empty());
         assert!(non_identifying_hosts(&c, &[Some(0), None]).is_empty());
-        let with_hole: RankCandidates = vec![Some(urls(&["http://10.0.0.7:9191"])), None, Some(urls(&["http://10.0.0.8:9193"]))];
+        let with_hole: RankCandidates = vec![
+            Some(urls(&["http://10.0.0.7:9191"])),
+            None,
+            Some(urls(&["http://10.0.0.8:9193"])),
+        ];
         assert!(non_identifying_hosts(&with_hole, &[Some(0), None, Some(1)]).is_empty());
     }
 
@@ -1166,15 +1342,24 @@ mod tests {
     fn an_ambiguous_address_is_tried_last_but_never_dropped() {
         let bridge = HashSet::from(["172.17.0.1".to_string()]);
         assert_eq!(
-            text(&order_urls_by_unique_hosts_first(urls(&["http://172.17.0.1:9191", "http://172.31.33.30:9191"]), &bridge)),
+            text(&order_urls_by_unique_hosts_first(
+                urls(&["http://172.17.0.1:9191", "http://172.31.33.30:9191"]),
+                &bridge
+            )),
             ["http://172.31.33.30:9191", "http://172.17.0.1:9191"]
         );
         assert_eq!(
-            text(&order_urls_by_unique_hosts_first(urls(&["http://172.17.0.1:9191"]), &bridge)),
+            text(&order_urls_by_unique_hosts_first(
+                urls(&["http://172.17.0.1:9191"]),
+                &bridge
+            )),
             ["http://172.17.0.1:9191"]
         );
         assert_eq!(
-            text(&order_urls_by_unique_hosts_first(urls(&["http://a:1", "http://b:2"]), &HashSet::new())),
+            text(&order_urls_by_unique_hosts_first(
+                urls(&["http://a:1", "http://b:2"]),
+                &HashSet::new()
+            )),
             ["http://a:1", "http://b:2"]
         );
     }
@@ -1185,7 +1370,11 @@ mod tests {
     fn one_url_per_rank_in_slot_order() {
         assert_eq!(
             select(Some("http://h0:9191;http://h1:9192;http://h2:9193"), None).unwrap(),
-            [Some("http://h0:9191".into()), Some("http://h1:9192".into()), Some("http://h2:9193".into())]
+            [
+                Some("http://h0:9191".into()),
+                Some("http://h1:9192".into()),
+                Some("http://h2:9193".into())
+            ]
         );
     }
 
@@ -1193,7 +1382,11 @@ mod tests {
     fn a_removed_rank_keeps_its_slot_and_a_removed_trailing_rank_compacts_away() {
         assert_eq!(
             select(Some("http://h0:9191;;http://h2:9193"), None).unwrap(),
-            [Some("http://h0:9191".into()), None, Some("http://h2:9193".into())]
+            [
+                Some("http://h0:9191".into()),
+                None,
+                Some("http://h2:9193".into())
+            ]
         );
         assert_eq!(
             select(Some("http://h0:9191;http://h1:9192;"), None).unwrap(),
@@ -1204,12 +1397,25 @@ mod tests {
     #[test]
     fn unusable_alternates_are_skipped_and_the_first_usable_is_taken() {
         assert_eq!(
-            select(Some("http://a:9191,http://b:9191;http://c:9192,http://d:9192"), None).unwrap(),
+            select(
+                Some("http://a:9191,http://b:9191;http://c:9192,http://d:9192"),
+                None
+            )
+            .unwrap(),
             [Some("http://a:9191".into()), Some("http://c:9192".into())]
         );
-        assert_eq!(select(Some("notaurl,http://good:9191"), None).unwrap(), [Some("http://good:9191".into())]);
-        assert_eq!(select(Some("http://:9191,http://good:9191"), None).unwrap(), [Some("http://good:9191".into())]);
-        assert_eq!(select(Some("http://good:9191,,http://other:9191"), None).unwrap(), [Some("http://good:9191".into())]);
+        assert_eq!(
+            select(Some("notaurl,http://good:9191"), None).unwrap(),
+            [Some("http://good:9191".into())]
+        );
+        assert_eq!(
+            select(Some("http://:9191,http://good:9191"), None).unwrap(),
+            [Some("http://good:9191".into())]
+        );
+        assert_eq!(
+            select(Some("http://good:9191,,http://other:9191"), None).unwrap(),
+            [Some("http://good:9191".into())]
+        );
     }
 
     // Each pattern against each candidate: look-around, back-references,
@@ -1234,7 +1440,11 @@ mod tests {
             (r"172\.17\.", "172.17.0.2", true),
             (r"10\.0\.0\.1$", "10.0.0.10", false),
         ] {
-            assert_eq!(regex(pattern).matches(candidate), matches, "{pattern} on {candidate}");
+            assert_eq!(
+                regex(pattern).matches(candidate),
+                matches,
+                "{pattern} on {candidate}"
+            );
         }
         assert_eq!(literal_quotes_escaped(r"a\Q.*\Eb\\Qc\Q+"), r"a\.\*b\\Qc\+");
     }
@@ -1242,11 +1452,21 @@ mod tests {
     #[test]
     fn the_regex_selects_by_prefix_on_the_host_alone() {
         assert_eq!(
-            select(Some("http://192.168.1.5:9191,http://10.0.0.5:9191"), Some(r"10\.0\.")).unwrap(),
+            select(
+                Some("http://192.168.1.5:9191,http://10.0.0.5:9191"),
+                Some(r"10\.0\.")
+            )
+            .unwrap(),
             [Some("http://10.0.0.5:9191".into())]
         );
-        assert_eq!(select(Some("http://10.0.0.10:9191"), Some(r"10\.0\.0\.1")).unwrap(), [Some("http://10.0.0.10:9191".into())]);
-        assert!(matches!(select(Some("http://10.0.0.5:9191"), Some("9191")), Err(KineticaError::HostnameRegexFailure(_))));
+        assert_eq!(
+            select(Some("http://10.0.0.10:9191"), Some(r"10\.0\.0\.1")).unwrap(),
+            [Some("http://10.0.0.10:9191".into())]
+        );
+        assert!(matches!(
+            select(Some("http://10.0.0.5:9191"), Some("9191")),
+            Err(KineticaError::HostnameRegexFailure(_))
+        ));
     }
 
     #[test]
@@ -1255,8 +1475,14 @@ mod tests {
             select(Some("http://10.0.0.5:9191"), Some(r"192\.168\.")),
             Err(KineticaError::HostnameRegexFailure(_))
         ));
-        assert!(matches!(select(Some("http://:9191"), Some(r"10\.0\.")), Err(KineticaError::Api(_))));
-        assert!(matches!(select(Some("http://:9191"), None), Err(KineticaError::Api(_))));
+        assert!(matches!(
+            select(Some("http://:9191"), Some(r"10\.0\.")),
+            Err(KineticaError::Api(_))
+        ));
+        assert!(matches!(
+            select(Some("http://:9191"), None),
+            Err(KineticaError::Api(_))
+        ));
     }
 
     #[test]
@@ -1264,7 +1490,10 @@ mod tests {
         assert!(select(None, None).unwrap().is_empty());
         assert!(select(Some(""), None).unwrap().is_empty());
         let mut p = props(&[("conf.worker_http_server_urls", "http://h0:9191")]);
-        p.insert(SYSTEM_PROPERTIES_RESPONSE_ENABLE_MH.to_string(), "FALSE".to_string());
+        p.insert(
+            SYSTEM_PROPERTIES_RESPONSE_ENABLE_MH.to_string(),
+            "FALSE".to_string(),
+        );
         assert!(extract_rank_urls(&p, None).unwrap().is_empty());
     }
 
@@ -1272,22 +1501,44 @@ mod tests {
     fn caller_urls_are_accepted_only_inside_the_patterns_space() {
         let accepted = |pattern: Option<&str>, spec: &[&str]| {
             let regex = pattern.and_then(|p| HostnameRegex::compile(p).unwrap());
-            text(&urls_accepted_by_hostname_regex(&urls(spec), regex.as_ref()))
+            text(&urls_accepted_by_hostname_regex(
+                &urls(spec),
+                regex.as_ref(),
+            ))
         };
-        assert_eq!(accepted(Some(r"172\.17\.1\."), &["http://172.17.1.5:9191"]), ["http://172.17.1.5:9191"]);
+        assert_eq!(
+            accepted(Some(r"172\.17\.1\."), &["http://172.17.1.5:9191"]),
+            ["http://172.17.1.5:9191"]
+        );
         assert!(accepted(Some(r"172\.17\.1\."), &["http://10.0.0.5:9191"]).is_empty());
         assert_eq!(
-            accepted(Some(r"172\.17\.1\."), &["http://172.17.1.5:9191", "http://10.0.0.5:9191", "http://172.17.1.6:9191"]),
+            accepted(
+                Some(r"172\.17\.1\."),
+                &[
+                    "http://172.17.1.5:9191",
+                    "http://10.0.0.5:9191",
+                    "http://172.17.1.6:9191"
+                ]
+            ),
             ["http://172.17.1.5:9191", "http://172.17.1.6:9191"]
         );
-        assert_eq!(accepted(None, &["http://10.0.0.5:9191"]), ["http://10.0.0.5:9191"]);
-        assert_eq!(accepted(Some(""), &["http://10.0.0.5:9191"]), ["http://10.0.0.5:9191"]);
+        assert_eq!(
+            accepted(None, &["http://10.0.0.5:9191"]),
+            ["http://10.0.0.5:9191"]
+        );
+        assert_eq!(
+            accepted(Some(""), &["http://10.0.0.5:9191"]),
+            ["http://10.0.0.5:9191"]
+        );
     }
 
     // ---- Host names and the HA ring ----
 
     fn host_props(hosts: &[&str]) -> HashMap<String, String> {
-        let mut p = HashMap::from([(SYSTEM_PROPERTIES_RESPONSE_NUM_HOSTS.to_string(), hosts.len().to_string())]);
+        let mut p = HashMap::from([(
+            SYSTEM_PROPERTIES_RESPONSE_NUM_HOSTS.to_string(),
+            hosts.len().to_string(),
+        )]);
         for (i, h) in hosts.iter().enumerate() {
             p.insert(format!("conf.host{i}_public_urls"), (*h).to_string());
         }
@@ -1297,33 +1548,60 @@ mod tests {
     #[test]
     fn host_names_are_matched_on_the_host_but_kept_with_port_and_path() {
         let p = host_props(&["http://10.0.0.5:9191/x,http://172.17.0.2:9191"]);
-        assert_eq!(host_names_from_system_properties(&p, None).unwrap(), HashSet::from(["10.0.0.5:9191/x".to_string()]));
+        assert_eq!(
+            host_names_from_system_properties(&p, None).unwrap(),
+            HashSet::from(["10.0.0.5:9191/x".to_string()])
+        );
         let r = regex(r"172\.");
-        assert_eq!(host_names_from_system_properties(&p, Some(&r)).unwrap(), HashSet::from(["172.17.0.2:9191".to_string()]));
+        assert_eq!(
+            host_names_from_system_properties(&p, Some(&r)).unwrap(),
+            HashSet::from(["172.17.0.2:9191".to_string()])
+        );
     }
 
     #[test]
     fn a_host_is_blamed_on_the_regex_only_when_it_rejected_a_usable_entry() {
         let r = regex(r"192\.");
-        let rejected = host_names_from_system_properties(&host_props(&["http://10.0.0.5"]), Some(&r)).unwrap_err();
+        let rejected =
+            host_names_from_system_properties(&host_props(&["http://10.0.0.5"]), Some(&r))
+                .unwrap_err();
         assert_eq!(
             rejected.to_string(),
             "Hostname regex failure: No matching hostname found for host #0 (given hostname regex 192\\.)"
         );
-        let nothing_usable = host_names_from_system_properties(&host_props(&["http://:9191"]), Some(&r)).unwrap_err();
-        assert!(matches!(nothing_usable, KineticaError::Api(ref m) if m == "No matching hostname found for host #0."));
+        let nothing_usable =
+            host_names_from_system_properties(&host_props(&["http://:9191"]), Some(&r))
+                .unwrap_err();
+        assert!(
+            matches!(nothing_usable, KineticaError::Api(ref m) if m == "No matching hostname found for host #0.")
+        );
     }
 
     #[test]
     fn the_head_node_urls_of_the_ring_follow_the_same_rules() {
         let mut p = HashMap::from([
-            (SYSTEM_PROPERTIES_RESPONSE_ENABLE_HA.to_string(), "true".to_string()),
-            (SYSTEM_PROPERTIES_RESPONSE_HEAD_NODE_URLS.to_string(), "notaurl,http://a:9191;http://b:9191,http://c:9191;".to_string()),
+            (
+                SYSTEM_PROPERTIES_RESPONSE_ENABLE_HA.to_string(),
+                "true".to_string(),
+            ),
+            (
+                SYSTEM_PROPERTIES_RESPONSE_HEAD_NODE_URLS.to_string(),
+                "notaurl,http://a:9191;http://b:9191,http://c:9191;".to_string(),
+            ),
         ]);
-        assert_eq!(text(&ha_ring_head_node_urls(&p, None).unwrap()), ["http://a:9191", "http://b:9191"]);
+        assert_eq!(
+            text(&ha_ring_head_node_urls(&p, None).unwrap()),
+            ["http://a:9191", "http://b:9191"]
+        );
         let r = regex("c");
-        assert!(matches!(ha_ring_head_node_urls(&p, Some(&r)), Err(KineticaError::HostnameRegexFailure(_))));
-        p.insert(SYSTEM_PROPERTIES_RESPONSE_ENABLE_HA.to_string(), "FALSE".to_string());
+        assert!(matches!(
+            ha_ring_head_node_urls(&p, Some(&r)),
+            Err(KineticaError::HostnameRegexFailure(_))
+        ));
+        p.insert(
+            SYSTEM_PROPERTIES_RESPONSE_ENABLE_HA.to_string(),
+            "FALSE".to_string(),
+        );
         assert!(ha_ring_head_node_urls(&p, None).unwrap().is_empty());
     }
 
@@ -1332,8 +1610,14 @@ mod tests {
         let path = |u: &str| host_manager_path_for(&Url::parse(u).unwrap());
         assert_eq!(path("http://h:9191"), "/gpudb-host-manager");
         assert_eq!(path("https://h:8082/gpudb-0"), "/gpudb-host-manager");
-        assert_eq!(path("https://h:8082/prefix/gpudb-0"), "/prefix/gpudb-host-manager");
-        assert_eq!(path("https://h:8082/prefix/gpudb-0/"), "/prefix/gpudb-0/gpudb-host-manager");
+        assert_eq!(
+            path("https://h:8082/prefix/gpudb-0"),
+            "/prefix/gpudb-host-manager"
+        );
+        assert_eq!(
+            path("https://h:8082/prefix/gpudb-0/"),
+            "/prefix/gpudb-0/gpudb-host-manager"
+        );
     }
 
     #[test]
@@ -1348,7 +1632,10 @@ mod tests {
     // these tests carries.
 
     fn rank_slots(specs: &[Option<&str>]) -> Vec<Option<Url>> {
-        specs.iter().map(|spec| spec.map(|s| Url::parse(s).unwrap())).collect()
+        specs
+            .iter()
+            .map(|spec| spec.map(|s| Url::parse(s).unwrap()))
+            .collect()
     }
 
     /// Rank 0 loopback and ranks 1 and 2 routable, the shape that would shift
@@ -1360,13 +1647,22 @@ mod tests {
             Some("http://203.0.113.5:9192"),
             Some("http://203.0.113.6:9193"),
         ]);
-        assert!(rank_urls_if_all_credible(advertised, false, "rank address").await.is_empty());
+        assert!(rank_urls_if_all_credible(advertised, false, "rank address")
+            .await
+            .is_empty());
     }
 
     #[tokio::test]
     async fn a_wholly_routable_rank_list_passes_through_with_its_removed_slots() {
-        let advertised = rank_slots(&[Some("http://203.0.113.4:9191"), None, Some("http://203.0.113.6:9193")]);
-        assert_eq!(rank_urls_if_all_credible(advertised.clone(), false, "rank address").await, advertised);
+        let advertised = rank_slots(&[
+            Some("http://203.0.113.4:9191"),
+            None,
+            Some("http://203.0.113.6:9193"),
+        ]);
+        assert_eq!(
+            rank_urls_if_all_credible(advertised.clone(), false, "rank address").await,
+            advertised
+        );
     }
 
     /// The configuration every test against a local instance runs.
@@ -1377,18 +1673,27 @@ mod tests {
             Some("http://127.0.0.1:9192"),
             Some("http://127.0.0.1:9193"),
         ]);
-        assert_eq!(rank_urls_if_all_credible(advertised.clone(), true, "rank address").await, advertised);
+        assert_eq!(
+            rank_urls_if_all_credible(advertised.clone(), true, "rank address").await,
+            advertised
+        );
     }
 
     /// Alternatives for one rank, so removing one reorders nothing.
     #[tokio::test]
     async fn one_ranks_alternatives_are_filtered_one_by_one() {
-        let candidates = vec![Url::parse("http://127.0.0.1:9191").unwrap(), Url::parse("http://203.0.113.5:9191").unwrap()];
+        let candidates = vec![
+            Url::parse("http://127.0.0.1:9191").unwrap(),
+            Url::parse("http://203.0.113.5:9191").unwrap(),
+        ];
         assert_eq!(
             retain_credible_urls(Some(candidates.clone()), false, "candidate").await,
             Some(vec![Url::parse("http://203.0.113.5:9191").unwrap()])
         );
-        assert_eq!(retain_credible_urls(Some(candidates.clone()), true, "candidate").await, Some(candidates));
+        assert_eq!(
+            retain_credible_urls(Some(candidates.clone()), true, "candidate").await,
+            Some(candidates)
+        );
         assert_eq!(retain_credible_urls(None, false, "candidate").await, None);
     }
 
@@ -1400,8 +1705,16 @@ mod tests {
         // Whatever this machine's interfaces carry, link-local included
         for interface in if_addrs::get_if_addrs().unwrap() {
             let ip = interface.ip();
-            let host = if ip.is_ipv6() { format!("[{ip}]") } else { ip.to_string() };
-            assert!(is_local_address(&host).await, "{host} is on interface {}", interface.name);
+            let host = if ip.is_ipv6() {
+                format!("[{ip}]")
+            } else {
+                ip.to_string()
+            };
+            assert!(
+                is_local_address(&host).await,
+                "{host} is on interface {}",
+                interface.name
+            );
         }
         for host in ["203.0.113.7", "", "no-such-host.invalid"] {
             assert!(!is_local_address(host).await, "{host:?}");
@@ -1413,10 +1726,16 @@ mod tests {
     #[test]
     fn a_cluster_signature_is_its_names_and_rank_urls() {
         let properties = props(&[
-            (SYSTEM_PROPERTIES_RESPONSE_SERVER_URLS_PRIVATE, " http://10.0.0.1:9191 "),
+            (
+                SYSTEM_PROPERTIES_RESPONSE_SERVER_URLS_PRIVATE,
+                " http://10.0.0.1:9191 ",
+            ),
             (SYSTEM_PROPERTIES_RESPONSE_RING_NAME, "ring"),
             (SYSTEM_PROPERTIES_RESPONSE_CLUSTER_NAME, "  "),
-            (SYSTEM_PROPERTIES_RESPONSE_SERVER_URLS, "http://h:9191;http://h:9192"),
+            (
+                SYSTEM_PROPERTIES_RESPONSE_SERVER_URLS,
+                "http://h:9191;http://h:9192",
+            ),
             (SYSTEM_PROPERTIES_RESPONSE_NUM_HOSTS, "1"),
         ]);
         assert_eq!(
@@ -1446,19 +1765,36 @@ mod tests {
 
         // Only as many hosts as the cluster reports are looked at
         let mut fewer = properties.clone();
-        fewer.insert(SYSTEM_PROPERTIES_RESPONSE_NUM_HOSTS.to_string(), "2".to_string());
+        fewer.insert(
+            SYSTEM_PROPERTIES_RESPONSE_NUM_HOSTS.to_string(),
+            "2".to_string(),
+        );
         assert_eq!(published_host_manager_url(&fewer, &head), None);
 
         // Set for other hosts only, or not at all
-        assert_eq!(published_host_manager_url(&properties, &Url::parse("http://h3:9191").unwrap()), None);
+        assert_eq!(
+            published_host_manager_url(&properties, &Url::parse("http://h3:9191").unwrap()),
+            None
+        );
         assert_eq!(published_host_manager_url(&props(&[]), &head), None);
     }
 
     #[test]
     fn the_published_host_manager_port_falls_back_when_absent_or_not_a_number() {
-        assert_eq!(published_host_manager_port(&props(&[(SYSTEM_PROPERTIES_RESPONSE_HM_PORT, " 9555 ")]), 9300), 9555);
-        assert_eq!(published_host_manager_port(&props(&[(SYSTEM_PROPERTIES_RESPONSE_HM_PORT, "nine")]), 9300), 9300);
+        assert_eq!(
+            published_host_manager_port(
+                &props(&[(SYSTEM_PROPERTIES_RESPONSE_HM_PORT, " 9555 ")]),
+                9300
+            ),
+            9555
+        );
+        assert_eq!(
+            published_host_manager_port(
+                &props(&[(SYSTEM_PROPERTIES_RESPONSE_HM_PORT, "nine")]),
+                9300
+            ),
+            9300
+        );
         assert_eq!(published_host_manager_port(&props(&[]), 9301), 9301);
     }
 }
-

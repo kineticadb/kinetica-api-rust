@@ -20,7 +20,8 @@
 #[cfg(feature = "sqlx")]
 mod example {
     use gpudb_api::sqlx_support::{
-        KineticaArray, KineticaPoolExt, KineticaPoolOptions, KineticaText, KineticaTimestamp, KineticaVector,
+        KineticaArray, KineticaPoolExt, KineticaPoolOptions, KineticaText, KineticaTimestamp,
+        KineticaVector,
     };
     use sqlx::{FromRow, Row};
     use std::time::Duration;
@@ -148,8 +149,10 @@ mod example {
 
         println!("All products:");
         for p in &all_products {
-            println!("  #{}: {} ({}) - ${:.2}, stock: {}",
-                p.id, p.name, p.category, p.price, p.stock);
+            println!(
+                "  #{}: {} ({}) - ${:.2}, stock: {}",
+                p.id, p.name, p.category, p.price, p.stock
+            );
         }
 
         // =====================================================================
@@ -184,7 +187,10 @@ mod example {
         .fetch_all(&pool)
         .await?;
 
-        println!("\nProducts between ${:.2} and ${:.2}:", min_price, max_price);
+        println!(
+            "\nProducts between ${:.2} and ${:.2}:",
+            min_price, max_price
+        );
         for p in &in_range {
             println!("  {} - ${:.2}", p.name, p.price);
         }
@@ -207,7 +213,10 @@ mod example {
         ))
         .fetch_one(&pool)
         .await?;
-        println!("Price stats: sum=${:.2}, avg=${:.2}, max=${:.2}", stats.0, stats.1, stats.2);
+        println!(
+            "Price stats: sum=${:.2}, avg=${:.2}, max=${:.2}",
+            stats.0, stats.1, stats.2
+        );
 
         // Group by with custom struct
         let summaries: Vec<CategorySummary> = sqlx::query_as(&format!(
@@ -225,8 +234,10 @@ mod example {
 
         println!("\nCategory summaries:");
         for s in &summaries {
-            println!("  {}: {} products, {} units, avg ${:.2}",
-                s.category, s.product_count, s.total_stock, s.avg_price);
+            println!(
+                "  {}: {} products, {} units, avg ${:.2}",
+                s.category, s.product_count, s.total_stock, s.avg_price
+            );
         }
 
         // =====================================================================
@@ -242,7 +253,10 @@ mod example {
         .bind(KineticaText("Office Supplies"))
         .execute(&pool)
         .await?;
-        println!("Applied 10% discount to {} Office Supplies", result.rows_affected());
+        println!(
+            "Applied 10% discount to {} Office Supplies",
+            result.rows_affected()
+        );
 
         // Restock low-stock items
         let result = sqlx::query(&format!(
@@ -263,10 +277,7 @@ mod example {
         // Using fetch() for streaming large results
         use futures::TryStreamExt;
 
-        let query_str = format!(
-            "SELECT id, name, price FROM {} ORDER BY id",
-            table
-        );
+        let query_str = format!("SELECT id, name, price FROM {} ORDER BY id", table);
         let mut rows = sqlx::query(&query_str).fetch(&pool);
 
         println!("Streaming results:");
@@ -283,14 +294,18 @@ mod example {
         println!("\n--- Extension Trait Methods ---\n");
 
         // Count with condition
-        let furniture_count = pool.count_rows(&table, Some("category = 'Furniture'")).await?;
+        let furniture_count = pool
+            .count_rows(&table, Some("category = 'Furniture'"))
+            .await?;
         println!("Furniture products: {}", furniture_count);
 
         // Execute raw SQL
-        let rows_affected = pool.execute_sql(&format!(
-            "UPDATE {} SET stock = stock - 1 WHERE id = 1",
-            table
-        )).await?;
+        let rows_affected = pool
+            .execute_sql(&format!(
+                "UPDATE {} SET stock = stock - 1 WHERE id = 1",
+                table
+            ))
+            .await?;
         println!("Decremented stock: {} row affected", rows_affected);
 
         // =====================================================================
@@ -326,14 +341,20 @@ mod example {
             .execute(&pool)
             .await?;
 
-        let row = sqlx::query(&format!("SELECT at, tags, embedding FROM {events} WHERE id = $1"))
-            .bind(KineticaText(1))
-            .fetch_one(&pool)
-            .await?;
+        let row = sqlx::query(&format!(
+            "SELECT at, tags, embedding FROM {events} WHERE id = $1"
+        ))
+        .bind(KineticaText(1))
+        .fetch_one(&pool)
+        .await?;
         let read_at: KineticaTimestamp = row.get("at");
         let tags: KineticaArray<Option<String>> = row.get("tags");
         let embedding: KineticaVector = row.get("embedding");
-        println!("Timestamp: {} (as written: {})", read_at.0, read_at.millis() == at.millis());
+        println!(
+            "Timestamp: {} (as written: {})",
+            read_at.0,
+            read_at.millis() == at.millis()
+        );
         println!("Tags: {:?}", tags.0);
         println!("Embedding: {:?}", embedding.0);
 
@@ -343,14 +364,14 @@ mod example {
         println!("\n--- DELETE ---\n");
 
         // Delete products with high stock
-        let result = sqlx::query(&format!(
-            "DELETE FROM {} WHERE stock > $1",
-            table
-        ))
-        .bind(KineticaText(500))
-        .execute(&pool)
-        .await?;
-        println!("Deleted {} products with stock > 500", result.rows_affected());
+        let result = sqlx::query(&format!("DELETE FROM {} WHERE stock > $1", table))
+            .bind(KineticaText(500))
+            .execute(&pool)
+            .await?;
+        println!(
+            "Deleted {} products with stock > 500",
+            result.rows_affected()
+        );
 
         // Final count
         let count: (i64,) = sqlx::query_as(&format!("SELECT COUNT(*) FROM {}", table))

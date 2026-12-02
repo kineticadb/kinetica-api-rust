@@ -15,10 +15,10 @@ use crate::gpudb::{ClusterAddressInfo, HeaderState};
 use crate::hyper_client::HyperClient;
 use crate::{Kinetica, KineticaOptions, ShowSystemStatusRequest, SqlIterator};
 use log::{debug, info, warn};
+use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use parking_lot::RwLock;
 use url::Url;
 
 const HA_STATUS_KEY: &str = "ha_status";
@@ -59,7 +59,11 @@ impl FailbackTarget {
         {
             let _switching = self.switch_lock.lock().await;
             *self.current_cluster_index_pointer.write() = 0;
-            let slot = crate::gpudb::cluster_slot(&self.host_addresses.read(), &self.ha_url_indices.read(), 0);
+            let slot = crate::gpudb::cluster_slot(
+                &self.host_addresses.read(),
+                &self.ha_url_indices.read(),
+                0,
+            );
             if let Some(slot) = slot {
                 if let Some(cluster) = self.host_addresses.write().get_mut(slot) {
                     cluster.set_probe_owed(true);
@@ -78,6 +82,9 @@ pub(crate) struct PrimaryAccess {
     pub(crate) headers: Arc<HeaderState>,
     pub(crate) username: String,
     pub(crate) password: String,
+    /// The connection's OAuth token, sent in place of the username and
+    /// password where one is set
+    pub(crate) oauth_token: String,
     pub(crate) bypass_ssl_cert_check: bool,
     /// The connection's trust store
     pub(crate) trust_store_file_path: String,
@@ -87,7 +94,12 @@ pub(crate) struct PrimaryAccess {
 impl FailbackPoller {
     /// Starts polling `primary`, switching `target` back to it once it can
     /// take requests, and stopping then.
-    pub(crate) fn start(primary: Url, access: PrimaryAccess, polling_interval: Duration, target: FailbackTarget) -> Self {
+    pub(crate) fn start(
+        primary: Url,
+        access: PrimaryAccess,
+        polling_interval: Duration,
+        target: FailbackTarget,
+    ) -> Self {
         debug!("Starting the fail-back poller for primary cluster {primary}");
         let task = tokio::spawn(async move {
             loop {
@@ -138,6 +150,7 @@ async fn poll(access: &PrimaryAccess, primary: &Url) -> bool {
         .set_disable_failover(true)
         .set_username(&access.username)
         .set_password(&access.password)
+        .set_oauth_token(&access.oauth_token)
         .set_bypass_ssl_cert_check(access.bypass_ssl_cert_check)
         .set_trust_store_file_path(&access.trust_store_file_path)
         .set_trust_store_password(&access.trust_store_password);
@@ -150,14 +163,20 @@ async fn poll(access: &PrimaryAccess, primary: &Url) -> bool {
     };
 
     let status = db
-        .show_system_status_raw(&ShowSystemStatusRequest { options: HashMap::new() })
+        .show_system_status_raw(&ShowSystemStatusRequest {
+            options: HashMap::new(),
+        })
         .await
         .ok()
         .and_then(|r| r.status_map.get(HA_STATUS_KEY).cloned());
     let drained = status
         .as_deref()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-        .and_then(|v| v.get(HA_STATUS_DRAINED_KEY).and_then(|d| d.as_str()).map(str::to_string));
+        .and_then(|v| {
+            v.get(HA_STATUS_DRAINED_KEY)
+                .and_then(|d| d.as_str())
+                .map(str::to_string)
+        });
     match drained.as_deref() {
         Some(HA_STATUS_DRAINED_VALUE_DRAINING) => {
             debug!("Kinetica running on primary cluster at [{primary}], but HA queues are still draining");
@@ -177,7 +196,9 @@ async fn poll(access: &PrimaryAccess, primary: &Url) -> bool {
     let mut records = match SqlIterator::new(db, &format!("SELECT {time_check}")).await {
         Ok(records) => records,
         Err(e) => {
-            warn!("Kinetica running on primary cluster at [{primary}], but query check failed: [{e}]");
+            warn!(
+                "Kinetica running on primary cluster at [{primary}], but query check failed: [{e}]"
+            );
             return false;
         }
     };
@@ -238,7 +259,10 @@ mod tests {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 1024];
                     let _ = stream.read(&mut buf).await;
-                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
                     let _ = stream.write_all(resp.as_bytes()).await;
                 });
             }
@@ -252,6 +276,7 @@ mod tests {
             headers: Arc::new(HeaderState::default()),
             username: "u".into(),
             password: "p".into(),
+            oauth_token: String::new(),
             bypass_ssl_cert_check: false,
             trust_store_file_path: String::new(),
             trust_store_password: String::new(),
@@ -273,7 +298,10 @@ mod tests {
     async fn the_running_check_wants_kinetica_s_exact_answer() {
         let client = HyperClient::new();
         let headers = HeaderState::default();
-        let (kinetica, almost) = (answering("Kinetica is running!").await, answering("Kinetica is running!!").await);
+        let (kinetica, almost) = (
+            answering("Kinetica is running!").await,
+            answering("Kinetica is running!!").await,
+        );
         assert!(crate::gpudb::is_kinetica_running_at(&client, &headers, &kinetica).await);
         assert!(!crate::gpudb::is_kinetica_running_at(&client, &headers, &almost).await);
     }
@@ -292,5 +320,31 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(poller.is_running());
         assert_eq!(*pointer.read(), 1, "not switched back");
+    }
+
+    // The connection the poller makes to the primary authenticates as the
+    // connection does: with its OAuth token, where it has one.
+    #[tokio::test]
+    async fn the_poller_connects_to_the_primary_with_the_connections_token() {
+        use crate::gpudb::fake_server::{self, address, cluster_properties};
+        let primary = fake_server::start("127.0.0.31").await;
+        *primary.behavior.properties.lock() = cluster_properties(&address(&primary), &[]);
+        *primary.behavior.json_handler.lock() = Some(Arc::new(|path: &str, _: &[u8]| {
+            (path == "/").then(|| ("200 OK".to_string(), "Kinetica is running!".to_string()))
+        }));
+        let mut access = access();
+        access.oauth_token = "tok".into();
+        poll(&access, &primary.url).await;
+        let head = primary
+            .behavior
+            .heads
+            .lock()
+            .get("/show/system/status")
+            .cloned()
+            .expect("the status was read");
+        assert!(
+            head.to_lowercase().contains("authorization: bearer tok"),
+            "{head}"
+        );
     }
 }

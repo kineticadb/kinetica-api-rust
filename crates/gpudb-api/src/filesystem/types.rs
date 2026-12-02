@@ -172,12 +172,16 @@ impl fmt::Display for KifsDirectoryInfo {
 
 /// A value's text, or `None`.
 fn or_none(value: &Option<impl fmt::Display>) -> String {
-    value.as_ref().map_or_else(|| "None".to_string(), ToString::to_string)
+    value
+        .as_ref()
+        .map_or_else(|| "None".to_string(), ToString::to_string)
 }
 
 /// A text quoted, or `None`.
 fn quoted_or_none(value: &Option<String>) -> String {
-    value.as_ref().map_or_else(|| "None".to_string(), |v| format!("'{v}'"))
+    value
+        .as_ref()
+        .map_or_else(|| "None".to_string(), |v| format!("'{v}'"))
 }
 
 /// A map as `{k=v, k2=v2}`, its keys sorted so that the text is the same
@@ -233,7 +237,14 @@ impl Eq for OperationResult {}
 
 impl std::hash::Hash for OperationResult {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        (&self.file_name, self.successful, &self.error_message, self.op_mode, self.multi_part).hash(state);
+        (
+            &self.file_name,
+            self.successful,
+            &self.error_message,
+            self.op_mode,
+            self.multi_part,
+        )
+            .hash(state);
     }
 }
 
@@ -247,7 +258,11 @@ impl OperationResult {
     /// Orders results by their download part number, for `sort_by`. A
     /// result that is not a download part comes first.
     pub fn compare_by_download_part_number(&self, other: &Self) -> std::cmp::Ordering {
-        let part = |r: &Self| r.download_info.as_ref().map(|info| info.download_part_number);
+        let part = |r: &Self| {
+            r.download_info
+                .as_ref()
+                .map(|info| info.download_part_number)
+        };
         part(self).cmp(&part(other))
     }
 
@@ -262,7 +277,11 @@ impl OperationResult {
     }
 
     /// Creates a new failed operation result.
-    pub fn failure(file_name: impl Into<String>, op_mode: OpMode, error: impl Into<String>) -> Self {
+    pub fn failure(
+        file_name: impl Into<String>,
+        op_mode: OpMode,
+        error: impl Into<String>,
+    ) -> Self {
         Self {
             file_name: file_name.into(),
             successful: false,
@@ -341,7 +360,9 @@ mod tests {
             "MultiPartUploadInfo{uuid='u-1', part_operation=UPLOAD_PART, upload_part_number=2, total_parts=3, \
              file_name='kdir/big.bin'}"
         );
-        assert!(MultiPartUploadInfo::default().to_string().contains("part_operation=None"));
+        assert!(MultiPartUploadInfo::default()
+            .to_string()
+            .contains("part_operation=None"));
 
         let ok = OperationResult::multipart_upload_success("/d/big.bin", upload);
         assert_eq!(
@@ -350,8 +371,11 @@ mod tests {
              op_mode=UPLOAD, multi_part=true, upload_info=MultiPartUploadInfo{uuid='u-1', part_operation=UPLOAD_PART, \
              upload_part_number=2, total_parts=3, file_name='kdir/big.bin'}}"
         );
-        let batch = OperationResult { error_message: Some("boom".into()), ..Default::default() }
-            .with_error(KineticaError::Api("boom".into()));
+        let batch = OperationResult {
+            error_message: Some("boom".into()),
+            ..Default::default()
+        }
+        .with_error(KineticaError::Api("boom".into()));
         assert_eq!(
             batch.to_string(),
             "OperationResult{file_name='', successful=false, error=API error: boom, error_message='boom', \
@@ -366,7 +390,13 @@ mod tests {
             info: HashMap::from([("b".into(), "2".into()), ("a".into(), "1".into())]),
         };
         assert_eq!(file.to_string(), "KifsFileInfo{file_size=12, file_name='d/a.csv', created_by='u', creation_time=7, info={a=1, b=2}}");
-        let dir = KifsDirectoryInfo { kifs_path: "d".into(), created_by: "u".into(), creation_time: 7, permission: "write".into(), ..Default::default() };
+        let dir = KifsDirectoryInfo {
+            kifs_path: "d".into(),
+            created_by: "u".into(),
+            creation_time: 7,
+            permission: "write".into(),
+            ..Default::default()
+        };
         assert_eq!(dir.to_string(), "KifsDirectoryInfo{kifs_path='d', created_by='u', creation_time=7, permission='write', info={}}");
     }
 
@@ -375,16 +405,36 @@ mod tests {
     #[test]
     fn results_compare_by_outcome_name_and_mode() {
         use std::collections::HashSet;
-        let failed = |e: &str| OperationResult::failure("f", OpMode::Download, "bad").with_error(KineticaError::Api(e.into()));
+        let failed = |e: &str| {
+            OperationResult::failure("f", OpMode::Download, "bad")
+                .with_error(KineticaError::Api(e.into()))
+        };
         assert_eq!(failed("one"), failed("two"));
         assert_eq!(HashSet::from([failed("one"), failed("two")]).len(), 1);
-        assert_ne!(failed("one"), OperationResult::failure("f", OpMode::Upload, "bad"));
-        assert_ne!(failed("one"), OperationResult::failure("g", OpMode::Download, "bad"));
+        assert_ne!(
+            failed("one"),
+            OperationResult::failure("f", OpMode::Upload, "bad")
+        );
+        assert_ne!(
+            failed("one"),
+            OperationResult::failure("g", OpMode::Download, "bad")
+        );
 
-        let part = |n| OperationResult::multipart_download_success("f", MultiPartDownloadInfo { download_part_number: n, ..Default::default() });
+        let part = |n| {
+            OperationResult::multipart_download_success(
+                "f",
+                MultiPartDownloadInfo {
+                    download_part_number: n,
+                    ..Default::default()
+                },
+            )
+        };
         let mut parts = [part(2), part(0), part(1)];
         parts.sort_by(OperationResult::compare_by_download_part_number);
-        let numbers: Vec<i64> = parts.iter().map(|r| r.download_info.as_ref().unwrap().download_part_number).collect();
+        let numbers: Vec<i64> = parts
+            .iter()
+            .map(|r| r.download_info.as_ref().unwrap().download_part_number)
+            .collect();
         assert_eq!(numbers, [0, 1, 2]);
     }
 }
