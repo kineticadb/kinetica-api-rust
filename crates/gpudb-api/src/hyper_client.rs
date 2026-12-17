@@ -62,8 +62,9 @@ impl Default for HyperClient {
 /// [`HttpClientConfig::from_options`] derives them from `KineticaOptions`.
 #[derive(Debug, Clone)]
 pub struct HttpClientConfig {
-    /// Accept any server certificate. See [`AcceptAnyServerCert`] for what
-    /// this gives up.
+    /// Accept any server certificate: neither that it is trusted nor the
+    /// host name it is for is checked, so the connection is encrypted but
+    /// the server is not authenticated.
     pub bypass_ssl_cert_check: bool,
     /// The trust store to trust servers by, in place of the system's roots
     pub trust_store: Option<Arc<crate::TrustStore>>,
@@ -275,7 +276,7 @@ const SSL_ERROR_MESSAGE_FORMAT: &str = concat!(
     ">.  To fix, either:\n",
     "* Specify a trust store containing the server's certificate or a CA cert in the server's certificate path\n",
     "* Skip the certificate check using the bypass_ssl_cert_check option\n",
-    "  Examples:  https://docs.kinetica.com/7.2/api/concepts/#https-without-certificate-validation",
+    "  Examples:  https://docs.kinetica.com/content/api/concepts/#https-without-certificate-validation",
 );
 
 /// The message for a TLS failure reaching `url`: a certificate not for the
@@ -613,8 +614,9 @@ impl HyperClient {
     ///
     /// # Arguments
     ///
-    /// * `bypass_ssl_cert_check` - Accept any server certificate. See
-    ///   [`AcceptAnyServerCert`] for what this gives up.
+    /// * `bypass_ssl_cert_check` - Accept any server certificate: neither
+    ///   that it is trusted nor the host name it is for is checked, so the
+    ///   connection is encrypted but the server is not authenticated.
     pub fn with_tls_options(bypass_ssl_cert_check: bool) -> Self {
         Self::with_config(&HttpClientConfig {
             bypass_ssl_cert_check,
@@ -854,8 +856,9 @@ impl HyperClient {
     /// - Failing to receive a response to a request that was written in full
     ///   (no response in time, or the connection closed or reset first) is a
     ///   [`KineticaError::Http`]: the server may have applied it, so it is
-    ///   not sent again, except to the read-only endpoints in
-    ///   [`REPEATABLE_ENDPOINTS`].
+    ///   not sent again, except to the read-only endpoints that describe
+    ///   tables, types, shards, server properties and status, and list KiFS
+    ///   files and directories, which a second copy cannot apply twice.
     /// - A TLS failure is a [`KineticaError::Config`], which does not: a
     ///   certificate, trust or protocol problem, which every attempt and every
     ///   cluster would meet again. A handshake the server closes or resets is
@@ -973,8 +976,8 @@ impl HyperClient {
 
     /// Sends a POST request like [`Self::post_binary_raw`], through the fast
     /// client, for a quick status check: its own connection pool and limits, a
-    /// connect timeout and a response timeout of [`FAST_CONNECTION_TIMEOUT`]
-    /// each, and no retries.
+    /// short connect timeout and response timeout of two seconds each, and no
+    /// retries.
     ///
     /// The two timeouts cannot be told apart here, so the wait for a response
     /// is bounded by both together.
@@ -1572,7 +1575,7 @@ mod tls_tests {
     fn tls_failures_are_reported_by_what_failed() {
         let advice = ">.  To fix, either:\n* Specify a trust store containing the server's certificate or a CA cert \
                       in the server's certificate path\n* Skip the certificate check using the bypass_ssl_cert_check \
-                      option\n  Examples:  https://docs.kinetica.com/7.2/api/concepts/#https-without-certificate-validation";
+                      option\n  Examples:  https://docs.kinetica.com/content/api/concepts/#https-without-certificate-validation";
         let url = "https://h:8082/gpudb-0/show/table";
         assert_eq!(
             ssl_error_message(url, &rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)),

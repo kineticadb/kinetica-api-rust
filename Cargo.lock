@@ -944,7 +944,7 @@ dependencies = [
 
 [[package]]
 name = "gpudb-api"
-version = "7.2.5"
+version = "7.2.6"
 dependencies = [
  "arc-swap",
  "byteorder",

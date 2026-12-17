@@ -89,6 +89,10 @@ pub(crate) struct PrimaryAccess {
     /// The connection's trust store
     pub(crate) trust_store_file_path: String,
     pub(crate) trust_store_password: String,
+    /// The connection's custom HTTP headers, sent on every request of the
+    /// poller's connection as on the client's: a deployment that needs a
+    /// header on every request would otherwise never fail back
+    pub(crate) http_headers: HashMap<String, String>,
 }
 
 impl FailbackPoller {
@@ -153,7 +157,8 @@ async fn poll(access: &PrimaryAccess, primary: &Url) -> bool {
         .set_oauth_token(&access.oauth_token)
         .set_bypass_ssl_cert_check(access.bypass_ssl_cert_check)
         .set_trust_store_file_path(&access.trust_store_file_path)
-        .set_trust_store_password(&access.trust_store_password);
+        .set_trust_store_password(&access.trust_store_password)
+        .set_http_headers(access.http_headers.clone());
     let db = match Kinetica::new(vec![primary.to_string()], options).await {
         Ok(db) => Arc::new(db),
         Err(e) => {
@@ -280,6 +285,7 @@ mod tests {
             bypass_ssl_cert_check: false,
             trust_store_file_path: String::new(),
             trust_store_password: String::new(),
+            http_headers: HashMap::new(),
         }
     }
 
@@ -346,5 +352,31 @@ mod tests {
             head.to_lowercase().contains("authorization: bearer tok"),
             "{head}"
         );
+    }
+
+    // The poller's connection carries the client's custom headers too: a
+    // deployment needing a header on every request would otherwise never
+    // fail back.
+    #[tokio::test]
+    async fn the_poller_sends_the_connections_custom_headers() {
+        use crate::gpudb::fake_server::{self, address, cluster_properties};
+        let primary = fake_server::start("127.0.0.149").await;
+        *primary.behavior.properties.lock() = cluster_properties(&address(&primary), &[]);
+        *primary.behavior.json_handler.lock() = Some(Arc::new(|path: &str, _: &[u8]| {
+            (path == "/").then(|| ("200 OK".to_string(), "Kinetica is running!".to_string()))
+        }));
+        let mut access = access();
+        access
+            .http_headers
+            .insert("X-Tenant".to_string(), "acme".to_string());
+        poll(&access, &primary.url).await;
+        let head = primary
+            .behavior
+            .heads
+            .lock()
+            .get("/show/system/status")
+            .cloned()
+            .expect("the status was read");
+        assert!(head.to_lowercase().contains("x-tenant: acme"), "{head}");
     }
 }

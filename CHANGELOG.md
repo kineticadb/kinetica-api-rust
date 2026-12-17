@@ -2,6 +2,63 @@
 
 ## Version 7.2
 
+### Version 7.2.6 - 2026-12-17
+
+#### Changed
+-   The host manager URL is now derived from the head node's URL; the server's
+    `conf.host<i>_host_manager_public_url` and `conf.hm_http_port` parameters
+    are no longer used.
+-   A cluster's multi-head capability is now re-assessed when that cluster is
+    re-assessed (fail-over, fail-back, rank addition/removal, etc.), in the case
+    that multi-head was disabled initially due to auto-discovery failure.
+-   The hostname regex now applies to server-advertised addresses only.  If none
+    match, the cluster will be head-node-only through the user-given URL.
+-   A cluster's worker rank addresses are now (re)established each time the
+    client connects or fails over to that cluster, not at discovery.
+-   A running cluster whose properties cannot be read at connect -- or whose
+    record cannot be built from them -- is now kept in the ring at the
+    user-given URL; the connection starts on a live cluster whose properties
+    were read.
+-   Auto-discovered HA cluster head nodes are now connected to using the URLs
+    from the HA ring nodes system property of user-given clusters, instead of
+    using the URLs that those clusters advertise for themselves.
+-   A `BulkInserter` or `RecordRetriever` on the head node for want of
+    reachable ranks now returns to the ranks when a later check finds them
+    answering.
+-   The wait before retrying discovery is now capped at the time left before
+    the initial connection attempt timeout.
+-   A worker list supplied to a `BulkInserter` or `RecordRetriever` is now kept
+    until the connection moves to another cluster.
+-   The warning for a worker rank that answers on none of its addresses now
+    lists them.
+
+#### Fixed
+-   A connection whose discovery failed at connect will no longer stay on a
+    cluster in draining status when auto-discovery and fail-over are both
+    enabled.
+-   Multi-head is now disabled if a usable address for any worker rank can't be
+    determined instead of failing the connection to the cluster entirely.
+-   Multi-head can no longer be turned on for a cluster whose advertised head
+    address was unreachable, but whose worker ranks were later found to be live.
+-   An HA ring entry advertising no usable address is skipped with a warning
+    instead of failing discovery, and a ring peer is tried at each of its
+    advertised addresses before being recorded as down.
+-   A cluster is now recognized by any address advertised for its head rank, so
+    an HA ring naming it by one the client did not connect through no longer
+    adds a second, down, record of it.
+-   The fail-back poller's connection now carries the client's custom HTTP
+    headers.
+-   A `BulkInserter` whose inserts fail with 500s or time-outs when failing
+    over no longer fails over without end.
+-   A `RecordRetriever` whose lookups fail with 500s or time-outs when failing
+    over no longer fails over without end.
+-   A failed request's last fail-over no longer lands on a cluster it had
+    already tried.
+-   A `BulkInserter` sending through the head node, on a replicated table or
+    with multi-head disabled, no longer keeps sending to the cluster the
+    connection failed over or back from.
+
+
 ### Version 7.2.5 - 2026-12-01
 
 #### Fixed

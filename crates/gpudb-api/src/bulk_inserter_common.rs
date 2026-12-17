@@ -159,6 +159,12 @@ pub(crate) struct FlushJob<T> {
 
     pub records: Vec<Arc<T>>,
 
+    /// The ring trip of the operation this batch belongs to, which bounds the
+    /// fail-overs made for it: a batch re-routed after a fail-over carries its
+    /// trip on, so its records go to each cluster at most once. Boxed, to
+    /// keep the job small where it is passed back unsent.
+    pub trip: Box<crate::gpudb::RingTrip>,
+
     /// The batch's `max_in_flight_batches` permit, if it took one. Released
     /// when the job is dropped, i.e. once the batch has finished, whether it
     /// succeeded or failed.

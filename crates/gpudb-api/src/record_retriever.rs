@@ -43,7 +43,7 @@
 use crate::bulk_inserter::same_snapshot;
 use crate::bulk_inserter_common::ShardKeyValue;
 use crate::generic_record::{GenericRecord, Type};
-use crate::gpudb::MultiHeadSnapshot;
+use crate::gpudb::{MultiHeadSnapshot, RingTrip};
 use crate::record_key_builder::RecordKeyBuilder;
 use crate::worker_list::WorkerList;
 use crate::{
@@ -59,7 +59,7 @@ use serde::de::DeserializeOwned;
 use serde_bytes::ByteBuf;
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use url::Url;
@@ -276,6 +276,12 @@ pub struct RecordRetriever<R = GenericRecord> {
 
     // Sharding members
     worker_list: RwLock<Option<WorkerList>>,
+    /// The cluster a caller-supplied worker list was supplied for, by its
+    /// URL, while the list is kept: it is honored as given on that cluster,
+    /// and adopted from the connection only once the connection has left
+    /// it, since a list of one cluster's rank addresses says nothing about
+    /// another's. `None` where no list was supplied, or once it was let go.
+    supplied_worker_list_cluster_url: parking_lot::Mutex<Option<String>>,
 
     /// Where lookups get routed, published as a single immutable value.
     ///
@@ -298,7 +304,6 @@ pub struct RecordRetriever<R = GenericRecord> {
     shard_update_time: AtomicI64,
 
     // HA members
-    num_cluster_switches: AtomicUsize,
     /// The connection's multi-head snapshot this retriever last built its
     /// worker URLs from, compared by identity to tell whether the connection
     /// has moved or re-probed since; see [`MultiHeadSnapshot`].
@@ -439,9 +444,8 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
     ) -> Result<Self, KineticaError> {
         let options = options.unwrap_or_default();
 
-        // Keep track of how many times the connection has switched clusters,
-        // and which one it is on, to tell later whether it failed over
-        let num_cluster_switches = kinetica.num_cluster_switches();
+        // Keep track of which cluster the connection is on, to tell later
+        // whether it failed over
         let current_head_node_url = kinetica.url();
 
         // Check whether the table is replicated; in case we can't figure it
@@ -482,6 +486,10 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         // Note passing `None` does *not* disable multi-head; it is the default
         // behavior. To decline multi-head for one retriever, pass
         // `WorkerList::empty()`.
+        let supplied_worker_list_cluster_url = workers
+            .as_ref()
+            .filter(|wl| !wl.is_empty() && !wl.disables_multi_head())
+            .and_then(|_| kinetica.url().map(|u| u.to_string()));
         let (worker_list, last_multi_head_snapshot) = match workers {
             Some(workers) => (workers, kinetica.current_multi_head_snapshot()),
             None => {
@@ -513,6 +521,9 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
             options: RwLock::new(options),
             table_replicated,
             worker_list: RwLock::new(Some(worker_list)),
+            supplied_worker_list_cluster_url: parking_lot::Mutex::new(
+                supplied_worker_list_cluster_url,
+            ),
             // Publish the initial routing state as one value, before anything
             // can read it. The shard mapping is not known yet; it is fetched
             // below and published as a snapshot of its own.
@@ -524,7 +535,6 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
             shard_key_builder,
             shard_version: AtomicI64::new(0),
             shard_update_time: AtomicI64::new(0),
-            num_cluster_switches: AtomicUsize::new(num_cluster_switches),
             // Remember the initial multi-head state, to detect a change after a
             // failover, fail-back or rebalance
             last_multi_head_snapshot: parking_lot::Mutex::new(last_multi_head_snapshot),
@@ -587,14 +597,6 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         *self.current_head_node_url.write() = url;
     }
 
-    fn current_cluster_switch_count(&self) -> usize {
-        self.num_cluster_switches.load(Ordering::SeqCst)
-    }
-
-    fn set_current_cluster_switch_count(&self, value: usize) {
-        self.num_cluster_switches.store(value, Ordering::SeqCst);
-    }
-
     /// Builds worker URLs from a worker list by appending /get/records path.
     fn build_worker_urls_from_list(worker_list: &WorkerList) -> Vec<Option<Url>> {
         worker_list
@@ -609,22 +611,49 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
 
     // ==================== HA Failover Methods ====================
 
-    /// Asks the connection to fail over to another cluster, and records where
-    /// it ended up. The selection is the connection's; `switch_url` returns a
-    /// cluster it found usable, having probed it.
-    async fn force_failover(
-        &self,
-        old_url: &Url,
-        old_cluster_switch_count: usize,
-    ) -> Result<(), KineticaError> {
+    /// Whether a rebuild may replace the worker list: `false` while a
+    /// caller-supplied list is kept, on the cluster it was supplied for. Lets
+    /// the list go once the connection has left that cluster.
+    fn keep_supplied_worker_list(&self) -> bool {
+        let mut supplied = self.supplied_worker_list_cluster_url.lock();
+        let Some(cluster_url) = supplied.as_deref() else {
+            return true;
+        };
+        if self.kinetica.url().map(|u| u.to_string()).as_deref() == Some(cluster_url) {
+            debug!("Keeping the caller-supplied worker list on its own cluster");
+            return false;
+        }
+        debug!(
+            "The connection has left the cluster the worker list was supplied for; adopting the \
+             connection's list"
+        );
+        *supplied = None;
+        true
+    }
+
+    /// Whether this retriever is on the head node for want of usable ranks,
+    /// not by the caller's choice, so that a rank update finding the
+    /// cluster's ranks answering again, on this cluster or on the one moved
+    /// to, is followed rather than waited out for the life of the object.
+    fn worker_ranks_may_be_usable_again(&self) -> bool {
+        !self.routing.load().multi_head_enabled
+            && !self
+                .worker_list
+                .read()
+                .as_ref()
+                .is_some_and(|wl| wl.disables_multi_head())
+    }
+
+    /// Asks the connection to fail over to another cluster, within the ring
+    /// trip of the retrieval the failure belongs to, and records where it
+    /// ended up. The selection is the connection's: it returns a cluster it
+    /// found usable, having probed it.
+    async fn force_failover(&self, old_url: &Url, trip: &RingTrip) -> Result<(), KineticaError> {
         let _monitor = self.monitor.lock().await;
-        self.kinetica
-            .switch_url(old_url, old_cluster_switch_count)
-            .await?;
+        self.kinetica.switch_url_within_trip(old_url, trip).await?;
 
         // Record where the connection ended up
         self.set_current_head_node_url(self.kinetica.url());
-        self.set_current_cluster_switch_count(self.kinetica.num_cluster_switches());
         Ok(())
     }
 
@@ -662,8 +691,12 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, KineticaError>> + Send + '_>>
     {
         Box::pin(async move {
-            let reconstruct_worker_urls =
-                do_reconstruct_worker_urls && self.routing.load().multi_head_enabled;
+            // Rebuilt while multi-head is on for this retriever, and also
+            // where it is on the head node for want of usable ranks, so that a
+            // rank update finding them answering again is followed
+            let reconstruct_worker_urls = do_reconstruct_worker_urls
+                && (self.routing.load().multi_head_enabled
+                    || self.worker_ranks_may_be_usable_again());
             debug!("Reconstruct worker URLs?: {reconstruct_worker_urls}");
 
             // Get the latest shard mapping information; this request may fail over
@@ -705,7 +738,6 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
                 // Record the snapshot now current, so the next call compares
                 // against it rather than against the one left behind
                 *self.last_multi_head_snapshot.lock() = current_snapshot;
-                self.set_current_cluster_switch_count(self.kinetica.num_cluster_switches());
             }
 
             // Save the new shard version and when it was updated
@@ -726,7 +758,6 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
 
             // We may have failed over during /admin/show/shards
             self.set_current_head_node_url(self.kinetica.url());
-            self.set_current_cluster_switch_count(self.kinetica.num_cluster_switches());
 
             if reconstruct_worker_urls {
                 self.reconstruct_worker_urls_locked(shard_mapping_changed)
@@ -760,6 +791,12 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
                 debug!("Worker list declines multi-head; not rebuilding");
                 return Ok(false);
             }
+        }
+
+        // A caller-supplied list is honored as given on its own cluster, and
+        // adopted from the connection only once the connection has left it
+        if !self.keep_supplied_worker_list() {
+            return Ok(false);
         }
 
         // Ask the connection for the current cluster's addresses, and build
@@ -896,7 +933,9 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
     /// before getting here) comes through, and is handled in two steps:
     ///
     /// 1. A failover trigger ([`is_failover_trigger`]) fails over to another
-    ///    cluster in the HA ring. Anything else — a server-side error such as
+    ///    cluster in the HA ring, within the retrieval's `trip`, which bounds
+    ///    the fail-overs made for it to one round of the ring and gathers the
+    ///    causes met on the way. Anything else — a server-side error such as
     ///    a bad filter, a submit failure, an unroutable key — does not.
     /// 2. Whatever the failure, the shard mapping and worker URLs are
     ///    refreshed, because a failure may be the symptom of a changed
@@ -910,7 +949,7 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         &self,
         error: &KineticaError,
         curr_url: &Option<Url>,
-        current_count_cluster_switches: usize,
+        trip: &mut RingTrip,
         retrieval_attempt_timestamp: i64,
     ) -> Result<bool, KineticaError> {
         let mut did_failover_succeed = false;
@@ -919,23 +958,22 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
             warn!("Got an exit or other connection error: {error}");
 
             if let Some(ref url) = curr_url {
-                match self
-                    .force_failover(url, current_count_cluster_switches)
-                    .await
-                {
+                // The cause met on this cluster, after those met before it
+                trip.met(format!("{url}: {}", error.cause_description()));
+                match self.force_failover(url, trip).await {
                     Ok(()) => did_failover_succeed = true,
                     Err(e2) => {
-                        // We have now tried every cluster in the HA ring and
-                        // circled back, so propagate to the caller: what
-                        // failed, as its error (or that error's cause)
-                        // prints, then why the failover did. Running out of
-                        // clusters is reported as a connection failure, so it
-                        // is a `Connection` error. The cost is the error
-                        // chain — the original is in the message, not
-                        // attached as a source.
+                        // The retrieval has now tried every cluster in the HA
+                        // ring, so propagate to the caller: what failed on
+                        // each cluster, the first first, as its error (or
+                        // that error's cause) prints, then why the failover
+                        // did. Running out of clusters is reported as a
+                        // connection failure, so it is a `Connection` error.
+                        // The cost is the error chain — the causes are in
+                        // the message, not attached as a source.
                         return Err(KineticaError::Connection(format!(
                             "{}; {}",
-                            error.cause_description(),
+                            trip.causes_met(),
                             e2.message()
                         )));
                     }
@@ -1019,7 +1057,9 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         expression: Option<&str>,
         offset: i64,
     ) -> Result<GetRecordsResponse<R>, KineticaError> {
-        self.get_by_key_page(key_values, expression, offset, END_OF_SET, None)
+        // The retrieval's ring trip: it is sent to each cluster at most once
+        let mut trip = self.kinetica.start_ring_trip();
+        self.get_by_key_page(key_values, expression, offset, END_OF_SET, None, &mut trip)
             .await
     }
 
@@ -1086,6 +1126,7 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         offset: i64,
         limit: i64,
         pinned: Option<&Url>,
+        trip: &mut RingTrip,
     ) -> Result<GetRecordsResponse<R>, KineticaError> {
         // Take the routing state once and route this lookup entirely from that
         // snapshot. A rebuild running concurrently publishes a new one; this
@@ -1121,7 +1162,6 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
 
         let retrieval_attempt_timestamp = now_millis();
         let curr_url = self.current_head_node_url();
-        let current_count_cluster_switches = self.current_cluster_switch_count();
 
         let result = self
             .try_get_by_key(
@@ -1140,12 +1180,7 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
             Err(KineticaError::Unauthorized(msg)) => Err(KineticaError::Unauthorized(msg)),
             Err(e) => {
                 let should_retry = self
-                    .handle_retrieval_error(
-                        &e,
-                        &curr_url,
-                        current_count_cluster_switches,
-                        retrieval_attempt_timestamp,
-                    )
+                    .handle_retrieval_error(&e, &curr_url, trip, retrieval_attempt_timestamp)
                     .await?;
 
                 if should_retry {
@@ -1166,17 +1201,18 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
                     // original expression rather than the composite one, which
                     // the retry builds again from the routing then in force.
                     //
-                    // Nothing bounds the number of retries. Each one is a
-                    // whole new attempt with its own recovery, so a cluster
-                    // that keeps failing over successfully, or a shard mapping
-                    // that keeps changing, retries again. The recursion is
-                    // boxed, so it grows the heap rather than the stack.
+                    // Each retry is a whole new attempt with its own recovery,
+                    // on the same trip: a retry after a fail-over draws on it,
+                    // so the page goes to each cluster at most once, while a
+                    // shard mapping that keeps changing retries again. The
+                    // recursion is boxed, so it grows the heap rather than
+                    // the stack.
                     //
                     // Keep the original failure if the retry also fails. It is the
                     // diagnosis; the retry's own failure is usually a consequence
                     // of it, and replacing it loses the only useful message.
                     return Box::pin(
-                        self.get_by_key_page(key_values, expression, offset, limit, None),
+                        self.get_by_key_page(key_values, expression, offset, limit, None, trip),
                     )
                     .await
                     .map_err(|retry_err| {
@@ -1280,6 +1316,7 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         expression: Option<&str>,
         offset: i64,
     ) -> Result<GetRecordsByColumnResponse, KineticaError> {
+        let mut trip = self.kinetica.start_ring_trip();
         self.by_column(
             columns,
             key_values,
@@ -1287,6 +1324,7 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
             offset,
             RecordEncoding::Binary,
             decode_by_column,
+            &mut trip,
         )
         .await
     }
@@ -1334,8 +1372,11 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         offset: i64,
         encoding: RecordEncoding,
     ) -> Result<RawGetRecordsByColumnResponse, KineticaError> {
-        self.by_column(columns, key_values, expression, offset, encoding, Ok)
-            .await
+        let mut trip = self.kinetica.start_ring_trip();
+        self.by_column(
+            columns, key_values, expression, offset, encoding, Ok, &mut trip,
+        )
+        .await
     }
 
     /// The routing, recovery and retry the by-column retrievals share, with
@@ -1343,7 +1384,9 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
     ///
     /// `finish` runs inside the attempt, so a response that cannot be decoded
     /// is recovered from like a worker that could not be reached: the shard
-    /// mapping is refreshed, and the retrieval retried if it had moved.
+    /// mapping is refreshed, and the retrieval retried if it had moved. The
+    /// retrieval's `trip` bounds the fail-overs made for it.
+    #[allow(clippy::too_many_arguments)]
     async fn by_column<T>(
         &self,
         columns: Vec<String>,
@@ -1352,6 +1395,7 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
         offset: i64,
         encoding: RecordEncoding,
         finish: fn(RawGetRecordsByColumnResponse) -> Result<T, KineticaError>,
+        trip: &mut RingTrip,
     ) -> Result<T, KineticaError> {
         // Take the routing state once; see the note in get_by_key_with_offset.
         let routing = self.routing.load_full();
@@ -1378,7 +1422,6 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
 
         let retrieval_attempt_timestamp = now_millis();
         let curr_url = self.current_head_node_url();
-        let current_count_cluster_switches = self.current_cluster_switch_count();
 
         let result = self
             .try_by_column(
@@ -1397,16 +1440,11 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
             Err(KineticaError::Unauthorized(msg)) => Err(KineticaError::Unauthorized(msg)),
             Err(e) => {
                 let should_retry = self
-                    .handle_retrieval_error(
-                        &e,
-                        &curr_url,
-                        current_count_cluster_switches,
-                        retrieval_attempt_timestamp,
-                    )
+                    .handle_retrieval_error(&e, &curr_url, trip, retrieval_attempt_timestamp)
                     .await?;
 
                 if should_retry {
-                    // Retried for the same page, and without a bound; see the
+                    // Retried for the same page, on the same trip; see the
                     // matching note in get_by_key_with_offset. Keep the
                     // original failure if the retry also fails.
                     return Box::pin(self.by_column(
@@ -1416,6 +1454,7 @@ impl<R: RetrievedRecord> RecordRetriever<R> {
                         offset,
                         encoding,
                         finish,
+                        trip,
                     ))
                     .await
                     .map_err(|retry_err| {
@@ -1656,6 +1695,8 @@ impl<R: RetrievedRecord> Lookup<'_, '_, R> {
                 )));
             }
         }
+        // Each page is an operation of its own, with a ring trip of its own
+        let mut trip = self.retriever.kinetica.start_ring_trip();
         let response = self
             .retriever
             .get_by_key_page(
@@ -1664,6 +1705,7 @@ impl<R: RetrievedRecord> Lookup<'_, '_, R> {
                 self.offset,
                 self.page_size,
                 self.worker.as_ref(),
+                &mut trip,
             )
             .await?;
         let read = response.data.len() as i64;
@@ -1932,6 +1974,7 @@ mod server_tests {
         RawGetRecordsResponse, ShowTableResponse,
     };
     use parking_lot::Mutex;
+    use std::sync::atomic::AtomicUsize;
 
     fn options() -> KineticaOptions {
         let mut options = KineticaOptions::default();
@@ -2324,6 +2367,162 @@ mod server_tests {
             .unwrap_err();
 
         assert!(err.to_string().contains("shards unavailable"), "got {err}");
+    }
+
+    // A retriever built while the cluster's worker was silent is on the head
+    // node for want of ranks, not by choice: the rank update after a probe
+    // that finds the worker answering rebuilds its worker URLs.
+    #[tokio::test]
+    async fn a_retriever_on_the_head_node_for_want_of_ranks_returns_to_them() {
+        let head = fake_server::start("127.0.0.159").await;
+        let worker = fake_server::start("127.0.0.168").await;
+        serve_table(&head, &[], false);
+        *worker.behavior.status.lock() = Some(HashMap::from([(
+            "system".to_string(),
+            r#"{"status":"stopped"}"#.to_string(),
+        )]));
+        let k = connect(&head, &[&worker]).await;
+        let retriever = RecordRetriever::new(k.clone(), "t", record_type())
+            .await
+            .expect("retriever");
+        assert!(
+            !retriever.routing.load().multi_head_enabled,
+            "the worker was silent, so the head node serves"
+        );
+
+        *worker.behavior.status.lock() = None;
+        assert!(
+            k.probe_current_cluster_multi_head().await,
+            "the worker answers"
+        );
+        retriever
+            .update_worker_queues(true)
+            .await
+            .expect("the rank update");
+
+        assert!(
+            retriever.routing.load().multi_head_enabled,
+            "the retriever followed the ranks back"
+        );
+    }
+
+    // A worker list the caller supplied is honored as given on the cluster it
+    // was supplied for, whatever the connection's own check finds there, and
+    // adopted from the connection once the connection has moved to another
+    // cluster.
+    #[tokio::test]
+    async fn a_supplied_worker_list_is_kept_until_the_connection_moves() {
+        let a = fake_server::start("127.0.0.178").await;
+        let a_worker = fake_server::start("127.0.0.179").await;
+        let b = fake_server::start("127.0.0.180").await;
+        let b_worker = fake_server::start("127.0.0.190").await;
+        let supplied = fake_server::start("127.0.0.192").await;
+        for (head, worker) in [(&a, &a_worker), (&b, &b_worker)] {
+            serve_table(head, &[], false);
+            let worker_address = address(worker);
+            *head.behavior.properties.lock() =
+                cluster_properties(&address(head), &[&worker_address]);
+        }
+        let k = Arc::new(
+            Kinetica::new(vec![a.url.to_string(), b.url.to_string()], options())
+                .await
+                .expect("client"),
+        );
+        let retriever = RecordRetriever::<GenericRecord>::with_workers(
+            k.clone(),
+            "t",
+            record_type(),
+            Some(WorkerList::with_urls(vec![Some(supplied.url.clone())])),
+        )
+        .await
+        .expect("retriever");
+        let only_worker = |retriever: &RecordRetriever<GenericRecord>| -> String {
+            let routing = retriever.routing.load();
+            let live: Vec<&Url> = routing.worker_urls.iter().flatten().collect();
+            assert_eq!(live.len(), 1, "one worker: {:?}", routing.worker_urls);
+            live[0].to_string()
+        };
+        assert!(only_worker(&retriever).starts_with(supplied.url.as_str()));
+
+        // The connection's own check of A finds A's worker; the supplied list
+        // is kept all the same
+        assert!(k.probe_current_cluster_multi_head().await);
+        retriever
+            .update_worker_queues(true)
+            .await
+            .expect("the rank update");
+        assert!(
+            only_worker(&retriever).starts_with(supplied.url.as_str()),
+            "kept on its own cluster"
+        );
+
+        // Once the connection has moved to B, B's list is adopted
+        k.switch_url(&a.url, k.num_cluster_switches())
+            .await
+            .expect("B is usable");
+        retriever
+            .update_worker_queues(true)
+            .await
+            .expect("the rank update");
+        assert!(
+            only_worker(&retriever).starts_with(b_worker.url.as_str()),
+            "adopted from the connection on B: {}",
+            only_worker(&retriever)
+        );
+    }
+
+    // A lookup tries each cluster at most once: after a fail-over its retry
+    // goes to the cluster failed over to, and once every cluster has been
+    // tried it fails with the causes met on each, the first first.
+    #[tokio::test]
+    async fn a_lookup_is_sent_to_each_cluster_at_most_once() {
+        let a = fake_server::start("127.0.0.110").await;
+        let a_worker = fake_server::start("127.0.0.112").await;
+        let b = fake_server::start("127.0.0.113").await;
+        let b_worker = fake_server::start("127.0.0.114").await;
+        for (head, worker) in [(&a, &a_worker), (&b, &b_worker)] {
+            serve_table(head, &[], false);
+            let worker_address = address(worker);
+            *head.behavior.properties.lock() =
+                cluster_properties(&address(head), &[&worker_address]);
+            *worker.behavior.json_handler.lock() = Some(Arc::new(|path: &str, _: &[u8]| {
+                (path == "/get/records")
+                    .then(|| ("500 Internal Server Error".to_string(), "{}".to_string()))
+            }));
+        }
+        let k = Arc::new(
+            Kinetica::new(vec![a.url.to_string(), b.url.to_string()], options())
+                .await
+                .expect("client"),
+        );
+        assert_eq!(k.ha_ring_size(), 2);
+        let retriever = RecordRetriever::new(k, "t", record_type())
+            .await
+            .expect("retriever");
+
+        let err = retriever
+            .get_by_key(&[ShardKeyValue::Int(7)], None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            a_worker.behavior.count("/get/records"),
+            1,
+            "refused once at A's worker"
+        );
+        assert_eq!(
+            b_worker.behavior.count("/get/records"),
+            1,
+            "then once at B's, and not again at A's"
+        );
+        let message = err.to_string();
+        assert!(
+            message.contains("Every cluster in the ring has been tried"),
+            "{message}"
+        );
+        let at_a = message.find(a.url.as_str()).expect("A's cause");
+        let at_b = message.find(b.url.as_str()).expect("B's cause");
+        assert!(at_a < at_b, "A's cause first: {message}");
     }
 
     /// A replicated table is read from any live worker when an expression is

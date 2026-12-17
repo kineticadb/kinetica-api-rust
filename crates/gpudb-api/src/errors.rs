@@ -207,10 +207,14 @@ mod tests {
                 .cause_description(),
             "Server exit: gone"
         );
+        let mut trip = crate::gpudb::RingTrip::new(None, 0);
+        trip.met("http://a:1/: Server exit: gone".into());
+        trip.met("http://b:1/: HTTP error: cut".into());
         assert_eq!(
-            crate::gpudb::failover_exhausted(&KineticaError::Exit("gone".into()), "Only one cluster in ring; HA failover unavailable")
+            crate::gpudb::failover_exhausted(&trip, "Every cluster in the ring has been tried")
                 .to_string(),
-            "Connection error: Server exit: gone; Only one cluster in ring; HA failover unavailable"
+            "Connection error: http://a:1/: Server exit: gone; then http://b:1/: HTTP error: cut; \
+             Every cluster in the ring has been tried"
         );
     }
 }

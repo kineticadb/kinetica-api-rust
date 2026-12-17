@@ -418,6 +418,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - [SQL_API.md](../gpudb-api/SQL_API.md) - `SqlClient` over the HTTP API
 - [EXECUTE_SQL_GUIDE.md](./EXECUTE_SQL_GUIDE.md) - Direct `execute_sql` API usage
-- [Kinetica SQL Reference](https://docs.kinetica.com/7.2/sql/) - Complete SQL syntax
-- [PostgreSQL Wire Protocol](https://docs.kinetica.com/7.2/connectors/psql_wire_protocol/) - Protocol details
+- [Kinetica SQL Reference](https://docs.kinetica.com/content/sql/) - Complete SQL syntax
+- [PostgreSQL Wire Protocol](https://docs.kinetica.com/content/connectors/psql_wire_protocol/) - Protocol details
 - [SQLx Documentation](https://docs.rs/sqlx) - Full SQLx documentation

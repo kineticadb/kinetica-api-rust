@@ -320,10 +320,10 @@ impl Kinetica {
         let mut url = self
             .url()
             .ok_or_else(|| KineticaError::Connection("No URL available".to_string()))?;
-        let original_url = url.clone();
+        // The request's ring trip: it is sent to each cluster at most once
+        let mut trip = self.start_ring_trip();
 
         loop {
-            let current_cluster_switch_count = self.num_cluster_switches();
             let full_url = crate::gpudb::append_path_to_url(&url, endpoint).to_string();
             let error = match self.submit_json_request_raw(&full_url, payload).await {
                 Ok(json) => return Ok(json),
@@ -340,16 +340,14 @@ impl Kinetica {
                     return Err(e);
                 }
             };
-            match self
-                .switch_url(&original_url, current_cluster_switch_count)
-                .await
-            {
+            trip.met(format!("{url}: {}", error.cause_description()));
+            match self.switch_url_within_trip(&url, &trip).await {
                 Ok(new_url) => {
                     debug!("Switched to {new_url}");
                     url = new_url;
                 }
                 Err(KineticaError::HaUnavailable(ha) | KineticaError::FailoverDisabled(ha)) => {
-                    return Err(crate::gpudb::failover_exhausted(&error, &ha));
+                    return Err(crate::gpudb::failover_exhausted(&trip, &ha));
                 }
                 Err(e) => return Err(e),
             }

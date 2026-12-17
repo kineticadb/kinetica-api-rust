@@ -5491,7 +5491,9 @@ pub struct AlterTableRequestOptions {
     pub column_type: String,
     /// \[DEPRECATED\] Please use add_column_expression instead.
     pub copy_values_from_column: String,
-    /// When changing a column, specify new column name.
+    /// When changing a column, specify new column name. The new name must
+    /// differ from the column's current name and must not be the name of any
+    /// existing column of the table.
     pub rename_column: String,
     /// When changing a column, validate the change before applying it (or not).
     /// Server default: `true`.
@@ -5640,9 +5642,11 @@ pub struct AlterTableColumnsRequest {
     /// table. Each request is a map that includes 'column_name', 'action' and
     /// the options specific for the action. Note that the same options as in
     /// alter table requests but in the same map as the column name and the
-    /// action. For example:
-    /// \[{'column_name':'col_1','action':'change_column','rename_column':'col_2'},{'column_name':'col_1','action':'add_column',
-    /// 'type':'int','default_value':'1'}\].
+    /// action. A column added or renamed in the request cannot take the name of
+    /// a column the table already has, even one that another change in the same
+    /// request deletes or renames. For example:
+    /// \[{'column_name':'col_1','action':'change_column','rename_column':'col_2'},{'column_name':'col_3','action':'add_column',
+    /// 'column_type':'int','column_default_value':'1'}\].
     pub column_alterations: Vec<std::collections::HashMap<String, String>>,
     /// Optional parameters.
     pub options: std::collections::HashMap<String, String>,
@@ -5696,9 +5700,11 @@ pub struct AlterTableColumnsResponse {
     /// table. Each request is a map that includes 'column_name', 'action' and
     /// the options specific for the action. Note that the same options as in
     /// alter table requests but in the same map as the column name and the
-    /// action. For example:
-    /// \[{'column_name':'col_1','action':'change_column','rename_column':'col_2'},{'column_name':'col_1','action':'add_column',
-    /// 'type':'int','default_value':'1'}\].
+    /// action. A column added or renamed in the request cannot take the name of
+    /// a column the table already has, even one that another change in the same
+    /// request deletes or renames. For example:
+    /// \[{'column_name':'col_1','action':'change_column','rename_column':'col_2'},{'column_name':'col_3','action':'add_column',
+    /// 'column_type':'int','column_default_value':'1'}\].
     pub column_alterations: Vec<std::collections::HashMap<String, String>>,
     /// Additional information.
     pub info: std::collections::HashMap<String, String>,
@@ -6013,7 +6019,9 @@ pub struct AlterVideoResponse {
 /// Alters table write-ahead log (WAL) settings
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct AlterWalRequest {
-    /// List of tables to modify. An asterisk changes the system settings.
+    /// List of tables to modify. An asterisk changes the system settings, which
+    /// a table takes when it is created, and the settings of every table whose
+    /// settings were not set for that table.
     pub table_names: Vec<String>,
     /// Optional parameters.
     pub options: std::collections::HashMap<String, String>,
@@ -6046,24 +6054,28 @@ pub struct AlterWalRequestOptions {
     /// How write-ahead log entries are synchronized to disk.
     pub sync_policy: String,
     /// Specifies how frequently WAL entries are written with background sync.
-    /// This is a global setting and can only be used with the system
-    /// {options.table_names} specifier '*'.
+    /// This is a global setting, which applies to every table, and can only be
+    /// used with the system {options.table_names} specifier '*'.
     pub flush_frequency: String,
     /// If true each entry will be checked against a protective checksum.
     /// Server default: `true`.
     pub checksum: String,
-    /// If true tables with unique WAL settings will be overridden when applying
-    /// a system level change.
+    /// If true a system-level change also changes the tables whose settings
+    /// were set for that table, by this endpoint or by a WAL option when the
+    /// table was created. Those tables stay marked as set for the table, so a
+    /// later system-level change without this option still leaves them alone.
     /// Server default: `false`.
     pub override_non_default: String,
-    /// If true tables with unique WAL settings will be reverted to the current
-    /// global settings. Cannot be used in conjunction with any other option.
+    /// If true the tables take the current system settings, and later
+    /// system-level changes reach them again. Cannot be used in conjunction
+    /// with any other option.
     /// Server default: `false`.
     pub restore_system_settings: String,
     /// If true and a system-level change was requested, the system
     /// configuration will be written to disk upon successful application of
     /// this request. This will commit the changes from this request and any
-    /// additional in-memory modifications.
+    /// additional in-memory modifications. The settings of the tables are saved
+    /// regardless.
     /// Server default: `true`.
     pub persist: String,
 }
@@ -6221,11 +6233,35 @@ pub struct AppendRecordsRequestOptions {
     /// no effect.
     /// Server default: `false`.
     pub ignore_existing_pk: String,
-    /// The record with higher value for the column resolves the primary-key
-    /// insert conflict.
+    /// Resolves a primary-key collision by comparing the given column of the
+    /// record being inserted against that of the existing record: the new
+    /// record replaces the existing one only if its value for the column is
+    /// higher; otherwise, it is discarded without error and counted as neither
+    /// inserted nor updated. A null value in the new record never replaces an
+    /// existing value, an existing null value is always replaced by a non-null
+    /// one, and equal values keep the existing record.
+    ///
+    /// Setting this option enables the collision resolution by itself, without
+    /// update_on_existing_pk, and takes precedence over ignore_existing_pk. The
+    /// given predicate column must be a numeric, date, time, datetime, or
+    /// timestamp column of the table; it cannot be given together with
+    /// pk_conflict_predicate_lower. If the specified table does not have a
+    /// primary key, then this option has no effect.
     pub pk_conflict_predicate_higher: String,
-    /// The record with lower value for the column resolves the primary-key
-    /// insert conflict.
+    /// Resolves a primary-key collision by comparing the given column of the
+    /// record being inserted against that of the existing record: the new
+    /// record replaces the existing one only if its value for the column is
+    /// lower; otherwise, it is discarded without error and counted as neither
+    /// inserted nor updated. A null value in the new record never replaces an
+    /// existing value, an existing null value is always replaced by a non-null
+    /// one, and equal values keep the existing record.
+    ///
+    /// Setting this option enables the collision resolution by itself, without
+    /// update_on_existing_pk, and takes precedence over ignore_existing_pk. The
+    /// given predicate column must be a numeric, date, time, datetime, or
+    /// timestamp column of the table; it cannot be given together with
+    /// pk_conflict_predicate_higher. If the specified table does not have a
+    /// primary key, then this option has no effect.
     pub pk_conflict_predicate_lower: String,
     /// If set to true, it allows inserting longer strings into smaller charN
     /// string columns by truncating the longer strings to fit.
@@ -6797,6 +6833,12 @@ pub struct CreateBackupRequestOptions {
     /// Whether or not to perform a dry run of a backup operation.
     /// Server default: `false`.
     pub dry_run: String,
+    /// Maximum number of file operations run at once on each rank, divided
+    /// among the rank's TOMs, each of which runs at least 4. The default is not
+    /// to limit them beyond the database's own concurrency. Note that thread
+    /// allocation may also be limited by resource group limits, or system load.
+    /// Server default: `-1`.
+    pub max_concurrency: String,
     /// Maximum number of incremental snapshots to keep.
     /// Server default: `-1`.
     pub max_incremental_backups_to_keep: String,
@@ -6833,6 +6875,9 @@ impl CreateBackupRequestOptions {
         }
         if !self.dry_run.is_empty() {
             m.insert("dry_run".to_string(), self.dry_run.clone());
+        }
+        if !self.max_concurrency.is_empty() {
+            m.insert("max_concurrency".to_string(), self.max_concurrency.clone());
         }
         if !self.max_incremental_backups_to_keep.is_empty() {
             m.insert(
@@ -9685,11 +9730,35 @@ pub struct CreateTableExternalRequestOptions {
     /// Number of tasks for reading file per rank. Default will be system
     /// configuration parameter, external_file_reader_num_tasks.
     pub num_tasks_per_rank: String,
-    /// The record with higher value for the column resolves the primary-key
-    /// insert conflict.
+    /// Resolves a primary-key collision by comparing the given column of the
+    /// record being inserted against that of the existing record: the new
+    /// record replaces the existing one only if its value for the column is
+    /// higher; otherwise, it is discarded without error and counted as neither
+    /// inserted nor updated. A null value in the new record never replaces an
+    /// existing value, an existing null value is always replaced by a non-null
+    /// one, and equal values keep the existing record.
+    ///
+    /// Setting this option enables the collision resolution by itself, without
+    /// update_on_existing_pk, and takes precedence over ignore_existing_pk. The
+    /// given predicate column must be a numeric, date, time, datetime, or
+    /// timestamp column of the table; it cannot be given together with
+    /// pk_conflict_predicate_lower. If the specified table does not have a
+    /// primary key, then this option has no effect.
     pub pk_conflict_predicate_higher: String,
-    /// The record with lower value for the column resolves the primary-key
-    /// insert conflict.
+    /// Resolves a primary-key collision by comparing the given column of the
+    /// record being inserted against that of the existing record: the new
+    /// record replaces the existing one only if its value for the column is
+    /// lower; otherwise, it is discarded without error and counted as neither
+    /// inserted nor updated. A null value in the new record never replaces an
+    /// existing value, an existing null value is always replaced by a non-null
+    /// one, and equal values keep the existing record.
+    ///
+    /// Setting this option enables the collision resolution by itself, without
+    /// update_on_existing_pk, and takes precedence over ignore_existing_pk. The
+    /// given predicate column must be a numeric, date, time, datetime, or
+    /// timestamp column of the table; it cannot be given together with
+    /// pk_conflict_predicate_higher. If the specified table does not have a
+    /// primary key, then this option has no effect.
     pub pk_conflict_predicate_lower: String,
     /// If true, the number of seconds between attempts to load external files
     /// into the table. If zero, polling will be continuous as long as data is
@@ -11705,6 +11774,16 @@ pub struct DropBackupRequestOptions {
     /// are found matching `backup_name`.
     /// Server default: `false`.
     pub delete_all_backups: String,
+    /// Maximum number of file operations run at once, across all of the backups
+    /// being dropped. The default is half of the database's internal backup
+    /// threads, up to 16; on Amazon S3 the default is 4, as S3 limits the
+    /// request rate per key prefix and more deletions at once are throttled. A
+    /// larger value is capped at the database's internal backup threads. Stores
+    /// that delete one object per request, such as Google Cloud Storage, delete
+    /// faster with a larger value. Note that thread allocation may also be
+    /// limited by resource group limits, or system load.
+    /// Server default: `-1`.
+    pub max_concurrency: String,
     /// Whether or not to suppress the error if the specified backup does not
     /// exist.
     /// Server default: `false`.
@@ -11723,6 +11802,9 @@ impl DropBackupRequestOptions {
                 "delete_all_backups".to_string(),
                 self.delete_all_backups.clone(),
             );
+        }
+        if !self.max_concurrency.is_empty() {
+            m.insert("max_concurrency".to_string(), self.max_concurrency.clone());
         }
         if !self.no_error_if_not_exists.is_empty() {
             m.insert(
@@ -16488,11 +16570,35 @@ pub struct InsertRecordsRequestOptions {
     /// this option has no effect.
     /// Server default: `false`.
     pub ignore_existing_pk: String,
-    /// The record with higher value for the column resolves the primary-key
-    /// insert conflict.
+    /// Resolves a primary-key collision by comparing the given column of the
+    /// record being inserted against that of the existing record: the new
+    /// record replaces the existing one only if its value for the column is
+    /// higher; otherwise, it is discarded without error and counted as neither
+    /// inserted nor updated. A null value in the new record never replaces an
+    /// existing value, an existing null value is always replaced by a non-null
+    /// one, and equal values keep the existing record.
+    ///
+    /// Setting this option enables the collision resolution by itself, without
+    /// update_on_existing_pk, and takes precedence over ignore_existing_pk. The
+    /// given predicate column must be a numeric, date, time, datetime, or
+    /// timestamp column of the table; it cannot be given together with
+    /// pk_conflict_predicate_lower. If the specified table does not have a
+    /// primary key, then this option has no effect.
     pub pk_conflict_predicate_higher: String,
-    /// The record with lower value for the column resolves the primary-key
-    /// insert conflict.
+    /// Resolves a primary-key collision by comparing the given column of the
+    /// record being inserted against that of the existing record: the new
+    /// record replaces the existing one only if its value for the column is
+    /// lower; otherwise, it is discarded without error and counted as neither
+    /// inserted nor updated. A null value in the new record never replaces an
+    /// existing value, an existing null value is always replaced by a non-null
+    /// one, and equal values keep the existing record.
+    ///
+    /// Setting this option enables the collision resolution by itself, without
+    /// update_on_existing_pk, and takes precedence over ignore_existing_pk. The
+    /// given predicate column must be a numeric, date, time, datetime, or
+    /// timestamp column of the table; it cannot be given together with
+    /// pk_conflict_predicate_higher. If the specified table does not have a
+    /// primary key, then this option has no effect.
     pub pk_conflict_predicate_lower: String,
     /// If true then return the internal record id along for each inserted
     /// record.
@@ -16952,11 +17058,35 @@ pub struct InsertRecordsFromFilesRequestOptions {
     /// Number of tasks for reading file per rank. Default will be system
     /// configuration parameter, external_file_reader_num_tasks.
     pub num_tasks_per_rank: String,
-    /// The record with higher value for the column resolves the primary-key
-    /// insert conflict.
+    /// Resolves a primary-key collision by comparing the given column of the
+    /// record being inserted against that of the existing record: the new
+    /// record replaces the existing one only if its value for the column is
+    /// higher; otherwise, it is discarded without error and counted as neither
+    /// inserted nor updated. A null value in the new record never replaces an
+    /// existing value, an existing null value is always replaced by a non-null
+    /// one, and equal values keep the existing record.
+    ///
+    /// Setting this option enables the collision resolution by itself, without
+    /// update_on_existing_pk, and takes precedence over ignore_existing_pk. The
+    /// given predicate column must be a numeric, date, time, datetime, or
+    /// timestamp column of the table; it cannot be given together with
+    /// pk_conflict_predicate_lower. If the specified table does not have a
+    /// primary key, then this option has no effect.
     pub pk_conflict_predicate_higher: String,
-    /// The record with lower value for the column resolves the primary-key
-    /// insert conflict.
+    /// Resolves a primary-key collision by comparing the given column of the
+    /// record being inserted against that of the existing record: the new
+    /// record replaces the existing one only if its value for the column is
+    /// lower; otherwise, it is discarded without error and counted as neither
+    /// inserted nor updated. A null value in the new record never replaces an
+    /// existing value, an existing null value is always replaced by a non-null
+    /// one, and equal values keep the existing record.
+    ///
+    /// Setting this option enables the collision resolution by itself, without
+    /// update_on_existing_pk, and takes precedence over ignore_existing_pk. The
+    /// given predicate column must be a numeric, date, time, datetime, or
+    /// timestamp column of the table; it cannot be given together with
+    /// pk_conflict_predicate_higher. If the specified table does not have a
+    /// primary key, then this option has no effect.
     pub pk_conflict_predicate_lower: String,
     /// If true, the number of seconds between attempts to load external files
     /// into the table. If zero, polling will be continuous as long as data is
@@ -17711,11 +17841,35 @@ pub struct InsertRecordsFromPayloadRequestOptions {
     /// Number of tasks for reading file per rank. Default will be
     /// external_file_reader_num_tasks.
     pub num_tasks_per_rank: String,
-    /// The record with higher value for the column resolves the primary-key
-    /// insert conflict.
+    /// Resolves a primary-key collision by comparing the given column of the
+    /// record being inserted against that of the existing record: the new
+    /// record replaces the existing one only if its value for the column is
+    /// higher; otherwise, it is discarded without error and counted as neither
+    /// inserted nor updated. A null value in the new record never replaces an
+    /// existing value, an existing null value is always replaced by a non-null
+    /// one, and equal values keep the existing record.
+    ///
+    /// Setting this option enables the collision resolution by itself, without
+    /// update_on_existing_pk, and takes precedence over ignore_existing_pk. The
+    /// given predicate column must be a numeric, date, time, datetime, or
+    /// timestamp column of the table; it cannot be given together with
+    /// pk_conflict_predicate_lower. If the specified table does not have a
+    /// primary key, then this option has no effect.
     pub pk_conflict_predicate_higher: String,
-    /// The record with lower value for the column resolves the primary-key
-    /// insert conflict.
+    /// Resolves a primary-key collision by comparing the given column of the
+    /// record being inserted against that of the existing record: the new
+    /// record replaces the existing one only if its value for the column is
+    /// lower; otherwise, it is discarded without error and counted as neither
+    /// inserted nor updated. A null value in the new record never replaces an
+    /// existing value, an existing null value is always replaced by a non-null
+    /// one, and equal values keep the existing record.
+    ///
+    /// Setting this option enables the collision resolution by itself, without
+    /// update_on_existing_pk, and takes precedence over ignore_existing_pk. The
+    /// given predicate column must be a numeric, date, time, datetime, or
+    /// timestamp column of the table; it cannot be given together with
+    /// pk_conflict_predicate_higher. If the specified table does not have a
+    /// primary key, then this option has no effect.
     pub pk_conflict_predicate_lower: String,
     /// If true, the number of seconds between attempts to load external files
     /// into the table. If zero, polling will be continuous as long as data is
@@ -18212,11 +18366,35 @@ pub struct InsertRecordsFromQueryRequestOptions {
     /// Specifies how errors should be handled upon insertion.
     /// Server default: `abort`.
     pub error_handling: String,
-    /// The record with higher value for the column resolves the primary-key
-    /// insert conflict.
+    /// Resolves a primary-key collision by comparing the given column of the
+    /// record being inserted against that of the existing record: the new
+    /// record replaces the existing one only if its value for the column is
+    /// higher; otherwise, it is discarded without error and counted as neither
+    /// inserted nor updated. A null value in the new record never replaces an
+    /// existing value, an existing null value is always replaced by a non-null
+    /// one, and equal values keep the existing record.
+    ///
+    /// Setting this option enables the collision resolution by itself, without
+    /// update_on_existing_pk, and takes precedence over ignore_existing_pk. The
+    /// given predicate column must be a numeric, date, time, datetime, or
+    /// timestamp column of the table; it cannot be given together with
+    /// pk_conflict_predicate_lower. If the specified table does not have a
+    /// primary key, then this option has no effect.
     pub pk_conflict_predicate_higher: String,
-    /// The record with lower value for the column resolves the primary-key
-    /// insert conflict.
+    /// Resolves a primary-key collision by comparing the given column of the
+    /// record being inserted against that of the existing record: the new
+    /// record replaces the existing one only if its value for the column is
+    /// lower; otherwise, it is discarded without error and counted as neither
+    /// inserted nor updated. A null value in the new record never replaces an
+    /// existing value, an existing null value is always replaced by a non-null
+    /// one, and equal values keep the existing record.
+    ///
+    /// Setting this option enables the collision resolution by itself, without
+    /// update_on_existing_pk, and takes precedence over ignore_existing_pk. The
+    /// given predicate column must be a numeric, date, time, datetime, or
+    /// timestamp column of the table; it cannot be given together with
+    /// pk_conflict_predicate_higher. If the specified table does not have a
+    /// primary key, then this option has no effect.
     pub pk_conflict_predicate_lower: String,
     /// Specifies the record collision error-suppression policy for inserting
     /// into a table with a primary key, only used when not in upsert mode
@@ -19995,6 +20173,12 @@ pub struct RestoreBackupRequestOptions {
     /// clean is refused.
     /// Server default: `false`.
     pub dry_run: String,
+    /// Maximum number of file operations run at once on each rank, divided
+    /// among the rank's TOMs, each of which runs at least 4. The default is not
+    /// to limit them beyond the database's own concurrency. Note that thread
+    /// allocation may also be limited by resource group limits, or system load.
+    /// Server default: `-1`.
+    pub max_concurrency: String,
     /// Behavior to apply when restoring datasource subscriptions on tables.
     /// Server default: `resume`.
     pub restore_subscriptions: String,
@@ -20050,6 +20234,9 @@ impl RestoreBackupRequestOptions {
         }
         if !self.dry_run.is_empty() {
             m.insert("dry_run".to_string(), self.dry_run.clone());
+        }
+        if !self.max_concurrency.is_empty() {
+            m.insert("max_concurrency".to_string(), self.max_concurrency.clone());
         }
         if !self.restore_subscriptions.is_empty() {
             m.insert(
@@ -21145,6 +21332,7 @@ pub struct ShowFunctionsRequestOptions {
     pub properties: String,
     /// Server default: `true`.
     pub show_scalar_functions: String,
+    /// Whether to list aggregate functions and window functions
     /// Server default: `true`.
     pub show_aggregate_functions: String,
     /// Server default: `true`.
@@ -21201,7 +21389,9 @@ impl ShowFunctionsRequestOptions {
 pub struct ShowFunctionsResponse {
     /// List of scalar function names.
     pub function_names: Vec<String>,
-    /// List of return types corresponding to `function_names`.
+    /// List of return types corresponding to `function_names`. A return type
+    /// starting with 'nullable ' means the function can return NULL even when
+    /// no argument is NULL.
     pub return_types: Vec<String>,
     /// List of Lists of parameter types corresponding to `function_names`.
     pub parameters: Vec<Vec<String>>,
@@ -22882,7 +23072,11 @@ pub struct ShowWalResponse {
     pub capacities: Vec<i64>,
     /// List of number of uncommitted entries.
     pub uncommitted: Vec<Vec<i64>>,
-    /// List of table WAL settings.
+    /// List of table WAL settings. Each table's map also holds the key
+    /// *user_set*, which is *TRUE* if the table's settings were set for that
+    /// table, by `/alter/wal` or by a WAL option when the table was created,
+    /// and *FALSE* if they follow system-level `/alter/wal` changes. A table
+    /// that saved WAL settings before this key existed reports *TRUE*.
     pub settings: Vec<std::collections::HashMap<String, String>>,
     /// Additional information.
     pub info: std::collections::HashMap<String, String>,
@@ -23326,11 +23520,37 @@ pub struct UpdateRecordsRequestOptions {
     /// primary key, then this option has no effect.
     /// Server default: `false`.
     pub update_on_existing_pk: String,
-    /// The record with higher value for the column resolves the primary-key
-    /// insert conflict.
+    /// Resolves an "insert collision" (see update_on_existing_pk) by comparing
+    /// the given column of the record given in `records_to_insert` (or
+    /// `records_to_insert_str`) against that of the existing record: the new
+    /// record replaces the existing one only if its value for the column is
+    /// higher; otherwise, it is discarded without error. A null value in the
+    /// new record never replaces an existing value, an existing null value is
+    /// always replaced by a non-null one, and equal values keep the existing
+    /// record.
+    ///
+    /// Setting this option enables the collision resolution by itself, without
+    /// update_on_existing_pk, and takes precedence over ignore_existing_pk. The
+    /// given predicate column must be a numeric, date, time, datetime, or
+    /// timestamp column of the table; it cannot be given together with
+    /// pk_conflict_predicate_lower. If the specified table does not have a
+    /// primary key, then this option has no effect.
     pub pk_conflict_predicate_higher: String,
-    /// The record with lower value for the column resolves the primary-key
-    /// insert conflict.
+    /// Resolves an "insert collision" (see update_on_existing_pk) by comparing
+    /// the given column of the record given in `records_to_insert` (or
+    /// `records_to_insert_str`) against that of the existing record: the new
+    /// record replaces the existing one only if its value for the column is
+    /// lower; otherwise, it is discarded without error. A null value in the new
+    /// record never replaces an existing value, an existing null value is
+    /// always replaced by a non-null one, and equal values keep the existing
+    /// record.
+    ///
+    /// Setting this option enables the collision resolution by itself, without
+    /// update_on_existing_pk, and takes precedence over ignore_existing_pk. The
+    /// given predicate column must be a numeric, date, time, datetime, or
+    /// timestamp column of the table; it cannot be given together with
+    /// pk_conflict_predicate_higher. If the specified table does not have a
+    /// primary key, then this option has no effect.
     pub pk_conflict_predicate_lower: String,
     /// Specifies the record collision error-suppression policy for updating a
     /// table with a primary key, only used when primary key record collisions
@@ -23657,6 +23877,12 @@ pub struct VerifyBackupRequestOptions {
     /// backup. Leave empty to verify only the most recent snapshot.
     /// Server default: `-1`.
     pub backup_id: String,
+    /// Maximum number of file operations run at once. The default is half of
+    /// the database's internal backup threads, up to 16; a larger value is
+    /// capped at the database's internal backup threads. Note that thread
+    /// allocation may also be limited by resource group limits, or system load.
+    /// Server default: `-1`.
+    pub max_concurrency: String,
 }
 
 impl VerifyBackupRequestOptions {
@@ -23665,6 +23891,9 @@ impl VerifyBackupRequestOptions {
         let mut m = std::collections::HashMap::new();
         if !self.backup_id.is_empty() {
             m.insert("backup_id".to_string(), self.backup_id.clone());
+        }
+        if !self.max_concurrency.is_empty() {
+            m.insert("max_concurrency".to_string(), self.max_concurrency.clone());
         }
         m
     }
@@ -26458,7 +26687,7 @@ pub mod constants {
             pub const MAX_GET_RECORDS_SIZE: &str = "max_get_records_size";
             /// Number of minutes after its last request that a client session
             /// is automatically dropped, along with its session temp tables
-            /// (tables named #name in SQL). Use 0 to keep sessions until they
+            /// (tables named "#name" in SQL). Use 0 to keep sessions until they
             /// are explicitly dropped with `/drop/session`.
             pub const SQL_SESSION_IDLE_TIMEOUT: &str = "sql_session_idle_timeout";
             /// Accept additional date formats when ingesting and casting
@@ -26810,7 +27039,9 @@ pub mod constants {
             pub const COLUMN_TYPE: &str = "column_type";
             /// \[DEPRECATED\] Please use add_column_expression instead.
             pub const COPY_VALUES_FROM_COLUMN: &str = "copy_values_from_column";
-            /// When changing a column, specify new column name.
+            /// When changing a column, specify new column name. The new name
+            /// must differ from the column's current name and must not be the
+            /// name of any existing column of the table.
             pub const RENAME_COLUMN: &str = "rename_column";
             /// When changing a column, validate the change before applying it
             /// (or not).
@@ -26964,25 +27195,30 @@ pub mod constants {
             /// Protects entries in the event of an OS crash.
             pub const FSYNC: &str = "fsync";
             /// Specifies how frequently WAL entries are written with background
-            /// sync. This is a global setting and can only be used with the
-            /// system {options.table_names} specifier '*'.
+            /// sync. This is a global setting, which applies to every table,
+            /// and can only be used with the system {options.table_names}
+            /// specifier '*'.
             pub const FLUSH_FREQUENCY: &str = "flush_frequency";
             /// If true each entry will be checked against a protective
             /// checksum.
             pub const CHECKSUM: &str = "checksum";
             pub const TRUE: &str = "true";
             pub const FALSE: &str = "false";
-            /// If true tables with unique WAL settings will be overridden when
-            /// applying a system level change.
+            /// If true a system-level change also changes the tables whose
+            /// settings were set for that table, by this endpoint or by a WAL
+            /// option when the table was created. Those tables stay marked as
+            /// set for the table, so a later system-level change without this
+            /// option still leaves them alone.
             pub const OVERRIDE_NON_DEFAULT: &str = "override_non_default";
-            /// If true tables with unique WAL settings will be reverted to the
-            /// current global settings. Cannot be used in conjunction with any
-            /// other option.
+            /// If true the tables take the current system settings, and later
+            /// system-level changes reach them again. Cannot be used in
+            /// conjunction with any other option.
             pub const RESTORE_SYSTEM_SETTINGS: &str = "restore_system_settings";
             /// If true and a system-level change was requested, the system
             /// configuration will be written to disk upon successful
             /// application of this request. This will commit the changes from
-            /// this request and any additional in-memory modifications.
+            /// this request and any additional in-memory modifications. The
+            /// settings of the tables are saved regardless.
             pub const PERSIST: &str = "persist";
         }
     }
@@ -27059,11 +27295,39 @@ pub mod constants {
             /// table does not have a primary key or if upsert mode is in effect
             /// (update_on_existing_pk is true), then this option has no effect.
             pub const IGNORE_EXISTING_PK: &str = "ignore_existing_pk";
-            /// The record with higher value for the column resolves the
-            /// primary-key insert conflict.
+            /// Resolves a primary-key collision by comparing the given column
+            /// of the record being inserted against that of the existing
+            /// record: the new record replaces the existing one only if its
+            /// value for the column is higher; otherwise, it is discarded
+            /// without error and counted as neither inserted nor updated. A
+            /// null value in the new record never replaces an existing value,
+            /// an existing null value is always replaced by a non-null one, and
+            /// equal values keep the existing record.
+            ///
+            /// Setting this option enables the collision resolution by itself,
+            /// without update_on_existing_pk, and takes precedence over
+            /// ignore_existing_pk. The given predicate column must be a
+            /// numeric, date, time, datetime, or timestamp column of the table;
+            /// it cannot be given together with pk_conflict_predicate_lower. If
+            /// the specified table does not have a primary key, then this
+            /// option has no effect.
             pub const PK_CONFLICT_PREDICATE_HIGHER: &str = "pk_conflict_predicate_higher";
-            /// The record with lower value for the column resolves the
-            /// primary-key insert conflict.
+            /// Resolves a primary-key collision by comparing the given column
+            /// of the record being inserted against that of the existing
+            /// record: the new record replaces the existing one only if its
+            /// value for the column is lower; otherwise, it is discarded
+            /// without error and counted as neither inserted nor updated. A
+            /// null value in the new record never replaces an existing value,
+            /// an existing null value is always replaced by a non-null one, and
+            /// equal values keep the existing record.
+            ///
+            /// Setting this option enables the collision resolution by itself,
+            /// without update_on_existing_pk, and takes precedence over
+            /// ignore_existing_pk. The given predicate column must be a
+            /// numeric, date, time, datetime, or timestamp column of the table;
+            /// it cannot be given together with pk_conflict_predicate_higher.
+            /// If the specified table does not have a primary key, then this
+            /// option has no effect.
             pub const PK_CONFLICT_PREDICATE_LOWER: &str = "pk_conflict_predicate_lower";
             /// If set to true, it allows inserting longer strings into smaller
             /// charN string columns by truncating the longer strings to fit.
@@ -27198,6 +27462,12 @@ pub mod constants {
             pub const DELETE_INTERMEDIATE_BACKUPS: &str = "delete_intermediate_backups";
             /// Whether or not to perform a dry run of a backup operation.
             pub const DRY_RUN: &str = "dry_run";
+            /// Maximum number of file operations run at once on each rank,
+            /// divided among the rank's TOMs, each of which runs at least 4.
+            /// The default is not to limit them beyond the database's own
+            /// concurrency. Note that thread allocation may also be limited by
+            /// resource group limits, or system load.
+            pub const MAX_CONCURRENCY: &str = "max_concurrency";
             /// Maximum number of incremental snapshots to keep.
             pub const MAX_INCREMENTAL_BACKUPS_TO_KEEP: &str = "max_incremental_backups_to_keep";
             /// Whether or not to replace an existing backup object with a new
@@ -28489,11 +28759,39 @@ pub mod constants {
             /// Number of tasks for reading file per rank. Default will be
             /// system configuration parameter, external_file_reader_num_tasks.
             pub const NUM_TASKS_PER_RANK: &str = "num_tasks_per_rank";
-            /// The record with higher value for the column resolves the
-            /// primary-key insert conflict.
+            /// Resolves a primary-key collision by comparing the given column
+            /// of the record being inserted against that of the existing
+            /// record: the new record replaces the existing one only if its
+            /// value for the column is higher; otherwise, it is discarded
+            /// without error and counted as neither inserted nor updated. A
+            /// null value in the new record never replaces an existing value,
+            /// an existing null value is always replaced by a non-null one, and
+            /// equal values keep the existing record.
+            ///
+            /// Setting this option enables the collision resolution by itself,
+            /// without update_on_existing_pk, and takes precedence over
+            /// ignore_existing_pk. The given predicate column must be a
+            /// numeric, date, time, datetime, or timestamp column of the table;
+            /// it cannot be given together with pk_conflict_predicate_lower. If
+            /// the specified table does not have a primary key, then this
+            /// option has no effect.
             pub const PK_CONFLICT_PREDICATE_HIGHER: &str = "pk_conflict_predicate_higher";
-            /// The record with lower value for the column resolves the
-            /// primary-key insert conflict.
+            /// Resolves a primary-key collision by comparing the given column
+            /// of the record being inserted against that of the existing
+            /// record: the new record replaces the existing one only if its
+            /// value for the column is lower; otherwise, it is discarded
+            /// without error and counted as neither inserted nor updated. A
+            /// null value in the new record never replaces an existing value,
+            /// an existing null value is always replaced by a non-null one, and
+            /// equal values keep the existing record.
+            ///
+            /// Setting this option enables the collision resolution by itself,
+            /// without update_on_existing_pk, and takes precedence over
+            /// ignore_existing_pk. The given predicate column must be a
+            /// numeric, date, time, datetime, or timestamp column of the table;
+            /// it cannot be given together with pk_conflict_predicate_higher.
+            /// If the specified table does not have a primary key, then this
+            /// option has no effect.
             pub const PK_CONFLICT_PREDICATE_LOWER: &str = "pk_conflict_predicate_lower";
             /// If true, the number of seconds between attempts to load external
             /// files into the table. If zero, polling will be continuous as
@@ -28780,6 +29078,12 @@ pub mod constants {
             /// Valid only for 'string' columns. It represents an uuid data
             /// type. Internally, it is stored as a 128-bit integer.
             pub const UUID: &str = "uuid";
+            /// Valid only for 'string' columns. It represents a 128-bit hash,
+            /// such as the result of ki_hash(). Values are written as exactly
+            /// 32 hex digits, most significant byte first, with no prefix; in
+            /// an expression a hash is written as 0x followed by the 32 hex
+            /// digits. Internally, it is stored as 16 bytes.
+            pub const HASH: &str = "hash";
             /// Valid only for 'string' columns. It represents a SQL type
             /// NUMERIC(19, 4) data type. There can be up to 15 digits before
             /// the decimal point and up to four digits in the fractional part.
@@ -29235,6 +29539,16 @@ pub mod constants {
             /// Allow multiple backups to be deleted if true and multiple backup
             /// names are found matching `backup_name`.
             pub const DELETE_ALL_BACKUPS: &str = "delete_all_backups";
+            /// Maximum number of file operations run at once, across all of the
+            /// backups being dropped. The default is half of the database's
+            /// internal backup threads, up to 16; on Amazon S3 the default is
+            /// 4, as S3 limits the request rate per key prefix and more
+            /// deletions at once are throttled. A larger value is capped at the
+            /// database's internal backup threads. Stores that delete one
+            /// object per request, such as Google Cloud Storage, delete faster
+            /// with a larger value. Note that thread allocation may also be
+            /// limited by resource group limits, or system load.
+            pub const MAX_CONCURRENCY: &str = "max_concurrency";
             /// Whether or not to suppress the error if the specified backup
             /// does not exist.
             pub const NO_ERROR_IF_NOT_EXISTS: &str = "no_error_if_not_exists";
@@ -30761,11 +31075,39 @@ pub mod constants {
             /// primary key or if upsert mode is in effect
             /// (update_on_existing_pk is true), then this option has no effect.
             pub const IGNORE_EXISTING_PK: &str = "ignore_existing_pk";
-            /// The record with higher value for the column resolves the
-            /// primary-key insert conflict.
+            /// Resolves a primary-key collision by comparing the given column
+            /// of the record being inserted against that of the existing
+            /// record: the new record replaces the existing one only if its
+            /// value for the column is higher; otherwise, it is discarded
+            /// without error and counted as neither inserted nor updated. A
+            /// null value in the new record never replaces an existing value,
+            /// an existing null value is always replaced by a non-null one, and
+            /// equal values keep the existing record.
+            ///
+            /// Setting this option enables the collision resolution by itself,
+            /// without update_on_existing_pk, and takes precedence over
+            /// ignore_existing_pk. The given predicate column must be a
+            /// numeric, date, time, datetime, or timestamp column of the table;
+            /// it cannot be given together with pk_conflict_predicate_lower. If
+            /// the specified table does not have a primary key, then this
+            /// option has no effect.
             pub const PK_CONFLICT_PREDICATE_HIGHER: &str = "pk_conflict_predicate_higher";
-            /// The record with lower value for the column resolves the
-            /// primary-key insert conflict.
+            /// Resolves a primary-key collision by comparing the given column
+            /// of the record being inserted against that of the existing
+            /// record: the new record replaces the existing one only if its
+            /// value for the column is lower; otherwise, it is discarded
+            /// without error and counted as neither inserted nor updated. A
+            /// null value in the new record never replaces an existing value,
+            /// an existing null value is always replaced by a non-null one, and
+            /// equal values keep the existing record.
+            ///
+            /// Setting this option enables the collision resolution by itself,
+            /// without update_on_existing_pk, and takes precedence over
+            /// ignore_existing_pk. The given predicate column must be a
+            /// numeric, date, time, datetime, or timestamp column of the table;
+            /// it cannot be given together with pk_conflict_predicate_higher.
+            /// If the specified table does not have a primary key, then this
+            /// option has no effect.
             pub const PK_CONFLICT_PREDICATE_LOWER: &str = "pk_conflict_predicate_lower";
             /// If true then return the internal record id along for each
             /// inserted record.
@@ -31252,11 +31594,39 @@ pub mod constants {
             /// Number of tasks for reading file per rank. Default will be
             /// system configuration parameter, external_file_reader_num_tasks.
             pub const NUM_TASKS_PER_RANK: &str = "num_tasks_per_rank";
-            /// The record with higher value for the column resolves the
-            /// primary-key insert conflict.
+            /// Resolves a primary-key collision by comparing the given column
+            /// of the record being inserted against that of the existing
+            /// record: the new record replaces the existing one only if its
+            /// value for the column is higher; otherwise, it is discarded
+            /// without error and counted as neither inserted nor updated. A
+            /// null value in the new record never replaces an existing value,
+            /// an existing null value is always replaced by a non-null one, and
+            /// equal values keep the existing record.
+            ///
+            /// Setting this option enables the collision resolution by itself,
+            /// without update_on_existing_pk, and takes precedence over
+            /// ignore_existing_pk. The given predicate column must be a
+            /// numeric, date, time, datetime, or timestamp column of the table;
+            /// it cannot be given together with pk_conflict_predicate_lower. If
+            /// the specified table does not have a primary key, then this
+            /// option has no effect.
             pub const PK_CONFLICT_PREDICATE_HIGHER: &str = "pk_conflict_predicate_higher";
-            /// The record with lower value for the column resolves the
-            /// primary-key insert conflict.
+            /// Resolves a primary-key collision by comparing the given column
+            /// of the record being inserted against that of the existing
+            /// record: the new record replaces the existing one only if its
+            /// value for the column is lower; otherwise, it is discarded
+            /// without error and counted as neither inserted nor updated. A
+            /// null value in the new record never replaces an existing value,
+            /// an existing null value is always replaced by a non-null one, and
+            /// equal values keep the existing record.
+            ///
+            /// Setting this option enables the collision resolution by itself,
+            /// without update_on_existing_pk, and takes precedence over
+            /// ignore_existing_pk. The given predicate column must be a
+            /// numeric, date, time, datetime, or timestamp column of the table;
+            /// it cannot be given together with pk_conflict_predicate_higher.
+            /// If the specified table does not have a primary key, then this
+            /// option has no effect.
             pub const PK_CONFLICT_PREDICATE_LOWER: &str = "pk_conflict_predicate_lower";
             /// If true, the number of seconds between attempts to load external
             /// files into the table. If zero, polling will be continuous as
@@ -31794,11 +32164,39 @@ pub mod constants {
             /// Number of tasks for reading file per rank. Default will be
             /// external_file_reader_num_tasks.
             pub const NUM_TASKS_PER_RANK: &str = "num_tasks_per_rank";
-            /// The record with higher value for the column resolves the
-            /// primary-key insert conflict.
+            /// Resolves a primary-key collision by comparing the given column
+            /// of the record being inserted against that of the existing
+            /// record: the new record replaces the existing one only if its
+            /// value for the column is higher; otherwise, it is discarded
+            /// without error and counted as neither inserted nor updated. A
+            /// null value in the new record never replaces an existing value,
+            /// an existing null value is always replaced by a non-null one, and
+            /// equal values keep the existing record.
+            ///
+            /// Setting this option enables the collision resolution by itself,
+            /// without update_on_existing_pk, and takes precedence over
+            /// ignore_existing_pk. The given predicate column must be a
+            /// numeric, date, time, datetime, or timestamp column of the table;
+            /// it cannot be given together with pk_conflict_predicate_lower. If
+            /// the specified table does not have a primary key, then this
+            /// option has no effect.
             pub const PK_CONFLICT_PREDICATE_HIGHER: &str = "pk_conflict_predicate_higher";
-            /// The record with lower value for the column resolves the
-            /// primary-key insert conflict.
+            /// Resolves a primary-key collision by comparing the given column
+            /// of the record being inserted against that of the existing
+            /// record: the new record replaces the existing one only if its
+            /// value for the column is lower; otherwise, it is discarded
+            /// without error and counted as neither inserted nor updated. A
+            /// null value in the new record never replaces an existing value,
+            /// an existing null value is always replaced by a non-null one, and
+            /// equal values keep the existing record.
+            ///
+            /// Setting this option enables the collision resolution by itself,
+            /// without update_on_existing_pk, and takes precedence over
+            /// ignore_existing_pk. The given predicate column must be a
+            /// numeric, date, time, datetime, or timestamp column of the table;
+            /// it cannot be given together with pk_conflict_predicate_higher.
+            /// If the specified table does not have a primary key, then this
+            /// option has no effect.
             pub const PK_CONFLICT_PREDICATE_LOWER: &str = "pk_conflict_predicate_lower";
             /// If true, the number of seconds between attempts to load external
             /// files into the table. If zero, polling will be continuous as
@@ -32029,11 +32427,39 @@ pub mod constants {
             /// error is encountered. Primary key collisions are considered
             /// abortable errors in this mode.
             pub const ABORT: &str = "abort";
-            /// The record with higher value for the column resolves the
-            /// primary-key insert conflict.
+            /// Resolves a primary-key collision by comparing the given column
+            /// of the record being inserted against that of the existing
+            /// record: the new record replaces the existing one only if its
+            /// value for the column is higher; otherwise, it is discarded
+            /// without error and counted as neither inserted nor updated. A
+            /// null value in the new record never replaces an existing value,
+            /// an existing null value is always replaced by a non-null one, and
+            /// equal values keep the existing record.
+            ///
+            /// Setting this option enables the collision resolution by itself,
+            /// without update_on_existing_pk, and takes precedence over
+            /// ignore_existing_pk. The given predicate column must be a
+            /// numeric, date, time, datetime, or timestamp column of the table;
+            /// it cannot be given together with pk_conflict_predicate_lower. If
+            /// the specified table does not have a primary key, then this
+            /// option has no effect.
             pub const PK_CONFLICT_PREDICATE_HIGHER: &str = "pk_conflict_predicate_higher";
-            /// The record with lower value for the column resolves the
-            /// primary-key insert conflict.
+            /// Resolves a primary-key collision by comparing the given column
+            /// of the record being inserted against that of the existing
+            /// record: the new record replaces the existing one only if its
+            /// value for the column is lower; otherwise, it is discarded
+            /// without error and counted as neither inserted nor updated. A
+            /// null value in the new record never replaces an existing value,
+            /// an existing null value is always replaced by a non-null one, and
+            /// equal values keep the existing record.
+            ///
+            /// Setting this option enables the collision resolution by itself,
+            /// without update_on_existing_pk, and takes precedence over
+            /// ignore_existing_pk. The given predicate column must be a
+            /// numeric, date, time, datetime, or timestamp column of the table;
+            /// it cannot be given together with pk_conflict_predicate_higher.
+            /// If the specified table does not have a primary key, then this
+            /// option has no effect.
             pub const PK_CONFLICT_PREDICATE_LOWER: &str = "pk_conflict_predicate_lower";
             /// Specifies the record collision error-suppression policy for
             /// inserting into a table with a primary key, only used when not in
@@ -32786,6 +33212,12 @@ pub mod constants {
             /// clean_dropped_objects entry of the response `info` map and drops
             /// nothing, and fails as the restore would if the clean is refused.
             pub const DRY_RUN: &str = "dry_run";
+            /// Maximum number of file operations run at once on each rank,
+            /// divided among the rank's TOMs, each of which runs at least 4.
+            /// The default is not to limit them beyond the database's own
+            /// concurrency. Note that thread allocation may also be limited by
+            /// resource group limits, or system load.
+            pub const MAX_CONCURRENCY: &str = "max_concurrency";
             /// Behavior to apply when restoring datasource subscriptions on
             /// tables.
             pub const RESTORE_SUBSCRIPTIONS: &str = "restore_subscriptions";
@@ -33164,6 +33596,7 @@ pub mod constants {
             pub const SHOW_SCALAR_FUNCTIONS: &str = "show_scalar_functions";
             pub const TRUE: &str = "true";
             pub const FALSE: &str = "false";
+            /// Whether to list aggregate functions and window functions
             pub const SHOW_AGGREGATE_FUNCTIONS: &str = "show_aggregate_functions";
             pub const SHOW_SQL_PROCEDURES: &str = "show_sql_procedures";
             pub const SHOW_USER_DEFINED_FUNCTIONS: &str = "show_user_defined_functions";
@@ -33190,8 +33623,17 @@ pub mod constants {
             /// Non-deterministic Function whose value varies per row, not only
             /// per query - 64.
             pub const VARIES_PER_ROW: &str = "varies_per_row";
+            /// Can be used as a Window Function - 128.
+            pub const WINDOW: &str = "window";
             /// Non-deterministic Function - 256.
             pub const NONDETERMINISTIC: &str = "nondeterministic";
+            /// Window Function that requires an ORDER BY - 512.
+            pub const WINDOW_ORDER_BY: &str = "window_order_by";
+            /// Window Function that takes a ROWS or RANGE frame - 1024.
+            pub const WINDOW_FRAME: &str = "window_frame";
+            /// Function whose first parameter is a time unit, such as DAY or
+            /// 'MS' - 2048.
+            pub const TIME_UNIT: &str = "time_unit";
         }
     }
 
@@ -33970,11 +34412,41 @@ pub mod constants {
             /// table does not have a primary key, then this option has no
             /// effect.
             pub const UPDATE_ON_EXISTING_PK: &str = "update_on_existing_pk";
-            /// The record with higher value for the column resolves the
-            /// primary-key insert conflict.
+            /// Resolves an "insert collision" (see update_on_existing_pk) by
+            /// comparing the given column of the record given in
+            /// `records_to_insert` (or `records_to_insert_str`) against that of
+            /// the existing record: the new record replaces the existing one
+            /// only if its value for the column is higher; otherwise, it is
+            /// discarded without error. A null value in the new record never
+            /// replaces an existing value, an existing null value is always
+            /// replaced by a non-null one, and equal values keep the existing
+            /// record.
+            ///
+            /// Setting this option enables the collision resolution by itself,
+            /// without update_on_existing_pk, and takes precedence over
+            /// ignore_existing_pk. The given predicate column must be a
+            /// numeric, date, time, datetime, or timestamp column of the table;
+            /// it cannot be given together with pk_conflict_predicate_lower. If
+            /// the specified table does not have a primary key, then this
+            /// option has no effect.
             pub const PK_CONFLICT_PREDICATE_HIGHER: &str = "pk_conflict_predicate_higher";
-            /// The record with lower value for the column resolves the
-            /// primary-key insert conflict.
+            /// Resolves an "insert collision" (see update_on_existing_pk) by
+            /// comparing the given column of the record given in
+            /// `records_to_insert` (or `records_to_insert_str`) against that of
+            /// the existing record: the new record replaces the existing one
+            /// only if its value for the column is lower; otherwise, it is
+            /// discarded without error. A null value in the new record never
+            /// replaces an existing value, an existing null value is always
+            /// replaced by a non-null one, and equal values keep the existing
+            /// record.
+            ///
+            /// Setting this option enables the collision resolution by itself,
+            /// without update_on_existing_pk, and takes precedence over
+            /// ignore_existing_pk. The given predicate column must be a
+            /// numeric, date, time, datetime, or timestamp column of the table;
+            /// it cannot be given together with pk_conflict_predicate_higher.
+            /// If the specified table does not have a primary key, then this
+            /// option has no effect.
             pub const PK_CONFLICT_PREDICATE_LOWER: &str = "pk_conflict_predicate_lower";
             /// Specifies the record collision error-suppression policy for
             /// updating a table with a primary key, only used when primary key
@@ -34061,6 +34533,12 @@ pub mod constants {
             /// snapshots in the backup. Leave empty to verify only the most
             /// recent snapshot.
             pub const BACKUP_ID: &str = "backup_id";
+            /// Maximum number of file operations run at once. The default is
+            /// half of the database's internal backup threads, up to 16; a
+            /// larger value is capped at the database's internal backup
+            /// threads. Note that thread allocation may also be limited by
+            /// resource group limits, or system load.
+            pub const MAX_CONCURRENCY: &str = "max_concurrency";
         }
     }
 

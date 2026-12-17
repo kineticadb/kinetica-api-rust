@@ -35,7 +35,7 @@
 //! Messages are logged at these levels:
 //!
 //! - **ERROR**: A request that could not be sent ("Giving up with an exit
-//!   error after <N>ms ..."), and failures the call goes on past, such as a KiFS
+//!   error after `<N>`ms ..."), and failures the call goes on past, such as a KiFS
 //!   file that could not be transferred. Errors are also returned via
 //!   `Result`.
 //! - **WARN**: Failing over to another cluster, and settings that are ignored

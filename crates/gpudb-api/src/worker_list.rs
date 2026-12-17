@@ -87,10 +87,9 @@ impl WorkerList {
     /// it also stops the client discovering the other clusters in an HA ring, so
     /// it costs fail-over as well.
     ///
-    /// Nothing inside this crate may use this constructor: it is a caller's way
-    /// of expressing an intent, and an internal use would silently pin its own
-    /// list to head-node-only. Internal code wanting a list with no addresses
-    /// builds one through [`WorkerList::with_urls`] instead.
+    /// This constructor is for callers only: it expresses an intent, and a
+    /// list the crate builds for itself with no addresses in it does not
+    /// carry that intent, so a later rebuild can still populate it.
     pub fn empty() -> Self {
         Self {
             urls: Vec::new(),

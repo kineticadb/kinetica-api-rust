@@ -52,15 +52,6 @@ pub(crate) const SYSTEM_PROPERTIES_RESPONSE_SERVER_PORTS: &str = "conf.worker_ht
 /// Scheme of a rank's own listener.
 pub(crate) const SYSTEM_PROPERTIES_RESPONSE_USE_HTTPS: &str = "conf.use_https";
 
-/// `conf.host<i>_host_manager_public_url`: the address an operator has
-/// published for a host's host manager. All-or-none across hosts and unique
-/// per host, so where it is set at all it is a complete table.
-fn hm_public_url_key(host: i32) -> String {
-    format!("conf.host{host}_host_manager_public_url")
-}
-
-/// The port the host manager listens on.
-pub(crate) const SYSTEM_PROPERTIES_RESPONSE_HM_PORT: &str = "conf.hm_http_port";
 pub(crate) const SYSTEM_PROPERTIES_RESPONSE_ENABLE_HA: &str = "conf.enable_ha";
 pub(crate) const SYSTEM_PROPERTIES_RESPONSE_TRUE: &str = "TRUE";
 
@@ -171,60 +162,6 @@ pub(crate) fn host_manager_path_for(head_node_url: &Url) -> String {
         None => "/gpudb-host-manager".to_string(),
         Some(last_slash) => format!("{}gpudb-host-manager", &path[..=last_slash]),
     }
-}
-
-/// The host manager address the deployment publishes for the host that
-/// `head_node_url` names, or `None` where none is published.
-///
-/// Matched by host rather than by index, because what is held here is an
-/// address while the property is indexed by host number. `None` where the
-/// property is unset, unparsable, or set for other hosts only.
-pub(crate) fn published_host_manager_url(
-    system_properties: &HashMap<String, String>,
-    head_node_url: &Url,
-) -> Option<Url> {
-    let host_count = int_property(system_properties, SYSTEM_PROPERTIES_RESPONSE_NUM_HOSTS, 0);
-
-    for host in 0..host_count {
-        let Some(value) = system_properties.get(&hm_public_url_key(host)) else {
-            continue;
-        };
-        if value.trim().is_empty() {
-            continue;
-        }
-        match Url::parse(value.trim()) {
-            Ok(candidate) => {
-                if candidate.host_str() == head_node_url.host_str() {
-                    return Some(candidate);
-                }
-            }
-            Err(e) => debug!("Ignoring malformed published host manager URL <{value}>: {e}"),
-        }
-    }
-
-    None
-}
-
-/// An integer property, or `fallback` where it is absent or not a number.
-fn int_property(system_properties: &HashMap<String, String>, key: &str, fallback: i32) -> i32 {
-    system_properties
-        .get(key)
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(fallback)
-}
-
-/// The host manager port the deployment reports, or `fallback`. The fallback
-/// is normally the caller's configured port, which is why it is not defaulted
-/// here.
-pub(crate) fn published_host_manager_port(
-    system_properties: &HashMap<String, String>,
-    fallback: i32,
-) -> i32 {
-    int_property(
-        system_properties,
-        SYSTEM_PROPERTIES_RESPONSE_HM_PORT,
-        fallback,
-    )
 }
 
 /// A value that differs between two clusters whose configurations differ,
@@ -346,46 +283,6 @@ async fn is_credible_address(
     !local
 }
 
-/// The rank addresses, or an empty list where any of them could not name this
-/// server.
-///
-/// **All or nothing, deliberately.** The list is index-aligned -- entry `i` is
-/// rank `i`, and `None` is a rank removed from the cluster. Dropping an entry
-/// would shift every rank above it, which silently misroutes sharded records,
-/// and `None` cannot stand in for "not credible", because it already means
-/// something else. So one incredible address withdraws the whole list, and
-/// multi-head with it: the alternative is routing shard keys at an address
-/// that may be a different cluster.
-///
-/// Returned unchanged where `server_is_local`, or where `urls` is empty.
-pub(crate) async fn rank_urls_if_all_credible(
-    urls: Vec<Option<Url>>,
-    server_is_local: bool,
-    _what: &str,
-) -> Vec<Option<Url>> {
-    if server_is_local || urls.is_empty() {
-        return urls;
-    }
-
-    let mut locality_cache = HashMap::new();
-    for url in &urls {
-        if !is_credible_address(url.as_ref(), server_is_local, &mut locality_cache).await {
-            // WARN, not debug: this costs the caller multi-head, and the
-            // symptom otherwise is a silent throughput cliff that looks exactly
-            // like a cluster with no worker servers configured.
-            warn!(
-                "Multi-head operations disabled for this cluster: it advertises <{}> for a rank, which names \
-                 this machine and so cannot name a server reached elsewhere.  Requests will go through the head \
-                 node.  The advertised addresses are rank-indexed, so the rest cannot be used without this one.",
-                url.as_ref().map(Url::as_str).unwrap_or("null")
-            );
-            return Vec::new();
-        }
-    }
-
-    urls
-}
-
 /// The candidates that could name this server, from one rank's alternatives.
 ///
 /// Safe to filter, unlike [`rank_urls_if_all_credible`]: these are
@@ -469,37 +366,6 @@ pub(crate) fn rank_label(rank_index: usize) -> String {
     } else {
         format!("worker rank {rank_index}")
     }
-}
-
-/// The caller-given URLs whose host the hostname regex accepts, in the order
-/// given; with no pattern, all of them.
-///
-/// Asked when the regex matches nothing the server advertises, to decide
-/// whether the connection can continue head-node-only rather than fail.
-pub(crate) fn urls_accepted_by_hostname_regex(
-    urls: &[Url],
-    hostname_regex: Option<&HostnameRegex>,
-) -> Vec<Url> {
-    let Some(regex) = hostname_regex else {
-        return urls.to_vec();
-    };
-    urls.iter()
-        .filter(|url| has_usable_host(url) && regex.matches(url.host_str().unwrap_or("")))
-        .cloned()
-        .collect()
-}
-
-/// Extracts the head and worker rank URLs: one per rank slot, entry 0 the head
-/// rank, `None` for a removed rank. Empty if multi-head is off or the server
-/// advertises no rank addresses.
-pub(crate) fn extract_rank_urls(
-    system_properties: &HashMap<String, String>,
-    hostname_regex: Option<&HostnameRegex>,
-) -> Result<Vec<Option<Url>>, KineticaError> {
-    select_rank_urls(
-        &extract_rank_candidate_urls(system_properties),
-        hostname_regex,
-    )
 }
 
 /// Splits one comma-separated alternate list into the usable addresses, in
@@ -669,6 +535,25 @@ pub(crate) fn non_identifying_hosts(
     non_identifying
 }
 
+/// Whether `host_name` is among the candidate addresses of any rank on
+/// `host`: what a head-host preference seeded from the URL the client
+/// connected by must satisfy, since a seed naming none of them -- a proxy or
+/// an alias -- would keep the first answering candidate from being adopted.
+pub(crate) fn host_has_candidate(
+    candidate_urls: &RankCandidates,
+    rank_host: &[Option<usize>],
+    host: usize,
+    host_name: &str,
+) -> bool {
+    candidate_urls
+        .iter()
+        .zip(rank_host)
+        .filter(|(_, rank_host)| **rank_host == Some(host))
+        .filter_map(|(candidates, _)| candidates.as_ref())
+        .flatten()
+        .any(|candidate| candidate.host_str() == Some(host_name))
+}
+
 /// Orders a rank's candidates with those naming a single host first, the
 /// ambiguous ones after them in their established order. Applied where the
 /// address chosen becomes the one a cluster is addressed by. Ambiguous
@@ -823,36 +708,16 @@ pub(crate) fn extract_rank_candidate_urls(
     candidates
 }
 
-/// Phase 2 of address resolution: one address per rank slot, the first of its
-/// retained candidates, `None` for a removed rank.
-pub(crate) fn select_rank_urls(
-    candidates: &RankCandidates,
-    hostname_regex: Option<&HostnameRegex>,
-) -> Result<Vec<Option<Url>>, KineticaError> {
-    if let Some(regex) = hostname_regex {
-        debug!("Selecting rank URLs against user-given regex: {regex}");
-    }
-    let mut rank_urls = Vec::new();
-    for retained in retain_matching_rank_candidate_urls(candidates, hostname_regex)? {
-        match retained {
-            None => rank_urls.push(None),
-            Some(retained) => {
-                // Before any probe has run, the first survivor is the one used;
-                // the rest are kept so probing can re-select.
-                debug!("Keeping rank URL: {}", retained[0]);
-                rank_urls.push(Some(retained[0].clone()));
-            }
-        }
-    }
-    Ok(rank_urls)
-}
-
-/// Applies the hostname regex to every rank's candidates, keeping all matches,
-/// and requires every live rank to keep at least one.
+/// Applies the hostname regex to every rank's candidates, keeping all matches.
 ///
-/// A rank with nothing usable advertised fails as an ordinary error, so the
-/// connection can degrade; a rank whose usable addresses the regex rejected
-/// fails as a [`KineticaError::HostnameRegexFailure`].
+/// A rank with nothing usable advertised, and a rank none of whose addresses
+/// the regex matches, are each kept as an empty entry, which leaves multi-head
+/// unavailable for the cluster rather than failing the connection: the server
+/// validates addresses for non-emptiness only, so the first arrives through
+/// ordinary misconfiguration, and the fix for the second is in the pattern or
+/// the server's addressing, never in the caller's connection URL, which the
+/// pattern is never applied to. Never fails; the result is kept so a caller
+/// that wraps it reads the same.
 pub(crate) fn retain_matching_rank_candidate_urls(
     candidates: &RankCandidates,
     hostname_regex: Option<&HostnameRegex>,
@@ -867,17 +732,16 @@ pub(crate) fn retain_matching_rank_candidate_urls(
             continue;
         };
         if rank_candidates.is_empty() {
-            return Err(KineticaError::Api(format!(
-                "No valid IP/hostname found for {}",
-                rank_label(i)
-            )));
+            debug!("No valid IP/hostname found for {}", rank_label(i));
+            retained_by_rank.push(Some(Vec::new()));
+            continue;
         }
         let retained = filter_urls_by_hostname_regex(rank_candidates, hostname_regex, "rank URL");
         if retained.is_empty() {
-            return Err(KineticaError::HostnameRegexFailure(format!(
-                "No valid matching IP/hostname found for {}",
+            debug!(
+                "No valid matching IP/hostname found for {}; it leaves the cluster head-node-only",
                 rank_label(i)
-            )));
+            );
         }
         retained_by_rank.push(Some(retained));
     }
@@ -973,43 +837,115 @@ pub(crate) fn host_names_from_system_properties(
     Ok(cluster_hostnames)
 }
 
-/// The head node URLs of the clusters of the HA ring, one per cluster, if HA is
-/// enabled: the first usable address of each, or with a regex the first it
-/// matches.
-pub(crate) fn ha_ring_head_node_urls(
+/// Every host advertised for the cluster's machines, the head rank's in
+/// particular: each usable entry of every host's public URL list, and the
+/// host of each of the head rank's candidate addresses, the regex and
+/// reachability aside. A cluster's record carries them all, so that a ring
+/// naming the cluster by any of them resolves to the record already made
+/// rather than adding a second.
+pub(crate) fn advertised_hosts(system_properties: &HashMap<String, String>) -> HashSet<String> {
+    let mut hosts = HashSet::new();
+    let host_count = system_properties
+        .get(SYSTEM_PROPERTIES_RESPONSE_NUM_HOSTS)
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .unwrap_or(0);
+    for i in 0..host_count.max(0) {
+        let Some(public_urls) = system_properties.get(&format!("conf.host{i}_public_urls")) else {
+            continue;
+        };
+        for entry in split_dropping_trailing_empty(public_urls, ",") {
+            if let Some(host) = host_of(entry).filter(|host| has_usable_host_text(host)) {
+                hosts.insert(host);
+            }
+        }
+    }
+    if let Some(Some(head_candidates)) = extract_rank_candidate_urls(system_properties).first() {
+        hosts.extend(
+            head_candidates
+                .iter()
+                .filter_map(|url| url.host_str().map(str::to_string)),
+        );
+    }
+    hosts
+}
+
+/// The hosts named under more than one of the ring's peers, which identify
+/// none of them: a container bridge gateway is the same string on every
+/// machine of a fleet. A peer is not recognized as a known cluster by one.
+pub(crate) fn hosts_shared_by_ring_peers(peers: &[Vec<Url>]) -> HashSet<String> {
+    let mut peer_count_by_host: HashMap<String, usize> = HashMap::new();
+    for peer in peers {
+        let hosts: HashSet<&str> = peer.iter().filter_map(|url| url.host_str()).collect();
+        for host in hosts {
+            *peer_count_by_host.entry(host.to_string()).or_default() += 1;
+        }
+    }
+    peer_count_by_host
+        .into_iter()
+        .filter(|(_, count)| *count > 1)
+        .map(|(host, _)| host)
+        .collect()
+}
+
+/// The head node addresses of the clusters of the HA ring, one list per
+/// cluster, if HA is enabled: every usable address advertised for each, or
+/// with a regex every one it matches, those naming a single cluster first.
+/// A cluster advertised at no usable address is skipped, with a warning
+/// naming the entry, and the rest of the ring is still returned: the server
+/// validates these entries for non-emptiness only.
+pub(crate) fn ha_ring_head_node_candidates(
     system_properties: &HashMap<String, String>,
     hostname_regex: Option<&HostnameRegex>,
-) -> Result<Vec<Url>, KineticaError> {
-    let mut ha_ring_head_node_urls = Vec::new();
+) -> Result<Vec<Vec<Url>>, KineticaError> {
+    let mut peers: Vec<Vec<Url>> = Vec::new();
 
     if !is_true(system_properties, SYSTEM_PROPERTIES_RESPONSE_ENABLE_HA) {
-        return Ok(ha_ring_head_node_urls);
+        return Ok(peers);
     }
     let ha_ring_head_nodes = match system_properties.get(SYSTEM_PROPERTIES_RESPONSE_HEAD_NODE_URLS)
     {
         Some(v) if !v.is_empty() => v,
-        _ => return Ok(ha_ring_head_node_urls),
+        _ => return Ok(peers),
     };
 
     for cluster_urls in split_dropping_trailing_empty(ha_ring_head_nodes, ";") {
         let cluster_candidates = parse_usable_alternate_urls(cluster_urls, "head node URL");
         if cluster_candidates.is_empty() {
-            return Err(KineticaError::Api(format!(
-                "No matching IP/hostname found for cluster with head node URLs {cluster_urls}"
-            )));
+            warn!("Skipping an HA ring peer advertised at no usable address: <{cluster_urls}>");
+            continue;
         }
         let retained =
             filter_urls_by_hostname_regex(&cluster_candidates, hostname_regex, "head node URL");
-        let Some(first) = retained.into_iter().next() else {
-            return Err(KineticaError::HostnameRegexFailure(format!(
-                "No matching IP/hostname found for cluster with head node URLs {cluster_urls} (given hostname regex {})",
+        // Every candidate reaching the filter was usable, so an empty result
+        // means the regex is why: the peer is skipped, and the rest of the
+        // ring still discovered; a caller-given URL reaching the same cluster
+        // records it regardless, the pattern never applying to that URL
+        if retained.is_empty() {
+            warn!(
+                "Skipping an HA ring peer advertised at no address the hostname regex <{}> accepts: <{cluster_urls}>",
                 hostname_regex.map_or("null".to_string(), ToString::to_string)
-            )));
-        };
-        debug!("Keeping head node URL: {first}");
-        ha_ring_head_node_urls.push(first);
+            );
+            continue;
+        }
+        debug!("Keeping head node URLs: {}", urls_text(&retained));
+        peers.push(retained);
     }
-    Ok(ha_ring_head_node_urls)
+
+    // An address advertised under more than one peer identifies none of them;
+    // such addresses are tried last for every peer
+    let as_candidates: RankCandidates = peers.iter().cloned().map(Some).collect();
+    let peer_index: Vec<Option<usize>> = (0..peers.len()).map(Some).collect();
+    let non_identifying = non_identifying_hosts(&as_candidates, &peer_index);
+    Ok(peers
+        .into_iter()
+        .map(|peer| order_urls_by_unique_hosts_first(peer, &non_identifying))
+        .collect())
+}
+
+/// The URLs as one list for a message.
+fn urls_text(urls: &[Url]) -> String {
+    let shown: Vec<&str> = urls.iter().map(Url::as_str).collect();
+    format!("{shown:?}")
 }
 
 #[cfg(test)]
@@ -1043,6 +979,62 @@ mod tests {
 
     fn candidates_for(p: &HashMap<String, String>, rank: usize) -> Option<Vec<String>> {
         extract_rank_candidate_urls(p)[rank].as_deref().map(text)
+    }
+
+    // The selection a probe makes before probing: each rank's first surviving
+    // candidate, in the order resolution established
+    /// Extracts the head and worker rank URLs: one per rank slot, entry 0 the head
+    /// rank, `None` for a removed rank. Empty if multi-head is off or the server
+    /// advertises no rank addresses.
+    fn extract_rank_urls(
+        system_properties: &HashMap<String, String>,
+        hostname_regex: Option<&HostnameRegex>,
+    ) -> Result<Vec<Option<Url>>, KineticaError> {
+        select_rank_urls(
+            &extract_rank_candidate_urls(system_properties),
+            hostname_regex,
+        )
+    }
+
+    /// Phase 2 of address resolution: one address per rank slot, the first of its
+    /// retained candidates, `None` for a removed rank. Empty where a live rank
+    /// advertises no usable address at all: multi-head is then unavailable for
+    /// the cluster, which is reached through its head node, rather than the
+    /// connection failing or the rank standing as a removed-rank placeholder,
+    /// which would fail every record sharded to it.
+    fn select_rank_urls(
+        candidates: &RankCandidates,
+        hostname_regex: Option<&HostnameRegex>,
+    ) -> Result<Vec<Option<Url>>, KineticaError> {
+        if let Some(regex) = hostname_regex {
+            debug!("Selecting rank URLs against user-given regex: {regex}");
+        }
+        let mut rank_urls = Vec::new();
+        for (i, retained) in retain_matching_rank_candidate_urls(candidates, hostname_regex)?
+            .into_iter()
+            .enumerate()
+        {
+            match retained {
+                None => rank_urls.push(None),
+                Some(retained) if retained.is_empty() => {
+                    // WARN: this costs the caller multi-head, through ordinary
+                    // misconfiguration the server does not reject
+                    warn!(
+                        "Multi-head operations unavailable for this cluster: {} advertises no usable address.  \
+                         Requests will go through the head node.",
+                        rank_label(i)
+                    );
+                    return Ok(Vec::new());
+                }
+                Some(retained) => {
+                    // Before any probe has run, the first survivor is the one used;
+                    // the rest are kept so probing can re-select.
+                    debug!("Keeping rank URL: {}", retained[0]);
+                    rank_urls.push(Some(retained[0].clone()));
+                }
+            }
+        }
+        Ok(rank_urls)
     }
 
     fn select(
@@ -1463,26 +1455,24 @@ mod tests {
             select(Some("http://10.0.0.10:9191"), Some(r"10\.0\.0\.1")).unwrap(),
             [Some("http://10.0.0.10:9191".into())]
         );
-        assert!(matches!(
-            select(Some("http://10.0.0.5:9191"), Some("9191")),
-            Err(KineticaError::HostnameRegexFailure(_))
-        ));
+        // The port is not the host: no address of the rank matches, so the
+        // cluster is head-node-only, never routed to an unmatched address
+        assert!(select(Some("http://10.0.0.5:9191"), Some("9191"))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
-    fn the_regex_is_blamed_only_when_it_rejected_a_usable_address() {
-        assert!(matches!(
-            select(Some("http://10.0.0.5:9191"), Some(r"192\.168\.")),
-            Err(KineticaError::HostnameRegexFailure(_))
-        ));
-        assert!(matches!(
-            select(Some("http://:9191"), Some(r"10\.0\.")),
-            Err(KineticaError::Api(_))
-        ));
-        assert!(matches!(
-            select(Some("http://:9191"), None),
-            Err(KineticaError::Api(_))
-        ));
+    fn a_rank_without_a_matching_or_usable_address_leaves_no_rank_addresses() {
+        // Rejected by the pattern, or nothing usable advertised, with or
+        // without a pattern: no rank addresses, never a failure
+        assert!(select(Some("http://10.0.0.5:9191"), Some(r"192\.168\."))
+            .unwrap()
+            .is_empty());
+        assert!(select(Some("http://:9191"), Some(r"10\.0\."))
+            .unwrap()
+            .is_empty());
+        assert!(select(Some("http://:9191"), None).unwrap().is_empty());
     }
 
     #[test]
@@ -1495,41 +1485,6 @@ mod tests {
             "FALSE".to_string(),
         );
         assert!(extract_rank_urls(&p, None).unwrap().is_empty());
-    }
-
-    #[test]
-    fn caller_urls_are_accepted_only_inside_the_patterns_space() {
-        let accepted = |pattern: Option<&str>, spec: &[&str]| {
-            let regex = pattern.and_then(|p| HostnameRegex::compile(p).unwrap());
-            text(&urls_accepted_by_hostname_regex(
-                &urls(spec),
-                regex.as_ref(),
-            ))
-        };
-        assert_eq!(
-            accepted(Some(r"172\.17\.1\."), &["http://172.17.1.5:9191"]),
-            ["http://172.17.1.5:9191"]
-        );
-        assert!(accepted(Some(r"172\.17\.1\."), &["http://10.0.0.5:9191"]).is_empty());
-        assert_eq!(
-            accepted(
-                Some(r"172\.17\.1\."),
-                &[
-                    "http://172.17.1.5:9191",
-                    "http://10.0.0.5:9191",
-                    "http://172.17.1.6:9191"
-                ]
-            ),
-            ["http://172.17.1.5:9191", "http://172.17.1.6:9191"]
-        );
-        assert_eq!(
-            accepted(None, &["http://10.0.0.5:9191"]),
-            ["http://10.0.0.5:9191"]
-        );
-        assert_eq!(
-            accepted(Some(""), &["http://10.0.0.5:9191"]),
-            ["http://10.0.0.5:9191"]
-        );
     }
 
     // ---- Host names and the HA ring ----
@@ -1589,20 +1544,163 @@ mod tests {
                 "notaurl,http://a:9191;http://b:9191,http://c:9191;".to_string(),
             ),
         ]);
+        let peers: Vec<Vec<String>> = ha_ring_head_node_candidates(&p, None)
+            .unwrap()
+            .iter()
+            .map(|peer| text(peer))
+            .collect();
         assert_eq!(
-            text(&ha_ring_head_node_urls(&p, None).unwrap()),
-            ["http://a:9191", "http://b:9191"]
+            peers,
+            [
+                vec!["http://a:9191".to_string()],
+                vec!["http://b:9191".to_string(), "http://c:9191".to_string()]
+            ],
+            "every usable address of each peer"
         );
+        // A peer the pattern rejects whole is skipped; the rest of the ring
+        // is still returned
         let r = regex("c");
-        assert!(matches!(
-            ha_ring_head_node_urls(&p, Some(&r)),
-            Err(KineticaError::HostnameRegexFailure(_))
-        ));
+        let peers: Vec<Vec<String>> = ha_ring_head_node_candidates(&p, Some(&r))
+            .unwrap()
+            .iter()
+            .map(|peer| text(peer))
+            .collect();
+        assert_eq!(peers, [vec!["http://c:9191".to_string()]]);
         p.insert(
             SYSTEM_PROPERTIES_RESPONSE_ENABLE_HA.to_string(),
             "FALSE".to_string(),
         );
-        assert!(ha_ring_head_node_urls(&p, None).unwrap().is_empty());
+        assert!(ha_ring_head_node_candidates(&p, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_cluster_record_carries_every_advertised_host() {
+        let mut p = props(&[
+            (SYSTEM_PROPERTIES_RESPONSE_NUM_HOSTS, "2"),
+            (
+                "conf.host0_public_urls",
+                "http://10.0.0.5:9191,http://172.17.0.1:9191,http://:9191",
+            ),
+            ("conf.host1_public_urls", "http://10.0.0.6:9191"),
+            (SYSTEM_PROPERTIES_RESPONSE_ENABLE_MH, "TRUE"),
+            (
+                SYSTEM_PROPERTIES_RESPONSE_SERVER_URLS,
+                "http://head.example:9191;http://10.0.0.6:9192",
+            ),
+        ]);
+        assert_eq!(
+            advertised_hosts(&p),
+            HashSet::from([
+                "10.0.0.5".to_string(),
+                "172.17.0.1".to_string(),
+                "10.0.0.6".to_string(),
+                "head.example".to_string(),
+            ]),
+            "every host's public entries, and the head rank's candidates"
+        );
+        p.remove(SYSTEM_PROPERTIES_RESPONSE_NUM_HOSTS);
+        assert_eq!(
+            advertised_hosts(&p),
+            HashSet::from(["head.example".to_string()]),
+            "without a host count, the head rank's candidates alone"
+        );
+    }
+
+    #[test]
+    fn a_host_named_under_two_ring_peers_identifies_neither() {
+        let peers = vec![
+            urls(&["http://a:9191", "http://172.17.0.1:9191"]),
+            urls(&["http://b:9191", "http://172.17.0.1:9191"]),
+            urls(&["http://c:9191"]),
+        ];
+        assert_eq!(
+            hosts_shared_by_ring_peers(&peers),
+            HashSet::from(["172.17.0.1".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_ring_peer_advertised_at_no_usable_address_is_skipped() {
+        let p = HashMap::from([
+            (
+                SYSTEM_PROPERTIES_RESPONSE_ENABLE_HA.to_string(),
+                "TRUE".to_string(),
+            ),
+            (
+                SYSTEM_PROPERTIES_RESPONSE_HEAD_NODE_URLS.to_string(),
+                "http://:9191;http://b:9191".to_string(),
+            ),
+        ]);
+        let peers: Vec<Vec<String>> = ha_ring_head_node_candidates(&p, Some(&regex("b")))
+            .unwrap()
+            .iter()
+            .map(|peer| text(peer))
+            .collect();
+        assert_eq!(peers, [vec!["http://b:9191".to_string()]]);
+    }
+
+    #[test]
+    fn a_ring_peers_ambiguous_address_is_tried_last() {
+        let p = HashMap::from([
+            (
+                SYSTEM_PROPERTIES_RESPONSE_ENABLE_HA.to_string(),
+                "TRUE".to_string(),
+            ),
+            (
+                SYSTEM_PROPERTIES_RESPONSE_HEAD_NODE_URLS.to_string(),
+                "http://172.17.0.1:9191,http://a:9191;http://172.17.0.1:9191,http://b:9191"
+                    .to_string(),
+            ),
+        ]);
+        let peers: Vec<Vec<String>> = ha_ring_head_node_candidates(&p, None)
+            .unwrap()
+            .iter()
+            .map(|peer| text(peer))
+            .collect();
+        assert_eq!(
+            peers,
+            [
+                vec![
+                    "http://a:9191".to_string(),
+                    "http://172.17.0.1:9191".to_string()
+                ],
+                vec![
+                    "http://b:9191".to_string(),
+                    "http://172.17.0.1:9191".to_string()
+                ]
+            ],
+            "the bridge address names both peers, so each tries its own first"
+        );
+    }
+
+    #[test]
+    fn a_rank_advertising_no_usable_address_leaves_multi_head_unavailable() {
+        let candidates: RankCandidates = vec![Some(urls(&["http://h:9191"])), Some(Vec::new())];
+        assert_eq!(
+            retain_matching_rank_candidate_urls(&candidates, None).unwrap(),
+            candidates,
+            "kept as an empty entry, not failed"
+        );
+        assert!(
+            select_rank_urls(&candidates, None).unwrap().is_empty(),
+            "no rank addresses at all: the head node serves"
+        );
+    }
+
+    #[test]
+    fn a_seeded_preference_must_name_one_of_the_hosts_candidates() {
+        let candidates: RankCandidates = vec![
+            Some(urls(&["http://h:9191"])),
+            Some(urls(&["http://h:9192", "http://10.0.0.5:9192"])),
+        ];
+        let rank_host = [Some(0), Some(0)];
+        assert!(host_has_candidate(&candidates, &rank_host, 0, "h"));
+        assert!(host_has_candidate(&candidates, &rank_host, 0, "10.0.0.5"));
+        assert!(
+            !host_has_candidate(&candidates, &rank_host, 0, "alias"),
+            "a proxy or alias the caller connected by"
+        );
+        assert!(!host_has_candidate(&candidates, &rank_host, 1, "h"));
     }
 
     #[test]
@@ -1630,54 +1728,6 @@ mod tests {
     // ==================== Credibility of advertised addresses ====================
     // The routable addresses are from TEST-NET-3, which no machine running
     // these tests carries.
-
-    fn rank_slots(specs: &[Option<&str>]) -> Vec<Option<Url>> {
-        specs
-            .iter()
-            .map(|spec| spec.map(|s| Url::parse(s).unwrap()))
-            .collect()
-    }
-
-    /// Rank 0 loopback and ranks 1 and 2 routable, the shape that would shift
-    /// every rank down if compacted: withdrawn whole.
-    #[tokio::test]
-    async fn a_mixed_rank_list_is_withdrawn_whole_rather_than_compacted() {
-        let advertised = rank_slots(&[
-            Some("http://127.0.0.1:9191"),
-            Some("http://203.0.113.5:9192"),
-            Some("http://203.0.113.6:9193"),
-        ]);
-        assert!(rank_urls_if_all_credible(advertised, false, "rank address")
-            .await
-            .is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_wholly_routable_rank_list_passes_through_with_its_removed_slots() {
-        let advertised = rank_slots(&[
-            Some("http://203.0.113.4:9191"),
-            None,
-            Some("http://203.0.113.6:9193"),
-        ]);
-        assert_eq!(
-            rank_urls_if_all_credible(advertised.clone(), false, "rank address").await,
-            advertised
-        );
-    }
-
-    /// The configuration every test against a local instance runs.
-    #[tokio::test]
-    async fn a_server_on_this_machine_keeps_its_loopback_addresses() {
-        let advertised = rank_slots(&[
-            Some("http://127.0.0.1:9191"),
-            Some("http://127.0.0.1:9192"),
-            Some("http://127.0.0.1:9193"),
-        ]);
-        assert_eq!(
-            rank_urls_if_all_credible(advertised.clone(), true, "rank address").await,
-            advertised
-        );
-    }
 
     /// Alternatives for one rank, so removing one reorders nothing.
     #[tokio::test]
@@ -1744,57 +1794,5 @@ mod tests {
              conf.worker_http_server_urls_private=http://10.0.0.1:9191\n"
         );
         assert_eq!(cluster_identity_signature(&HashMap::new()), "");
-    }
-
-    // ==================== Published host manager address ====================
-
-    #[test]
-    fn the_published_host_manager_url_is_the_one_for_the_head_nodes_host() {
-        let head = Url::parse("http://h2:9191").unwrap();
-        let properties = props(&[
-            (SYSTEM_PROPERTIES_RESPONSE_NUM_HOSTS, " 3 "),
-            ("conf.host0_host_manager_public_url", "http://h1:9300"),
-            ("conf.host1_host_manager_public_url", "not a url"),
-            ("conf.host2_host_manager_public_url", " https://h2:9443/hm "),
-        ]);
-        assert_eq!(
-            published_host_manager_url(&properties, &head),
-            Some(Url::parse("https://h2:9443/hm").unwrap()),
-            "matched by host, the port aside"
-        );
-
-        // Only as many hosts as the cluster reports are looked at
-        let mut fewer = properties.clone();
-        fewer.insert(
-            SYSTEM_PROPERTIES_RESPONSE_NUM_HOSTS.to_string(),
-            "2".to_string(),
-        );
-        assert_eq!(published_host_manager_url(&fewer, &head), None);
-
-        // Set for other hosts only, or not at all
-        assert_eq!(
-            published_host_manager_url(&properties, &Url::parse("http://h3:9191").unwrap()),
-            None
-        );
-        assert_eq!(published_host_manager_url(&props(&[]), &head), None);
-    }
-
-    #[test]
-    fn the_published_host_manager_port_falls_back_when_absent_or_not_a_number() {
-        assert_eq!(
-            published_host_manager_port(
-                &props(&[(SYSTEM_PROPERTIES_RESPONSE_HM_PORT, " 9555 ")]),
-                9300
-            ),
-            9555
-        );
-        assert_eq!(
-            published_host_manager_port(
-                &props(&[(SYSTEM_PROPERTIES_RESPONSE_HM_PORT, "nine")]),
-                9300
-            ),
-            9300
-        );
-        assert_eq!(published_host_manager_port(&props(&[]), 9301), 9301);
     }
 }

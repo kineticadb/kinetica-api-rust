@@ -183,6 +183,7 @@ use crate::{
         return_to_pool, EncodeFailure, FlushJob, WorkerQueue, WorkerUrlCache,
         INSERT_RECORDS_RESPONSE_SCHEMA,
     },
+    gpudb::RingTrip,
     record_key_builder::{KineticaType, RecordKeyBuilder},
     worker_list::WorkerList,
     AdminShowShardsRequest, HasPermissionRequest, InsertRecordsResponse, Kinetica, KineticaError,
@@ -1445,6 +1446,13 @@ pub struct BulkInserter<T> {
 
     /// Worker list for multi-head ingest (can be updated on failover)
     worker_list: RwLock<Option<WorkerList>>,
+
+    /// The cluster a caller-supplied worker list was supplied for, by its
+    /// URL, while the list is kept: it is honored as given on that cluster,
+    /// and adopted from the connection only once the connection has left
+    /// it, since a list of one cluster's rank addresses says nothing about
+    /// another's. `None` where no list was supplied, or once it was let go.
+    supplied_worker_list_cluster_url: Mutex<Option<String>>,
 }
 
 // Implementation block for types that implement Default (backwards compatible convenience methods)
@@ -1978,6 +1986,13 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             shard_update_time: AtomicI64::new(initial_shard_update_time),
             current_head_node_url: RwLock::new(kinetica.url()),
             worker_list: RwLock::new(Some(workers.clone())),
+            supplied_worker_list_cluster_url: Mutex::new(
+                options
+                    .worker_list
+                    .as_ref()
+                    .filter(|wl| !wl.is_empty() && !wl.disables_multi_head())
+                    .and_then(|_| kinetica.url().map(|u| u.to_string())),
+            ),
         });
 
         // ====================================================================
@@ -2018,6 +2033,7 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                         worker_idx,
                         insert_url,
                         records,
+                        trip,
                         permit,
                         mut ticket,
                     } = job;
@@ -2027,7 +2043,7 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                     if let Some(ticket) = &mut ticket {
                         ticket.wait_for_turn(bi.routing_key_hashes(&records)).await;
                     }
-                    let _ = bi.do_insert(worker_idx, insert_url, records).await;
+                    let _ = bi.do_insert(worker_idx, insert_url, records, *trip).await;
                     // The turn passes to the queue's next batch, and the
                     // in-flight permit, if any, is released
                     drop(ticket);
@@ -2179,6 +2195,7 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         worker_idx: usize,
         records: Vec<Arc<T>>,
         permit: Option<OwnedSemaphorePermit>,
+        trip: RingTrip,
     ) -> Result<(), QueueError<T>> {
         let insert_url = routing.worker_url_cache[worker_idx].insert_url.clone();
         let count = records.len();
@@ -2198,6 +2215,7 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                 worker_idx,
                 insert_url,
                 records,
+                trip: Box::new(trip),
                 permit,
                 ticket,
             })
@@ -2239,9 +2257,10 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the record cannot be routed — see
-    /// [`Self::route_to_worker`]. The record is not queued in that case, and
-    /// comes back in the [`QueueError`].
+    /// Returns an error if the record cannot be routed: its shard key cannot
+    /// be built, or no shard mapping is available yet to route it by. The
+    /// record is not queued in that case, and comes back in the
+    /// [`QueueError`].
     ///
     /// Also returns an error after [`close`](Self::close) when this record
     /// fills a batch: the batch cannot be sent, and its records come back.
@@ -2347,7 +2366,13 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         if let Some(batch) = batch_to_flush {
             // Non-blocking: send with a permit if one is free, without otherwise.
             let permit = self.try_in_flight_permit();
-            self.dispatch(&routing, worker_idx, batch, permit)?;
+            self.dispatch(
+                &routing,
+                worker_idx,
+                batch,
+                permit,
+                self.kinetica.start_ring_trip(),
+            )?;
         }
 
         Ok(())
@@ -2401,7 +2426,13 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                 .acquire_owned()
                 .await
                 .map_err(|_| KineticaError::Internal)?;
-            self.dispatch(&routing, worker_idx, batch, Some(permit))?;
+            self.dispatch(
+                &routing,
+                worker_idx,
+                batch,
+                Some(permit),
+                self.kinetica.start_ring_trip(),
+            )?;
         }
 
         Ok(())
@@ -2581,7 +2612,8 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         let mut batches = batches_to_flush.into_iter();
         while let Some((worker_idx, batch)) = batches.next() {
             let permit = self.try_in_flight_permit();
-            if let Err(mut not_sent) = self.dispatch(routing, worker_idx, batch, permit) {
+            let trip = self.kinetica.start_ring_trip();
+            if let Err(mut not_sent) = self.dispatch(routing, worker_idx, batch, permit, trip) {
                 not_sent
                     .records
                     .extend(batches.flat_map(|(_, batch)| batch));
@@ -2595,12 +2627,14 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
     /// Internal method using serde_avro_fast for encoding.
     /// The batch is re-sent within the configured max_retries.
     /// Also invokes batch listener callbacks and queues errors for async handling.
-    /// Includes HA failover support for connection errors.
+    /// Includes HA failover support for connection errors, within the batch's
+    /// ring trip.
     async fn do_insert(
         &self,
         worker_idx: usize,
         queued_url: Arc<str>,
         records: Vec<Arc<T>>,
+        trip: RingTrip,
     ) -> Result<(), KineticaError> {
         let batch_start = std::time::Instant::now();
         let record_count = records.len();
@@ -2622,10 +2656,6 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                 return Err(e);
             }
         }
-
-        // The connection's cluster switch count as of this attempt, for the
-        // failover to tell a first switch from one already made.
-        let current_cluster_switch_count = self.kinetica.num_cluster_switches();
 
         // The URL the batch was queued against, carried with it rather than
         // looked up by index now. A rebuild may have replaced the routing state
@@ -2649,7 +2679,7 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                         records,
                         BatchRequest::Json(payload),
                         (batch_start, encode_duration),
-                        current_cluster_switch_count,
+                        trip,
                     )
                     .await;
             }
@@ -2733,7 +2763,7 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                 encode_failures,
             },
             (batch_start, encode_duration),
-            current_cluster_switch_count,
+            trip,
         )
         .await
     }
@@ -2746,7 +2776,7 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         records: Vec<Arc<T>>,
         req: BatchRequest,
         (batch_start, encode_duration): (std::time::Instant, std::time::Duration),
-        current_cluster_switch_count: usize,
+        mut trip: RingTrip,
     ) -> Result<(), KineticaError> {
         let record_count = records.len();
         let network_start = std::time::Instant::now();
@@ -2771,9 +2801,10 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         //   budget is spent, fails over: a connection failure, a reply that
         //   reports the server's state, or one that may have been applied.
         //   A single cluster gives up. Otherwise the inserter fails over and
-        //   re-routes the records, each new batch with a full budget. That
-        //   ends when the failover walk has tried every cluster in the ring
-        //   and reports HA unavailable.
+        //   re-routes the records, each new batch with a full budget but the
+        //   same ring trip, so the records go to each cluster at most once.
+        //   Once every cluster has been tried, the batch fails with the
+        //   causes met on each of them, the first first.
         // - Anything else, such as a server-side data error, fails the batch
         //   at once.
         let retries = RequestRetries::new(max_retries, self.table_has_primary_key);
@@ -2896,8 +2927,16 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                     retries.resends()
                 );
                 debug!("Attempting HA failover...");
+                // The cause met on this cluster, after those met before it
+                let cluster = self
+                    .current_head_node_url()
+                    .map_or_else(|| current_worker_url.to_string(), |u| u.to_string());
+                trip.met(format!(
+                    "{cluster}: {}",
+                    original_causes(&current_worker_url, &e)
+                ));
                 match self
-                    .handle_connection_error(&e, &current_worker_url, current_cluster_switch_count)
+                    .handle_connection_error(&e, &current_worker_url, &trip)
                     .await
                 {
                     Ok(()) => {
@@ -2917,24 +2956,25 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                             // each of them again: the new cluster's ranks and
                             // shard mapping decide where it goes, not this
                             // batch's old worker index. They go out as batches
-                            // of their own, each with the full retry count.
+                            // of their own, each with the full retry count,
+                            // on the same trip.
                             Ok(_) => {
                                 debug!("HA failover completed; re-routing the batch's {record_count} record(s)");
-                                self.reroute_records(records);
+                                self.reroute_records(records, &trip);
                                 return Ok(());
                             }
                         }
                     }
                     Err(failover_err) => {
                         // A failover that has tried every cluster is
-                        // reported with the failover's message, then what
-                        // failed on the workers
+                        // reported with the failover's message, then the
+                        // causes met on each cluster, the first first
                         warn!("HA failover failed: {failover_err}");
                         KineticaError::caused(
                             format!(
-                                "{}.  Original causes  encountered by workers: {}",
+                                "{}.  Causes met on the clusters tried, the first first: {}",
                                 failover_err.message(),
-                                original_causes(&current_worker_url, &e)
+                                trip.causes_met()
                             ),
                             failover_err,
                         )
@@ -3542,7 +3582,13 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
 
                 batches_flushed += 1;
                 let permit = self.try_in_flight_permit();
-                self.dispatch(&routing, worker_idx, batch, permit)?;
+                self.dispatch(
+                    &routing,
+                    worker_idx,
+                    batch,
+                    permit,
+                    self.kinetica.start_ring_trip(),
+                )?;
             }
         }
         Ok(batches_flushed)
@@ -3767,20 +3813,15 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
     /// Asks the connection to fail over to another cluster, and records where
     /// it ended up.
     ///
-    /// The selection is entirely the connection's: `switch_url` walks the HA
-    /// ring and returns the first cluster it found usable, having probed it.
-    /// This contributes the caller's vantage point -- the URL it was using and
-    /// the switch count it last saw -- which tells a first failover from one
+    /// The selection is entirely the connection's: it walks the HA ring and
+    /// returns the first cluster it found usable, having probed it. This
+    /// contributes the caller's vantage point -- the URL it was using and the
+    /// ring trip of the batch the failure belongs to, which bounds the
+    /// fail-overs made for it -- which tells a first failover from one
     /// piggybacking on a failover already in progress.
-    async fn force_failover(
-        &self,
-        old_url: &Url,
-        old_cluster_switch_count: usize,
-    ) -> Result<(), KineticaError> {
+    async fn force_failover(&self, old_url: &Url, trip: &RingTrip) -> Result<(), KineticaError> {
         let _monitor = self.monitor.lock().await;
-        self.kinetica
-            .switch_url(old_url, old_cluster_switch_count)
-            .await?;
+        self.kinetica.switch_url_within_trip(old_url, trip).await?;
         // Record where the connection ended up
         self.set_current_head_node_url(self.kinetica.url());
         Ok(())
@@ -3796,9 +3837,10 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
     /// rebuild re-probing the cluster when the shard version changed, since a
     /// rebalance can move rank addresses without moving the connection.
     ///
-    /// The queues are never rebuilt in head-node mode (a replicated table, or
-    /// multi-head off), so the head-node queue keeps the URL it was built with
-    /// across a failover. A known limitation.
+    /// The worker queues are not rebuilt in head-node mode (a replicated
+    /// table, or multi-head off); there, a head-node queue sending to a
+    /// cluster the connection has since left, by fail-over or fail-back, is
+    /// rebuilt for the cluster it is on now.
     ///
     /// Returns whether the shard mapping was updated.
     async fn update_worker_queues(
@@ -3837,7 +3879,12 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                 Ok(info) => info,
                 Err(e) => {
                     if is_connection_error(&e) {
+                        // The connection may still have moved on the way, so
+                        // a head-node queue follows it even now
                         debug!("Had connection failure: {e}");
+                        if do_reconstruct_worker_queues {
+                            self.follow_connection_with_head_node_queue_locked();
+                        }
                         return Ok(false);
                     }
                     return Err(e);
@@ -3859,6 +3906,14 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
                     debug!("Same cluster and shard version");
                     if reconstruct_worker_queues {
                         return self.reconstruct_worker_queues_locked(false).await;
+                    }
+                    // A head-node queue left behind by a fail-over is rebuilt
+                    // here too: the snapshot does not change for a connection
+                    // without auto-discovery
+                    if do_reconstruct_worker_queues
+                        && self.follow_connection_with_head_node_queue_locked()
+                    {
+                        return Ok(true);
                     }
                     debug!("Returning false");
                     return Ok(false);
@@ -3888,9 +3943,19 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             // We may have failed over during /admin/show/shards
             self.set_current_head_node_url(self.kinetica.url());
 
+            // The worker queues are rebuilt when asked for, in multi-head
+            // mode; a head-node queue is rebuilt when the connection has moved
+            // to another cluster, so that it sends to the cluster failed over
+            // or back to, not to the one left behind
             if reconstruct_worker_queues {
                 self.reconstruct_worker_queues_locked(shard_mapping_changed)
                     .await?;
+            } else if do_reconstruct_worker_queues {
+                self.follow_connection_with_head_node_queue_locked();
+                if self.worker_ranks_may_be_usable_again() {
+                    self.reconstruct_worker_queues_locked(shard_mapping_changed)
+                        .await?;
+                }
             }
 
             debug!("Worker queues updated, new shard version: {new_shard_version}");
@@ -3923,6 +3988,12 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             .is_some_and(|wl| wl.disables_multi_head())
         {
             debug!("Worker list declines multi-head; not rebuilding");
+            return Ok(false);
+        }
+
+        // A caller-supplied list is honored as given on its own cluster, and
+        // adopted from the connection only once the connection has left it
+        if !self.keep_supplied_worker_list() {
             return Ok(false);
         }
 
@@ -4014,6 +4085,101 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         Ok(true)
     }
 
+    /// Whether a rebuild may replace the worker list: `false` while a
+    /// caller-supplied list is kept, on the cluster it was supplied for. Lets
+    /// the list go once the connection has left that cluster.
+    fn keep_supplied_worker_list(&self) -> bool {
+        let mut supplied = self.supplied_worker_list_cluster_url.lock();
+        let Some(cluster_url) = supplied.as_deref() else {
+            return true;
+        };
+        if self.kinetica.url().map(|u| u.to_string()).as_deref() == Some(cluster_url) {
+            debug!("Keeping the caller-supplied worker list on its own cluster");
+            return false;
+        }
+        debug!(
+            "The connection has left the cluster the worker list was supplied for; adopting the \
+             connection's list"
+        );
+        *supplied = None;
+        true
+    }
+
+    /// Whether this inserter is on the head node for want of usable ranks --
+    /// not by the caller's choice, and not for a replicated table -- so that
+    /// a rank update finding the cluster's ranks answering again, on this
+    /// cluster or on the one moved to, is followed rather than waited out for
+    /// the life of the object.
+    fn worker_ranks_may_be_usable_again(&self) -> bool {
+        self.routing_state.load().use_head_node
+            && !self.is_table_replicated
+            && !self
+                .worker_list
+                .read()
+                .as_ref()
+                .is_some_and(|wl| wl.disables_multi_head())
+    }
+
+    /// Whether the records route through a head-node queue that sends to a
+    /// cluster the connection has since left.
+    fn head_node_queue_is_stale(&self) -> bool {
+        let routing = self.routing_state.load();
+        if !routing.use_head_node {
+            return false;
+        }
+        let Some(current) = self.kinetica.url() else {
+            return false;
+        };
+        let current = crate::gpudb::append_path_to_url(&current, "/insert/records");
+        routing
+            .worker_url_cache
+            .first()
+            .is_none_or(|head| head.insert_url.as_ref() != current.as_str())
+    }
+
+    /// Rebuilds the head-node queue for the cluster the connection is on now,
+    /// re-queuing what the old one held, where the records route through the
+    /// head node and the connection has moved since the queue was built. The
+    /// rebuild of the worker queues does not reach this queue: an inserter
+    /// made with multi-head disabled keeps that choice for its lifetime, and a
+    /// replicated table's records go through the head node whatever the
+    /// workers.
+    ///
+    /// Returns whether the queue was rebuilt. The caller holds `monitor`.
+    fn follow_connection_with_head_node_queue_locked(&self) -> bool {
+        if !self.head_node_queue_is_stale() {
+            return false;
+        }
+        let Some(head) = self.kinetica.url() else {
+            return false;
+        };
+        let head_url = head.as_str().trim_end_matches('/').to_string();
+        let previous = self.routing_state.load_full();
+        // Published whole, as the worker-queue rebuild publishes its routing
+        let new_routing = RoutingState::new(
+            previous.multi_head_enabled,
+            previous.table_replicated,
+            vec![Arc::new(WorkerQueue::new(
+                self.num_stripes,
+                self.batch_size,
+            ))],
+            previous.routing_table.clone(),
+            previous.rank_to_worker_array.clone(),
+            vec![WorkerUrlCache::new(Arc::from(head_url.as_str()))],
+            previous.version + 1,
+        );
+        self.routing_state.store(Arc::new(new_routing));
+        self.set_current_head_node_url(Some(head));
+        debug!(
+            "Head-node queue for table '{}' now sends to {head_url}",
+            self.table_name
+        );
+        // Re-queue the records the old queue held, as the worker-queue
+        // rebuild does
+        self.requeue_records(&previous);
+        true
+    }
+
     /// Drains the queues of a superseded routing state and re-inserts their
     /// records through the current one.
     ///
@@ -4071,7 +4237,7 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
         &self,
         error: &KineticaError,
         worker_url: &str,
-        current_count_cluster_switches: usize,
+        trip: &RingTrip,
     ) -> Result<(), KineticaError> {
         let had_connection_failure = is_failover_trigger(error);
         let mut did_failover_succeed = false;
@@ -4081,10 +4247,7 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
 
             // Try to get the current head node URL for failover
             if let Some(ref curr_url) = self.current_head_node_url() {
-                match self
-                    .force_failover(curr_url, current_count_cluster_switches)
-                    .await
-                {
+                match self.force_failover(curr_url, trip).await {
                     Ok(()) => {
                         did_failover_succeed = true;
                         debug!("HA failover succeeded");
@@ -4107,9 +4270,10 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
     /// the records bound for each destination as a batch, at once.
     ///
     /// Used after a failover, for a batch whose records were routed against
-    /// the cluster that failed. A record that cannot be routed is reported as
-    /// an error, as `insert` would refuse it.
-    fn reroute_records(&self, records: Vec<Arc<T>>) {
+    /// the cluster that failed; each new batch carries on the failed batch's
+    /// `trip`. A record that cannot be routed is reported as an error, as
+    /// `insert` would refuse it.
+    fn reroute_records(&self, records: Vec<Arc<T>>, trip: &RingTrip) {
         let routing = self.routing_state.load();
         let mut by_destination: HashMap<usize, Vec<Arc<T>>> = HashMap::new();
         for record in records {
@@ -4129,7 +4293,8 @@ impl<T: Serialize + ShardKeyExtractor + Send + Sync + 'static> BulkInserter<T> {
             let count = batch.len();
             let permit = self.try_in_flight_permit();
             let url = routing.worker_url_cache[worker_idx].insert_url.clone();
-            if let Err(not_sent) = self.dispatch(&routing, worker_idx, batch, permit) {
+            if let Err(not_sent) = self.dispatch(&routing, worker_idx, batch, permit, trip.clone())
+            {
                 self.queue_error(&url, count, not_sent.records, &not_sent.error.message());
             }
         }
@@ -6659,6 +6824,371 @@ mod rebalance_tests {
         assert!(
             taken[2].load(Ordering::SeqCst) > 0,
             "the new rank takes its share"
+        );
+        inserter.close().await.unwrap();
+    }
+}
+
+/// Fail-over bounded by a batch's ring trip: its records go to each cluster
+/// at most once, and then fail with the causes met on each.
+#[cfg(test)]
+mod ring_trip_tests {
+    use super::*;
+    use crate::generic_record::{Column, ColumnType, GenericRecord, RecordValue, Type};
+    use crate::gpudb::fake_server::{self, address, cluster_properties, encode, FakeServer};
+    use crate::{
+        AdminShowShardsResponse, HasPermissionResponse, KineticaOptions, ShowTableResponse,
+    };
+
+    fn record_type() -> Arc<Type> {
+        Arc::new(Type::new("t", vec![Column::new("id", ColumnType::Integer)]).unwrap())
+    }
+
+    /// Serves the table from `head`, every shard on rank 1 where the cluster
+    /// has a `worker`, and refuses `/insert/records` with a 500 at both.
+    fn cluster(head: &FakeServer, worker: Option<&FakeServer>) {
+        let workers: Vec<String> = worker.iter().map(|w| address(w)).collect();
+        let workers: Vec<&str> = workers.iter().map(String::as_str).collect();
+        *head.behavior.properties.lock() = cluster_properties(&address(head), &workers);
+        let schema = record_type().schema_string().to_string();
+        *head.behavior.handler.lock() = Some(Arc::new(move |path: &str, _: &[u8]| {
+            let reply = match path {
+                "/has/permission" => encode(
+                    &crate::generated::HAS_PERMISSION_RESPONSE_SCHEMA,
+                    &HasPermissionResponse {
+                        has_permission: true,
+                        ..Default::default()
+                    },
+                ),
+                "/show/table" => encode(
+                    &crate::generated::SHOW_TABLE_RESPONSE_SCHEMA,
+                    &ShowTableResponse {
+                        table_name: "t".into(),
+                        table_names: vec!["t".into()],
+                        table_descriptions: vec![Vec::new()],
+                        type_ids: vec!["tid".into()],
+                        type_schemas: vec![schema.clone()],
+                        type_labels: vec!["t".into()],
+                        properties: vec![HashMap::new()],
+                        ..Default::default()
+                    },
+                ),
+                "/admin/show/shards" => encode(
+                    &crate::generated::ADMIN_SHOW_SHARDS_RESPONSE_SCHEMA,
+                    &AdminShowShardsResponse {
+                        version: 1,
+                        rank: vec![1],
+                        ..Default::default()
+                    },
+                ),
+                _ => return None,
+            };
+            Some(Ok(reply))
+        }));
+        for server in std::iter::once(head).chain(worker) {
+            *server.behavior.json_handler.lock() = Some(Arc::new(|path: &str, _: &[u8]| {
+                (path == "/insert/records")
+                    .then(|| ("500 Internal Server Error".to_string(), "{}".to_string()))
+            }));
+        }
+    }
+
+    /// A client over the ring of `a` and `b`, on `a`.
+    async fn ring(a: &FakeServer, b: &FakeServer) -> Arc<Kinetica> {
+        let mut options = KineticaOptions::default();
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0)
+            .set_use_snappy(false);
+        let k = Arc::new(
+            Kinetica::new(vec![a.url.to_string(), b.url.to_string()], options)
+                .await
+                .expect("client"),
+        );
+        assert_eq!(k.ha_ring_size(), 2);
+        assert_eq!(k.url(), Some(a.url.clone()));
+        k
+    }
+
+    /// Inserts one record and flushes it, which fails on every cluster, and
+    /// returns the one error, with the causes met at `a` then `b`.
+    async fn insert_one_everywhere(
+        k: Arc<Kinetica>,
+        a: &FakeServer,
+        b: &FakeServer,
+    ) -> InsertError<GenericRecord> {
+        let inserter = BulkInserter::<GenericRecord>::with_schema(
+            k,
+            "t".into(),
+            10,
+            1,
+            None,
+            record_type().schema_string(),
+        )
+        .await
+        .expect("inserter");
+        let mut record = GenericRecord::new(record_type());
+        record.set(0, RecordValue::Int(1)).unwrap();
+        inserter.insert(Arc::new(record)).unwrap();
+        inserter.flush().await.unwrap();
+
+        let mut errors = inserter.drain_errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        let error = errors.remove(0);
+        let message = &error.message;
+        assert!(
+            message.starts_with("Every cluster in the ring has been tried"),
+            "{message}"
+        );
+        let causes = message
+            .split("Causes met on the clusters tried, the first first: ")
+            .nth(1)
+            .unwrap_or_else(|| panic!("the causes met: {message}"));
+        let at_a = causes.find(a.url.as_str()).expect("A's cause");
+        let at_b = causes.find(b.url.as_str()).expect("B's cause");
+        assert!(at_a < at_b, "A's cause first: {message}");
+        assert_eq!(
+            error.records.len(),
+            1,
+            "the record not stored goes with the error"
+        );
+        inserter.close().await.unwrap();
+        error
+    }
+
+    // An inserter sending through the head node tries each cluster at most
+    // once: its queue follows the connection to the cluster failed over to,
+    // and the batch fails once every cluster has been tried.
+    #[tokio::test]
+    async fn a_head_node_batch_is_sent_to_each_cluster_at_most_once() {
+        let a = fake_server::start("127.0.0.104").await;
+        let b = fake_server::start("127.0.0.105").await;
+        cluster(&a, None);
+        cluster(&b, None);
+        let k = ring(&a, &b).await;
+
+        insert_one_everywhere(k.clone(), &a, &b).await;
+
+        assert_eq!(a.behavior.count("/insert/records"), 1, "refused once at A");
+        assert_eq!(
+            b.behavior.count("/insert/records"),
+            1,
+            "then once at B, where the queue followed the connection"
+        );
+    }
+
+    // A batch re-routed to the workers of the cluster failed over to draws on
+    // the trip of the batch that failed, so its records go to each cluster at
+    // most once.
+    #[tokio::test]
+    async fn a_re_routed_batch_draws_on_the_same_trip() {
+        let a = fake_server::start("127.0.0.106").await;
+        let a_worker = fake_server::start("127.0.0.107").await;
+        let b = fake_server::start("127.0.0.108").await;
+        let b_worker = fake_server::start("127.0.0.109").await;
+        cluster(&a, Some(&a_worker));
+        cluster(&b, Some(&b_worker));
+        let k = ring(&a, &b).await;
+
+        insert_one_everywhere(k.clone(), &a, &b).await;
+
+        assert_eq!(
+            a_worker.behavior.count("/insert/records"),
+            1,
+            "refused once at A's worker"
+        );
+        assert_eq!(
+            b_worker.behavior.count("/insert/records"),
+            1,
+            "then once at B's"
+        );
+        assert_eq!(a.behavior.count("/insert/records"), 0);
+        assert_eq!(b.behavior.count("/insert/records"), 0);
+    }
+}
+
+/// How an inserter's worker list follows the connection: an object on the
+/// head node for want of usable ranks follows a later check that finds them
+/// answering, and a caller-supplied list is kept on its own cluster.
+#[cfg(test)]
+mod worker_list_maintenance_tests {
+    use super::*;
+    use crate::generic_record::{Column, ColumnType, GenericRecord, Type};
+    use crate::gpudb::fake_server::{self, address, cluster_properties, encode, FakeServer};
+    use crate::{
+        AdminShowShardsResponse, HasPermissionResponse, KineticaOptions, ShowTableResponse,
+    };
+
+    fn record_type() -> Arc<Type> {
+        Arc::new(Type::new("t", vec![Column::new("id", ColumnType::Integer)]).unwrap())
+    }
+
+    /// Serves the table from `head`, every shard on rank 1, the worker.
+    fn serve_table(head: &FakeServer, worker: &FakeServer) {
+        *head.behavior.properties.lock() = cluster_properties(&address(head), &[&address(worker)]);
+        let schema = record_type().schema_string().to_string();
+        *head.behavior.handler.lock() = Some(Arc::new(move |path: &str, _: &[u8]| {
+            let reply = match path {
+                "/has/permission" => encode(
+                    &crate::generated::HAS_PERMISSION_RESPONSE_SCHEMA,
+                    &HasPermissionResponse {
+                        has_permission: true,
+                        ..Default::default()
+                    },
+                ),
+                "/show/table" => encode(
+                    &crate::generated::SHOW_TABLE_RESPONSE_SCHEMA,
+                    &ShowTableResponse {
+                        table_name: "t".into(),
+                        table_names: vec!["t".into()],
+                        table_descriptions: vec![Vec::new()],
+                        type_ids: vec!["tid".into()],
+                        type_schemas: vec![schema.clone()],
+                        type_labels: vec!["t".into()],
+                        properties: vec![HashMap::new()],
+                        ..Default::default()
+                    },
+                ),
+                "/admin/show/shards" => encode(
+                    &crate::generated::ADMIN_SHOW_SHARDS_RESPONSE_SCHEMA,
+                    &AdminShowShardsResponse {
+                        version: 1,
+                        rank: vec![1],
+                        ..Default::default()
+                    },
+                ),
+                _ => return None,
+            };
+            Some(Ok(reply))
+        }));
+    }
+
+    fn stopped() -> HashMap<String, String> {
+        HashMap::from([("system".to_string(), r#"{"status":"stopped"}"#.to_string())])
+    }
+
+    // An inserter built while the cluster's worker was silent is on the head
+    // node for want of ranks, not by choice: the rank update after a probe
+    // that finds the worker answering rebuilds its queues on the worker.
+    #[tokio::test]
+    async fn an_inserter_on_the_head_node_for_want_of_ranks_returns_to_them() {
+        let head = fake_server::start("127.0.0.150").await;
+        let worker = fake_server::start("127.0.0.158").await;
+        serve_table(&head, &worker);
+        *worker.behavior.status.lock() = Some(stopped());
+        let mut options = KineticaOptions::default();
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0)
+            .set_use_snappy(false);
+        let k = Arc::new(
+            Kinetica::new(vec![head.url.to_string()], options)
+                .await
+                .expect("client"),
+        );
+        let inserter = BulkInserter::<GenericRecord>::with_schema(
+            k.clone(),
+            "t".into(),
+            10,
+            1,
+            None,
+            record_type().schema_string(),
+        )
+        .await
+        .expect("inserter");
+        assert!(
+            !inserter.is_multi_head_enabled(),
+            "the worker was silent, so the head node serves"
+        );
+
+        *worker.behavior.status.lock() = None;
+        assert!(
+            k.probe_current_cluster_multi_head().await,
+            "the worker answers"
+        );
+        inserter
+            .update_worker_queues(true)
+            .await
+            .expect("the rank update");
+
+        assert!(
+            inserter.is_multi_head_enabled(),
+            "the inserter followed the ranks back"
+        );
+        assert_eq!(inserter.worker_count(), 1);
+        inserter.close().await.unwrap();
+    }
+
+    /// The insert URL of the inserter's only worker queue.
+    fn only_worker_url(inserter: &BulkInserter<GenericRecord>) -> String {
+        let routing = inserter.routing_state.load();
+        assert_eq!(routing.worker_url_cache.len(), 1, "one worker");
+        routing.worker_url_cache[0].insert_url.to_string()
+    }
+
+    // A worker list the caller supplied is honored as given on the cluster it
+    // was supplied for, whatever the connection's own check finds there, and
+    // adopted from the connection once the connection has moved to another
+    // cluster.
+    #[tokio::test]
+    async fn a_supplied_worker_list_is_kept_until_the_connection_moves() {
+        let a = fake_server::start("127.0.0.169").await;
+        let a_worker = fake_server::start("127.0.0.170").await;
+        let b = fake_server::start("127.0.0.175").await;
+        let b_worker = fake_server::start("127.0.0.176").await;
+        let supplied = fake_server::start("127.0.0.177").await;
+        serve_table(&a, &a_worker);
+        serve_table(&b, &b_worker);
+        let mut options = KineticaOptions::default();
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0)
+            .set_use_snappy(false);
+        let k = Arc::new(
+            Kinetica::new(vec![a.url.to_string(), b.url.to_string()], options)
+                .await
+                .expect("client"),
+        );
+        let mut inserter_options = BulkInserterOptions::new();
+        inserter_options.set_worker_list(Some(WorkerList::with_urls(vec![Some(
+            supplied.url.clone(),
+        )])));
+        let inserter = BulkInserter::<GenericRecord>::with_schema(
+            k.clone(),
+            "t".into(),
+            10,
+            1,
+            Some(inserter_options),
+            record_type().schema_string(),
+        )
+        .await
+        .expect("inserter");
+        assert!(only_worker_url(&inserter).starts_with(supplied.url.as_str()));
+
+        // The connection's own check of A finds A's worker; the supplied list
+        // is kept all the same
+        assert!(k.probe_current_cluster_multi_head().await);
+        inserter
+            .update_worker_queues(true)
+            .await
+            .expect("the rank update");
+        assert!(
+            only_worker_url(&inserter).starts_with(supplied.url.as_str()),
+            "kept on its own cluster"
+        );
+
+        // Once the connection has moved to B, B's list is adopted
+        k.switch_url(&a.url, k.num_cluster_switches())
+            .await
+            .expect("B is usable");
+        inserter
+            .update_worker_queues(true)
+            .await
+            .expect("the rank update");
+        assert!(
+            only_worker_url(&inserter).starts_with(b_worker.url.as_str()),
+            "adopted from the connection on B: {}",
+            only_worker_url(&inserter)
         );
         inserter.close().await.unwrap();
     }

@@ -470,7 +470,7 @@ impl Column {
     /// property: `int...` an integer, `bool...` a boolean, and `long`,
     /// `float`, `double`, `string`, `ulong` or `bytes` themselves. `None` for
     /// a column with no such property; any other element type fails with
-    /// "Unknown array type: <type>".
+    /// "Unknown array type: `<type>`".
     pub fn array_type(&self) -> Result<Option<ColumnType>, KineticaError> {
         for property in self.properties.iter().filter(|p| p.starts_with("array")) {
             let (Some(open), Some(close)) = (property.find('('), property.rfind(')')) else {
@@ -862,7 +862,7 @@ impl Type {
         Self::from_table_response(table_name, &resp)
     }
 
-    /// The type a type ID names, from `/show/types`. Fails with "Type <id>
+    /// The type a type ID names, from `/show/types`. Fails with "Type `<id>`
     /// does not exist." where the server knows none.
     pub async fn from_type(kinetica: &Kinetica, type_id: &str) -> Result<Self, KineticaError> {
         let req = crate::ShowTypesRequest {
@@ -1781,7 +1781,7 @@ impl GenericRecord {
     }
 
     /// Sets the value of the column `name`. A name the type does not have
-    /// fails with "Field '<name>' does not exist."
+    /// fails with "Field '`<name>`' does not exist."
     pub fn set_by_name<V: Into<RecordValue>>(
         &mut self,
         name: &str,
@@ -2159,7 +2159,7 @@ impl GenericRecord {
 
     /// Puts a vector column's floats, little-endian. Fails with "Not a vector
     /// column" for a column without a `vector(N)` property, and with
-    /// "Unmatched vector dimensions: found <n> but expected <N>" for another
+    /// "Unmatched vector dimensions: found `<n>` but expected `<N>`" for another
     /// number of floats.
     pub fn set_vector(&mut self, index: usize, value: &[f32]) -> Result<(), KineticaError> {
         let dims = self.column_at(index)?.vector_dimensions();

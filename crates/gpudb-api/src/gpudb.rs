@@ -149,10 +149,50 @@ impl HaSynchronicityMode {
 }
 
 /// The error of a request that failed on every cluster it could fail over
-/// to: the original failure, described with its kind, then why there is
-/// nowhere left to go.
-pub(crate) fn failover_exhausted(error: &KineticaError, ha_message: &str) -> KineticaError {
-    KineticaError::Connection(format!("{}; {ha_message}", error.cause_description()))
+/// to: the causes met on the clusters tried, the first first, then why there
+/// is nowhere left to go.
+pub(crate) fn failover_exhausted(trip: &RingTrip, ha_message: &str) -> KineticaError {
+    KineticaError::Connection(format!("{}; {ha_message}", trip.causes_met()))
+}
+
+/// The fail-overs one caller operation may make: one trip round the ring,
+/// from where the operation began. A request sent through the connection, a
+/// batch of an insert or a flush, a lookup or one page of one each start a
+/// trip and hand it to every fail-over made on their behalf, so that the
+/// operation tries each cluster at most once, counting the fail-overs other
+/// operations made meanwhile, since the ring was walked either way, and then
+/// reports, with the causes met on the clusters tried, the first first. A
+/// trip started afresh at each round would count nothing: an operation whose
+/// every round began a new trip failed over without end.
+#[derive(Debug, Clone)]
+pub(crate) struct RingTrip {
+    /// The cluster the operation began on; a walk that returns here is spent.
+    origin: Option<Url>,
+    /// The connection's switch count when the operation began.
+    start: usize,
+    /// The causes met on the clusters tried, in the order met.
+    causes: Vec<String>,
+}
+
+impl RingTrip {
+    /// A trip beginning on `origin`, at switch count `start`.
+    pub(crate) fn new(origin: Option<Url>, start: usize) -> Self {
+        Self {
+            origin,
+            start,
+            causes: Vec::new(),
+        }
+    }
+
+    /// Records a cause met on a cluster, after those met before it.
+    pub(crate) fn met(&mut self, cause: String) {
+        self.causes.push(cause);
+    }
+
+    /// The causes met so far, the first first, for a report.
+    pub(crate) fn causes_met(&self) -> String {
+        self.causes.join("; then ")
+    }
 }
 
 /// The headers the client sets itself, which a caller cannot set, change or
@@ -891,6 +931,30 @@ fn url_list(urls: &[Url]) -> String {
 /// so: the worker addresses it advertises do not answer this client, it
 /// advertises none though multi-head is on at the server, or multi-head is
 /// off at the server.
+/// The wait before the next retry of a discovery pass that did not complete:
+/// the lesser of `wanted` (a minute at first, twice the previous wait after)
+/// and the time left before the connection attempt timeout; `None` where no
+/// time is left, when neither a wait nor a retry is made.
+fn next_retry_wait(
+    wanted: std::time::Duration,
+    remaining: std::time::Duration,
+) -> Option<std::time::Duration> {
+    if remaining.is_zero() {
+        return None;
+    }
+    Some(wanted.min(remaining))
+}
+
+/// A wait, for a message: whole minutes where it is one, seconds otherwise.
+fn describe_wait(wait: std::time::Duration) -> String {
+    let seconds = wait.as_secs();
+    if seconds >= 60 && seconds.is_multiple_of(60) {
+        format!("{} minute(s)", seconds / 60)
+    } else {
+        format!("{:.1} second(s)", wait.as_secs_f64())
+    }
+}
+
 fn multi_head_unavailable_reason(has_worker_urls: bool, server_multi_head_enabled: bool) -> String {
     if has_worker_urls {
         "its worker addresses are not reachable from this client".to_string()
@@ -918,14 +982,27 @@ fn multi_head_unavailable_reason(has_worker_urls: bool, server_multi_head_enable
 pub(crate) struct MultiHeadSnapshot {
     worker_rank_urls: Vec<Option<Url>>,
     multi_head_available: bool,
+    /// Whether a probe established this: only a probed list is kept as
+    /// known-good when a later probe cannot read the cluster's properties.
+    /// Discovery makes no probe, so what it records is never probed.
+    probed: bool,
 }
 
 impl MultiHeadSnapshot {
-    pub(crate) fn new(worker_rank_urls: Vec<Option<Url>>, multi_head_available: bool) -> Self {
+    pub(crate) fn new(
+        worker_rank_urls: Vec<Option<Url>>,
+        multi_head_available: bool,
+        probed: bool,
+    ) -> Self {
         Self {
             worker_rank_urls,
             multi_head_available,
+            probed,
         }
+    }
+
+    pub(crate) fn is_probed(&self) -> bool {
+        self.probed
     }
 
     pub(crate) fn worker_rank_urls(&self) -> &[Option<Url>] {
@@ -962,6 +1039,12 @@ pub struct ClusterAddressInfo {
     /// The cluster's HA drained status ("drained", "draining", "not_drained"),
     /// as last reported; see [`ClusterAddressInfo::ha_status`].
     ha_status: Option<String>,
+    /// Whether the cluster's properties could not be read at discovery, or
+    /// its record could not be built from them: the record was made from the
+    /// address alone, the connection does not start on it where a cluster
+    /// whose properties were read is usable, and the probe an arrival owes
+    /// reads them again.
+    properties_unread: bool,
 }
 
 impl ClusterAddressInfo {
@@ -989,12 +1072,15 @@ impl ClusterAddressInfo {
         let mut info = Self {
             active_head_node_url,
             system_properties,
-            multi_head_snapshot: Arc::new(MultiHeadSnapshot::new(worker_rank_urls, true)),
+            // Not probed: discovery vets nothing, and the probe an arrival
+            // owes establishes the list
+            multi_head_snapshot: Arc::new(MultiHeadSnapshot::new(worker_rank_urls, true, false)),
             probe_owed: true,
             host_names,
             host_manager_url,
             is_primary_cluster: false,
             ha_status: None,
+            properties_unread: false,
         };
         // Ensure that all the known ranks' hostnames are also accounted for
         info.update_hostnames_based_on_rank_urls();
@@ -1040,16 +1126,17 @@ impl ClusterAddressInfo {
         let mut info = Self {
             active_head_node_url,
             system_properties: HashMap::new(),
-            // No addresses, and therefore no claim to multi-head: this is the
+            // No addresses, and nothing known about the workers: this is the
             // bare cluster -- down at discovery, its properties unreadable, or
-            // built with auto-discovery off -- so nothing is known about its
-            // workers. The first probe sets the real answer.
-            multi_head_snapshot: Arc::new(MultiHeadSnapshot::new(Vec::new(), false)),
+            // built with auto-discovery off. Absent is not evidence, so it is
+            // not degraded; the first probe sets the real answer.
+            multi_head_snapshot: Arc::new(MultiHeadSnapshot::new(Vec::new(), true, false)),
             probe_owed: true,
             host_names: HashSet::new(),
             host_manager_url,
             is_primary_cluster: false,
             ha_status: None,
+            properties_unread: false,
         };
         // Ensure that all the known ranks' hostnames are also accounted for
         info.update_hostnames_based_on_rank_urls();
@@ -1185,7 +1272,8 @@ impl ClusterAddressInfo {
         // Carries the current verdict onto a new snapshot. The probe sets both
         // halves at once instead, through set_multi_head_snapshot.
         let available = self.is_multi_head_available();
-        self.multi_head_snapshot = Arc::new(MultiHeadSnapshot::new(value, available));
+        let probed = self.multi_head_snapshot.is_probed();
+        self.multi_head_snapshot = Arc::new(MultiHeadSnapshot::new(value, available, probed));
         self
     }
 
@@ -1211,7 +1299,8 @@ impl ClusterAddressInfo {
     /// [`ClusterAddressInfo::is_multi_head_available`].
     pub fn set_multi_head_available(&mut self, value: bool) -> &mut Self {
         let urls = self.worker_rank_urls().to_vec();
-        self.multi_head_snapshot = Arc::new(MultiHeadSnapshot::new(urls, value));
+        let probed = self.multi_head_snapshot.is_probed();
+        self.multi_head_snapshot = Arc::new(MultiHeadSnapshot::new(urls, value, probed));
         self
     }
 
@@ -1219,6 +1308,16 @@ impl ClusterAddressInfo {
     pub fn set_ha_status(&mut self, value: Option<String>) -> &mut Self {
         self.ha_status = value;
         self
+    }
+
+    /// Whether the cluster's properties were not read at discovery; see the
+    /// field.
+    pub(crate) fn is_properties_unread(&self) -> bool {
+        self.properties_unread
+    }
+
+    pub(crate) fn set_properties_unread(&mut self, value: bool) {
+        self.properties_unread = value;
     }
 
     // Private Helper Methods
@@ -1728,6 +1827,12 @@ pub struct Kinetica {
     /// Whether auto-discovery is disabled
     disable_auto_discovery: RwLock<bool>,
 
+    /// Whether discovery did not complete at connect and is owed: the clusters
+    /// were recorded as given, and the next probe of a cluster acquires the
+    /// addresses discovery would have. Not knowing is not evidence, so this is
+    /// no demotion.
+    discovery_owed: RwLock<bool>,
+
     /// Host manager port
     host_manager_port: u16,
 
@@ -1822,16 +1927,15 @@ impl Kinetica {
     /// construction: "Connectivity check for <url> failed: ...".
     async fn check_connectivity(&mut self) -> Result<(), KineticaError> {
         let checked = async {
-            let url = self.url().ok_or_else(|| KineticaError::Connection("No URL available".to_string()))?;
-            if !self.disable_failover
-                && !*self.disable_auto_discovery.read()
-                && !self.is_cluster_usable(&url, false).await
-            {
-                debug!("Initially selected cluster <{url}> is not usable (down or draining); failing over");
-                self.switch_url(&url, self.num_cluster_switches()).await?;
+            // Only the caller's own option exempts the check: a connection
+            // that turned auto-discovery off for itself still makes it
+            if !self.disable_failover && !self.options.disable_auto_discovery {
+                self.choose_cluster_at_connect().await?;
             }
 
-            let url = self.url().ok_or_else(|| KineticaError::Connection("No URL available".to_string()))?;
+            let url = self
+                .url()
+                .ok_or_else(|| KineticaError::Connection("No URL available".to_string()))?;
             let system_properties = self.get_system_properties_at_url(&url).await?;
             parse_server_version(&system_properties)
         }
@@ -1893,6 +1997,62 @@ impl Kinetica {
     /// Whether server certificates go unchecked.
     pub fn bypass_ssl_cert_check(&self) -> bool {
         self.options.bypass_ssl_cert_check
+    }
+
+    /// Chooses the cluster the connection starts on: the first in fail-over
+    /// order that is usable -- reachable, running and not draining, the one
+    /// test fail-over applies -- and whose properties were read at discovery,
+    /// or, where there is none such, the first usable one. A record made
+    /// without its properties is passed over where a complete one is usable,
+    /// and its properties are read again when a fail-over lands on it. Fails
+    /// where no cluster is usable.
+    async fn choose_cluster_at_connect(&self) -> Result<(), KineticaError> {
+        let ring_size = self.ha_ring_size();
+        let mut read_and_usable = None;
+        let mut usable = None;
+        for i in 0..ring_size {
+            let (url, properties_unread) = {
+                let host_addresses = self.host_addresses.read();
+                let indices = self.ha_url_indices.read();
+                let Some(cluster) = indices.get(i).and_then(|slot| host_addresses.get(*slot))
+                else {
+                    continue;
+                };
+                (
+                    cluster.active_head_node_url().clone(),
+                    cluster.is_properties_unread(),
+                )
+            };
+            if !self.is_cluster_usable(&url, false).await {
+                continue;
+            }
+            if !properties_unread {
+                read_and_usable = Some(i);
+                break;
+            }
+            usable.get_or_insert(i);
+        }
+        let Some(chosen) = read_and_usable.or(usable) else {
+            return Err(KineticaError::HaUnavailable(format!(
+                "No cluster is usable at connect (down, draining, or unreachable); the clusters tried: {}",
+                url_list(&self.urls())
+            )));
+        };
+        if chosen == self.curr_cluster_index_pointer() {
+            return Ok(());
+        }
+        debug!(
+            "Initially selected cluster <{:?}> is not usable at connect, or its properties were not read; \
+             starting on cluster #{} instead",
+            self.url(),
+            chosen + 1
+        );
+        self.set_curr_cluster_index_pointer(chosen);
+        self.increment_num_cluster_switches();
+        self.mark_arrival_owes_probe();
+        warn!("Starting on fail-over URL: {:?}", self.url());
+        self.start_failback_poller_if_needed();
+        Ok(())
     }
 
     /// The URL of the primary cluster, if one is identified as primary.
@@ -2020,7 +2180,7 @@ impl Kinetica {
     ///
     /// The head node in use is sent a GET, waiting as long as the request
     /// timeout, and must answer exactly "Kinetica is running!". Any other
-    /// answer fails with "Server returned invalid response: <answer>",
+    /// answer fails with "Server returned invalid response: `<answer>`",
     /// without failing over. Where the head node cannot be reached, or
     /// answers an error status with nothing to read, the connection fails
     /// over and the next cluster is tried. Once every cluster has been
@@ -2030,7 +2190,7 @@ impl Kinetica {
         let mut url = self
             .url()
             .ok_or_else(|| KineticaError::Connection("No URL available".to_string()))?;
-        let original_url = url.clone();
+        let trip = self.start_ring_trip();
         let limit = (self.options.timeout > 0)
             .then(|| std::time::Duration::from_millis(self.options.timeout));
 
@@ -2052,10 +2212,7 @@ impl Kinetica {
                 }
                 Err(e) => e,
             };
-            url = match self
-                .switch_url(&original_url, self.num_cluster_switches())
-                .await
-            {
+            url = match self.switch_url_within_trip(&url, &trip).await {
                 Ok(next) => next,
                 // Every cluster has been tried, and circled back. Failover
                 // switched off fails as such: only the HA failure is replaced.
@@ -2198,6 +2355,7 @@ impl Kinetica {
             did_snappy_compression_size_warning: std::sync::atomic::AtomicBool::new(false),
             disable_failover,
             disable_auto_discovery: RwLock::new(disable_auto_discovery),
+            discovery_owed: RwLock::new(false),
             host_manager_port,
             initial_connection_attempt_timeout_ns,
             ha_failover_order,
@@ -2249,17 +2407,17 @@ impl Kinetica {
     /// does match some of the URLs given, those are used directly, head-node
     /// only. An unauthorized failure is never retried.
     async fn process_urls(&mut self, urls: Vec<Url>) -> Result<(), KineticaError> {
-        // The very first time we sleep, if at all, will be for one minute
-        let mut reattempt_wait_interval = std::time::Duration::from_secs(60);
+        // The first wait, if any, is a minute; each later one twice the last
+        let mut reattempt_wait = std::time::Duration::from_secs(60);
         let start_time = std::time::Instant::now();
+        let timeout = std::time::Duration::from_nanos(self.initial_connection_attempt_timeout_ns);
 
-        let mut keep_trying = true;
-        while keep_trying {
+        loop {
             debug!(
                 "Attempting to parse the user-given URLs: {}",
                 url_list(&urls)
             );
-            match self
+            let failure = match self
                 .process_cluster_information_for_all_urls(urls.clone())
                 .await
             {
@@ -2270,89 +2428,48 @@ impl Kinetica {
                     );
                     return Ok(()); // one successful attempt is all we need
                 }
-                Err(KineticaError::HostnameRegexFailure(message)) => {
-                    let accepted_urls = resolution::urls_accepted_by_hostname_regex(
-                        &urls,
-                        self.hostname_regex.as_ref(),
-                    );
-                    let pattern = self
-                        .hostname_regex
-                        .as_ref()
-                        .map(|r| r.pattern().to_string())
-                        .unwrap_or_default();
-
-                    if accepted_urls.is_empty() {
-                        return Err(KineticaError::Api(format!(
-                            "Could not connect to any working Kinetica server due to hostname regex mismatch \
-                             (given URLs: {}): the pattern <{pattern}> matches no address the server advertises \
-                             and none of the given URLs either; {message}",
-                            url_list(&urls)
-                        )));
-                    }
-
-                    // The regex eliminates every address the server advertises
-                    // but matches a URL given: fall back to degraded mode.
-                    warn!(
-                        "Disabling auto-discovery & multi-head operations for this connection: the hostname \
-                         regex <{pattern}> matches no address the server advertises, but does match {}, which \
-                         will be used directly; {message}",
-                        url_list(&accepted_urls)
-                    );
-                    *self.disable_auto_discovery.get_mut() = true;
-                    return self
-                        .process_cluster_information_for_all_urls(accepted_urls)
-                        .await;
+                Err(e @ KineticaError::Unauthorized(_)) => {
+                    error!("Got Unauthorized while communicating to server, cannot proceed ..");
+                    return Err(e);
                 }
-                Err(e) => {
-                    if let KineticaError::Unauthorized(_) = e {
-                        error!("Got Unauthorized while communicating to server, cannot proceed ..");
-                        return Err(e);
-                    }
+                Err(e) => e,
+            };
+            debug!("Attempt at parsing URLs failed: {failure}");
 
-                    debug!("Attempt at parsing URLs failed: {e}");
+            // A pass made with discovery owed records the URLs as given, so
+            // its failure is final
+            if *self.discovery_owed.get_mut() {
+                return Err(failure);
+            }
 
-                    // If the user does not want us to retry, use the URLs as is
-                    if self.initial_connection_attempt_timeout_ns == 0 {
-                        // Report the demotion; multi-head is being given up
-                        // because discovery failed and no retry was budgeted.
-                        warn!(
-                            "Disabling auto-discovery & multi-head operations for this connection \
-                             (no retry: the initial connection attempt timeout is 0): {e}"
-                        );
-                        *self.disable_auto_discovery.get_mut() = true;
-                    } else {
-                        // The check comes before the sleep, and the sleep is not capped
-                        // at the time left, so the first wait alone is a minute and the
-                        // last can run past the timeout.
-                        keep_trying = start_time.elapsed().as_nanos() as u64
-                            <= self.initial_connection_attempt_timeout_ns;
-                        debug!("Keep trying to parse URLs?: {keep_trying}");
-                        if keep_trying {
-                            let minutes = reattempt_wait_interval.as_secs() / 60;
-                            warn!(
-                                "Attempt at parsing user given URLs {} failed; waiting for {minutes} minute(s) before retrying",
-                                url_list(&urls)
-                            );
-                            debug!("Sleeping for {minutes} minutes before trying again");
-                            tokio::time::sleep(reattempt_wait_interval).await;
-                            // The next time, we will sleep for twice as long
-                            reattempt_wait_interval *= 2;
+            match next_retry_wait(reattempt_wait, timeout.saturating_sub(start_time.elapsed())) {
+                Some(wait) => {
+                    warn!(
+                        "Attempt at parsing user given URLs {} failed; waiting {} before retrying: {failure}",
+                        url_list(&urls),
+                        describe_wait(wait)
+                    );
+                    tokio::time::sleep(wait).await;
+                    reattempt_wait *= 2;
+                }
+                None => {
+                    // Not knowing is not evidence: the clusters are recorded
+                    // as given, discovery is owed, and the next probe of a
+                    // cluster acquires what it would have
+                    warn!(
+                        "Discovery did not complete and is not retried now (the initial connection \
+                         attempt timeout {}); connecting to the given URLs as given, and retrying \
+                         discovery at the next probe: {failure}",
+                        if timeout.is_zero() {
+                            "is 0"
+                        } else {
+                            "has elapsed"
                         }
-                    }
+                    );
+                    *self.discovery_owed.get_mut() = true;
                 }
             }
         }
-
-        // Out of time: carry on with whatever clusters the last attempt
-        // registered, and fail only if there are none.
-        if self.ha_ring_size() == 0 {
-            debug!("No cluster found!");
-            return Err(KineticaError::Api(format!(
-                "Could not connect to any working Kinetica server! Given URLs: {}",
-                url_list(&urls)
-            )));
-        }
-        Ok(())
     }
 
     /// Processes the given URLs, which may name the head node or worker ranks
@@ -2395,6 +2512,10 @@ impl Kinetica {
                     primary_url.host_str().unwrap_or("").to_string();
             }
         }
+
+        // A ring peer's other advertised addresses, by the one queued for it,
+        // to fall back through before the peer is recorded as down
+        let mut peer_alternates: HashMap<String, Vec<Url>> = HashMap::new();
 
         debug!(
             "Consolidated list of {} URLs to process: {}",
@@ -2444,8 +2565,9 @@ impl Kinetica {
                 continue;
             }
 
-            // Skip auto-discovery of cluster information if the user says so
-            if *self.disable_auto_discovery.get_mut() {
+            // Skip auto-discovery of cluster information if the user says so,
+            // or where discovery is owed: the cluster is recorded as given
+            if *self.disable_auto_discovery.get_mut() || *self.discovery_owed.get_mut() {
                 let index = self.host_addresses.write().len();
                 if is_user_given_url {
                     debug!(
@@ -2467,6 +2589,13 @@ impl Kinetica {
             // status; whether it could come up later is not known.
             let (is_running, ha_status) = self.get_system_running_status(&url, false).await?;
             if !is_running {
+                // A ring peer with another advertised address is tried there
+                // before being recorded as down
+                if !is_user_given_url
+                    && Self::queue_next_alternate(&url, &mut url_queue, &mut peer_alternates)
+                {
+                    continue;
+                }
                 let mut cluster_info = ClusterAddressInfo::with_host_manager_port(
                     url.clone(),
                     self.host_manager_port,
@@ -2484,125 +2613,66 @@ impl Kinetica {
                 continue;
             }
 
-            // Get the cluster's system properties; if that fails, skip to the
-            // next URL, registering a server-known one anyway
+            // Get the cluster's system properties. A URL whose properties
+            // cannot be read keeps its place in the ring, recorded without
+            // them; the probe an arrival owes reads them again
             let system_properties = match self.get_system_properties_at_url(&url).await {
                 Ok(properties) => properties,
-                Err(_) => {
-                    if is_user_given_url {
-                        debug!("Skipping failed system properties lookup user-given URL: {url}");
-                    } else {
-                        let cluster_info = ClusterAddressInfo::with_host_manager_port(
-                            url,
-                            self.host_manager_port,
-                        )?;
-                        debug!("Added failed system properties lookup cluster with server-known URL: {cluster_info}");
-                        self.host_addresses.write().push(cluster_info);
+                Err(e) => {
+                    // A ring peer with another advertised address is tried
+                    // there before being recorded without its properties
+                    if !is_user_given_url
+                        && Self::queue_next_alternate(&url, &mut url_queue, &mut peer_alternates)
+                    {
+                        continue;
                     }
+                    self.record_cluster_without_properties(
+                        url,
+                        ha_status,
+                        is_user_given_url,
+                        &mut cluster_indices_of_user_given_urls,
+                        &format!("its system properties could not be read: {}", e.message()),
+                    )?;
                     continue;
                 }
             };
 
-            // This could fail on a hostname regex mismatch
-            let mut cluster_info = self
-                .create_cluster_address_info(&url, system_properties.clone())
-                .await?;
-            cluster_info.set_ha_status(ha_status.clone());
-
-            // For a user-given URL, verify connectivity to its cluster at that
-            // cluster's own head rank address
-            if is_user_given_url {
-                let cluster_head_node_url = cluster_info.active_head_node_url().clone();
-
-                if url != cluster_head_node_url {
-                    // Try every server-advertised address for the head rank; if
-                    // none answers, use the given URL head-node-only.
-                    let server_is_local =
-                        resolution::is_local_address(url.host_str().unwrap_or("")).await;
-                    let reachable = self
-                        .resolve_reachable_head_node_url(
-                            &system_properties,
-                            &cluster_head_node_url,
-                            server_is_local,
-                        )
-                        .await;
-                    let host_manager_url = self.build_host_manager_url(
-                        &url,
-                        resolution::is_httpd_enabled(&system_properties),
-                        &system_properties,
-                    )?;
-
-                    if let Some(reachable_head_node_url) = reachable {
-                        // A head rank answered, so the cluster's advertised
-                        // address space is reachable and multi-head is viable.
-                        // That is all the probe establishes: it does not establish
-                        // that what answered is this cluster. A server advertising
-                        // an address that resolves elsewhere from here (loopback, a
-                        // container bridge present on every host, a name that
-                        // exists in two namespaces) sends the probe to a different
-                        // Kinetica, which answers exactly as the right one would.
-                        //
-                        // So the connection stays on the address the caller gave.
-                        // It is the only one with an authority behind it: the
-                        // caller asserted it, and the cluster's own properties
-                        // arrived through it. Every other candidate is the server's
-                        // self-report, which is the thing in question.
-                        if reachable_head_node_url != cluster_head_node_url {
-                            debug!(
-                                "Head rank did not answer at its preferred address <{cluster_head_node_url}> but did \
-                                 at <{reachable_head_node_url}>; multi-head stays enabled and the connection continues \
-                                 through the user-given URL <{url}>"
-                            );
-                        }
-
-                        cluster_info.set_active_head_node_url(url.clone());
-                        cluster_info.set_host_manager_url(host_manager_url);
-
-                        debug!(
-                            "Verified connectivity with user-given URL {url} at server-known URL {}; adding index {} \
-                             to user-given processed cluster list",
-                            cluster_info.active_head_node_url(),
-                            self.host_addresses.write().len()
-                        );
-                    } else {
-                        // Recorded, not announced, until a connection is
-                        // attempted to this cluster.
-                        debug!(
-                            "Multi-head operations unavailable for the cluster reached via <{url}>: reachable with \
-                             the user-given URL but not with its server-known URL <{cluster_head_node_url}>"
-                        );
-
-                        // Demote only multi-head. The record is still this
-                        // cluster's own, built from its properties: it keeps
-                        // every address advertised for the head rank, those
-                        // that did not answer included, so that a ring naming
-                        // the cluster by any of them finds this record rather
-                        // than adding another. Its ring peers are queued below,
-                        // as for any cluster. Only the head moves, to the URL
-                        // that works, and the cluster is left with no worker
-                        // URLs and no multi-head.
-                        let mut host_names = cluster_info.host_names().clone();
-                        if let Some(host) = url.host_str() {
-                            host_names.insert(host.to_string());
-                        }
-                        cluster_info.set_active_head_node_url(url.clone());
-                        cluster_info.set_host_manager_url(host_manager_url);
-                        cluster_info.set_host_names(host_names);
-                        cluster_info.set_multi_head_snapshot(Arc::new(MultiHeadSnapshot::new(
-                            Vec::new(),
-                            false,
-                        )));
+            // Build this cluster's record and queue its ring peers. A record
+            // that cannot be built costs this URL its properties, not its
+            // place in the ring
+            let mut cluster_info =
+                match self.create_cluster_address_info(&url, system_properties.clone()) {
+                    Ok(cluster_info) => cluster_info,
+                    Err(e) => {
+                        self.record_cluster_without_properties(
+                            url,
+                            ha_status,
+                            is_user_given_url,
+                            &mut cluster_indices_of_user_given_urls,
+                            &format!("its cluster record could not be built: {}", e.message()),
+                        )?;
+                        continue;
                     }
-                }
-
+                };
+            cluster_info.set_ha_status(ha_status);
+            if is_user_given_url {
                 cluster_indices_of_user_given_urls.push(self.host_addresses.write().len());
             }
 
             debug!("Added URL {url} -> cluster {cluster_info}");
             self.host_addresses.write().push(cluster_info);
 
-            // This could fail on a hostname regex mismatch
-            self.queue_ha_ring_head_nodes(&system_properties, &mut url_queue)?;
+            // A ring that cannot be read costs the peers, not this cluster
+            if let Err(e) = self.queue_ha_ring_head_nodes(
+                &system_properties,
+                &mut url_queue,
+                &mut peer_alternates,
+            ) {
+                warn!(
+                    "Could not read the HA ring head nodes advertised by {url}: {}",
+                    e.message()
+                );
+            }
         }
 
         // Check that we have got at least one working URL
@@ -2612,6 +2682,25 @@ impl Kinetica {
                 "Could not connect to any working Kinetica server, given URLs: {}",
                 url_list(&urls)
             )));
+        }
+
+        // A pass that read no user-given URL's properties is a discovery that
+        // did not complete: the caller retries it while the connection attempt
+        // timeout allows, and then records discovery as owed and records the
+        // URLs as given. A pass made with discovery owed, or with
+        // auto-discovery off, reads none by design.
+        if !*self.disable_auto_discovery.get_mut() && !*self.discovery_owed.get_mut() {
+            let host_addresses = self.host_addresses.read();
+            let any_read = cluster_indices_of_user_given_urls
+                .iter()
+                .filter_map(|index| host_addresses.get(*index))
+                .any(|cluster| !cluster.system_properties().is_empty());
+            if !any_read {
+                return Err(KineticaError::Connection(format!(
+                    "No user-given URL's properties could be read; the clusters recorded: {}",
+                    url_list(&self.urls())
+                )));
+            }
         }
 
         // Set the primary cluster and head node
@@ -2677,58 +2766,120 @@ impl Kinetica {
         // Order the clusters for failover, the primary first
         self.randomize_urls();
 
-        // Announce a degraded connection exactly once, and only for the cluster
-        // we are actually going to talk to; a failover onto one is announced
-        // when it happens. The reprocessing after auto-discovery is disabled
-        // builds every cluster bare, which this check stays silent on, so it
-        // does not double up with what process_urls() reports. A user who
-        // disabled auto-discovery chose the head node, and is not told that
-        // the cluster's workers are unreachable.
-        if let Some(active_cluster) = self.cluster_info() {
-            if !*self.disable_auto_discovery.read()
-                && !active_cluster.is_probe_owed()
-                && !active_cluster.is_multi_head_available()
-            {
-                warn!(
-                    "Multi-head operations unavailable for the cluster being connected to <{}>: \
-                     its worker addresses are not reachable from this client. \
-                     Operations will use the head node only.",
-                    active_cluster.active_head_node_url()
-                );
-            }
-        }
+        Ok(())
+    }
 
+    /// Records a cluster from its address alone, where its properties could
+    /// not be read or its record could not be built from them, for `reason`:
+    /// the URL keeps its place in the ring, carrying the state the status
+    /// check returned; the connection does not start on it where a cluster
+    /// whose properties were read is usable; and the probe an arrival owes
+    /// reads the properties again.
+    fn record_cluster_without_properties(
+        &self,
+        url: Url,
+        ha_status: Option<String>,
+        is_user_given_url: bool,
+        cluster_indices_of_user_given_urls: &mut Vec<usize>,
+        reason: &str,
+    ) -> Result<(), KineticaError> {
+        let mut cluster_info =
+            ClusterAddressInfo::with_host_manager_port(url.clone(), self.host_manager_port)?;
+        cluster_info.set_ha_status(ha_status);
+        cluster_info.set_properties_unread(true);
+        let primary_hostname = self.primary_url_hostname.read().clone();
+        if !primary_hostname.is_empty() && cluster_info.does_cluster_contain_node(&primary_hostname)
+        {
+            cluster_info.set_primary_cluster(true);
+        }
+        let mut host_addresses = self.host_addresses.write();
+        if is_user_given_url {
+            cluster_indices_of_user_given_urls.push(host_addresses.len());
+        }
+        host_addresses.push(cluster_info);
+        warn!(
+            "Recorded the cluster at {} URL {url} without its properties; the connection will not start on \
+             it, and its properties are read again when a fail-over lands on it: {reason}",
+            if is_user_given_url {
+                "user-given"
+            } else {
+                "server-known"
+            }
+        );
         Ok(())
     }
 
     /// Appends the HA ring head nodes from the given system properties map
-    /// to the given queue.
+    /// to the given queue: the first address of each peer not yet known, with
+    /// the rest kept in `peer_alternates` to fall back through should that one
+    /// not answer. A peer is known by any of its addresses, as a cluster's
+    /// record carries every address advertised for it, except an address the
+    /// ring advertises under more than one peer, which identifies none of
+    /// them.
     ///
-    /// Fails on a URL that does not match the hostname regex.
+    /// Fails where the ring list cannot be read.
     fn queue_ha_ring_head_nodes(
         &self,
         system_properties: &HashMap<String, String>,
         url_queue: &mut VecDeque<Url>,
+        peer_alternates: &mut HashMap<String, Vec<Url>>,
     ) -> Result<(), KineticaError> {
-        let ha_ring_head_node_urls =
-            resolution::ha_ring_head_node_urls(system_properties, self.hostname_regex.as_ref())?;
-        debug!(
-            "Got HA ring head node URLs: {}",
-            url_list(&ha_ring_head_node_urls)
-        );
-        for ha_url in ha_ring_head_node_urls {
-            let known = Self::index_of_cluster_containing_node(
-                &self.host_addresses.read(),
-                ha_url.host_str().unwrap_or(""),
-            );
-            if known.is_some() {
-                debug!("HA ring head node URL {ha_url} found in known clusters; skipping");
-            } else if !url_queue.contains(&ha_url) {
-                debug!("HA ring head node URL {ha_url} not found in known clusters; adding to queue to process");
-                url_queue.push_back(ha_url);
+        let peers = resolution::ha_ring_head_node_candidates(
+            system_properties,
+            self.hostname_regex.as_ref(),
+        )?;
+        debug!("Got HA ring head node URLs: {peers:?}");
+        let shared = resolution::hosts_shared_by_ring_peers(&peers);
+        for peer in peers {
+            let known = {
+                let host_addresses = self.host_addresses.read();
+                peer.iter()
+                    .filter_map(|ha_url| ha_url.host_str())
+                    .filter(|host| !shared.contains(*host))
+                    .any(|host| {
+                        Self::index_of_cluster_containing_node(&host_addresses, host).is_some()
+                    })
+            };
+            if known {
+                debug!("HA ring head node URLs {peer:?} found in known clusters; skipping");
+                continue;
+            }
+            let mut addresses = peer.into_iter();
+            let Some(first) = addresses.next() else {
+                continue;
+            };
+            if !url_queue.contains(&first) {
+                let rest: Vec<Url> = addresses.collect();
+                debug!(
+                    "HA ring head node URL {first} not found in known clusters; adding to queue to process \
+                     (alternates: {rest:?})"
+                );
+                url_queue.push_back(first.clone());
+                peer_alternates.insert(first.to_string(), rest);
             }
         }
         Ok(())
+    }
+
+    /// Queues the next of a ring peer's advertised addresses after `tried`
+    /// did not answer, so that the peer is recorded as down only once none of
+    /// them did. Returns whether another address was queued.
+    fn queue_next_alternate(
+        tried: &Url,
+        url_queue: &mut VecDeque<Url>,
+        peer_alternates: &mut HashMap<String, Vec<Url>>,
+    ) -> bool {
+        let Some(mut rest) = peer_alternates.remove(tried.as_str()) else {
+            return false;
+        };
+        if rest.is_empty() {
+            return false;
+        }
+        let next = rest.remove(0);
+        debug!("Ring peer did not answer at {tried}; trying it at {next}");
+        peer_alternates.insert(next.to_string(), rest);
+        url_queue.push_back(next);
+        true
     }
 
     /// Finds the index of the cluster containing the given hostname.
@@ -2953,67 +3104,34 @@ impl Kinetica {
         Ok(decoded)
     }
 
-    /// The host manager address for the host a connection is addressed by.
+    /// The host manager address for the host a connection is addressed by,
+    /// assembled from the head node's URL rather than discovered: the address
+    /// the deployment publishes for a host's host manager is configured
+    /// independently and can name a different host, while the one assembled
+    /// here reaches the host manager beside the head node the connection
+    /// already reaches.
     ///
-    /// Prefers what the deployment publishes,
-    /// `conf.host<i>_host_manager_public_url` for the host `head_node_url`
-    /// names. The two derived forms are not interchangeable: under httpd every
-    /// host proxies the host-manager path to the *head* node's host manager,
-    /// while the direct port reaches whichever host was addressed, and some
-    /// host-manager endpoints are head-only. Deriving therefore picks a host
-    /// manager rather than an address form, which the operator's published
-    /// address settles.
-    ///
-    /// Failing that, behind httpd the head node's protocol, host and **port**
-    /// are kept and only the path's last segment is replaced (see
+    /// Behind httpd the head node's protocol, host and **port** are kept and
+    /// only the path's last segment is replaced (see
     /// [`resolution::host_manager_path_for`]). Httpd takes two signals: the
     /// server reporting it, and this URL carrying a path — a caller on a
     /// cluster with httpd may still be connected straight to the database
-    /// port. Otherwise the host manager port is used with no path: the
-    /// server's `conf.hm_http_port` where the caller left the port at its
-    /// default, since deployments are found on other ports, and the caller's
-    /// port where they chose one.
+    /// port. Otherwise the configured host manager port is used with no path.
     fn build_host_manager_url(
         &self,
         head_node_url: &Url,
         is_httpd_enabled: bool,
-        system_properties: &HashMap<String, String>,
     ) -> Result<Url, KineticaError> {
-        if let Some(published) =
-            resolution::published_host_manager_url(system_properties, head_node_url)
-        {
-            debug!("Using the published host manager URL: {published}");
-            return Ok(published);
-        }
-
         let mut host_manager_url = head_node_url.clone();
         // A lone `/` is no path
         if is_httpd_enabled && head_node_url.path() != "/" {
             host_manager_url.set_path(&resolution::host_manager_path_for(head_node_url));
         } else {
-            let port = if self.host_manager_port == DEFAULT_HOST_MANAGER_PORT {
-                resolution::published_host_manager_port(
-                    system_properties,
-                    i32::from(self.host_manager_port),
-                )
-            } else {
-                i32::from(self.host_manager_port)
-            };
-            // -1 is the scheme's default port, and anything below it is
-            // refused. A port above 65535, which a URL here cannot hold, is
-            // refused too.
-            let port = match port {
-                -1 => None,
-                0..=65535 => Some(port as u16),
-                _ => {
-                    return Err(KineticaError::Api(format!(
-                        "Error creating the host manager URL: port {port} is out of range"
-                    )));
-                }
-            };
-            host_manager_url.set_port(port).map_err(|_| {
-                KineticaError::Api("Error creating the host manager URL".to_string())
-            })?;
+            host_manager_url
+                .set_port(Some(self.host_manager_port))
+                .map_err(|_| {
+                    KineticaError::Api("Error creating the host manager URL".to_string())
+                })?;
             host_manager_url.set_path("");
         }
         host_manager_url.set_query(None);
@@ -3029,7 +3147,12 @@ impl Kinetica {
     /// Where the server `url` reaches is on another machine, an advertised
     /// rank address naming this machine withdraws the whole rank list (see
     /// [`resolution::rank_urls_if_all_credible`]), and the head becomes `url`.
-    async fn create_cluster_address_info(
+    /// Builds a cluster's record from the properties read through `url`,
+    /// which carries the connection to it: the address the caller gave, or
+    /// the one the ring named the cluster by. The record holds no rank list
+    /// and nothing is probed here: the probe an arrival owes vets the
+    /// addresses and builds the list, and discovery vets nothing.
+    fn create_cluster_address_info(
         &self,
         url: &Url,
         system_properties: HashMap<String, String>,
@@ -3038,51 +3161,23 @@ impl Kinetica {
 
         let is_httpd_enabled = resolution::is_httpd_enabled(&system_properties);
 
-        // Whether the server the caller reached is on this machine. Decided
-        // from the caller's address, not from the advertised ones: addressing
-        // one's own machine by a routable address is an ordinary choice, so
-        // the caller writing a non-loopback URL says nothing on its own.
-        let server_is_local = resolution::is_local_address(url.host_str().unwrap_or("")).await;
+        // Every host the cluster advertises -- the ones a probe may later pass
+        // over, and the ones the hostname regex rejects, included -- plus the
+        // one it was reached at, so that a ring naming the cluster by any of
+        // them finds this record rather than adding another
+        let mut host_names =
+            resolution::host_names_from_system_properties(&system_properties, None)?;
+        host_names.extend(resolution::advertised_hosts(&system_properties));
+        if let Some(host) = url.host_str() {
+            host_names.insert(host.to_string());
+        }
 
-        // The rank URLs, head first. All or nothing: the list is rank-indexed
-        // and an empty slot already means "rank removed", so one entry cannot
-        // be marked unusable without shifting the rest. The rank-0 slot is
-        // removed whatever it holds, so that the remaining worker URLs stay
-        // aligned with the rank numbering.
-        let mut rank_urls = resolution::rank_urls_if_all_credible(
-            resolution::extract_rank_urls(&system_properties, self.hostname_regex.as_ref())?,
-            server_is_local,
-            "rank address",
-        )
-        .await;
-        let active_head_node_url = if !rank_urls.is_empty() {
-            debug!(
-                "Assigning head rank URL {:?} from server-known rank URLs: {rank_urls:?}",
-                rank_urls[0]
-            );
-            // Rank 0 cannot be removed from a cluster, but do not hand out a
-            // missing head URL should the server ever report a blank slot.
-            rank_urls.remove(0).unwrap_or_else(|| url.clone())
-        } else {
-            debug!("Assigning head rank URL to the user-given one {url}, as no server-known worker rank URLs found");
-            url.clone()
-        };
-
-        let host_names = resolution::host_names_from_system_properties(
-            &system_properties,
-            self.hostname_regex.as_ref(),
-        )?;
-
-        let host_manager_url = self.build_host_manager_url(
-            &active_head_node_url,
-            is_httpd_enabled,
-            &system_properties,
-        )?;
+        let host_manager_url = self.build_host_manager_url(url, is_httpd_enabled)?;
 
         let mut cluster_info = ClusterAddressInfo::new(
-            active_head_node_url,
+            url.clone(),
             system_properties,
-            rank_urls,
+            Vec::new(),
             host_names,
             host_manager_url,
         );
@@ -3254,32 +3349,50 @@ impl Kinetica {
             return false;
         };
 
-        // Auto-discovery off is a connection-wide choice -- the user's, or
-        // this connection's own on finding it could not discover -- that
-        // multi-head is not used anywhere on the ring. The cluster record then
-        // holds no rank addresses, and acquiring some here would turn
-        // multi-head on against that choice; the probe is owed nothing beyond
-        // that answer.
+        // Auto-discovery off is the caller's choice that multi-head is not
+        // used anywhere on the ring; it answers before any probe, and the
+        // record says so.
         if *self.disable_auto_discovery.read() {
             if let Some(cluster) = self.host_addresses.write().get_mut(slot) {
+                cluster.set_multi_head_snapshot(Arc::new(MultiHeadSnapshot::new(
+                    Vec::new(),
+                    false,
+                    true,
+                )));
                 cluster.set_probe_owed(false);
             }
             return false;
         }
 
         // Take what the probe needs out from under the lock; everything below
-        // awaits, and the lock must not be held across an await point.
+        // awaits, and the lock must not be held across an await point. A list
+        // a probe established is kept across a failed read; one no probe
+        // established was never known good.
         let (was_available, head_node_url, held_worker_urls) = {
             let host_addresses = self.host_addresses.read();
             let Some(cluster) = host_addresses.get(slot) else {
                 return false;
             };
+            let held = cluster.multi_head_snapshot();
             (
                 cluster.is_multi_head_available(),
                 cluster.active_head_node_url().clone(),
-                cluster.worker_rank_urls().to_vec(),
+                if held.is_probed() {
+                    held.worker_rank_urls().to_vec()
+                } else {
+                    Vec::new()
+                },
             )
         };
+
+        // What the probe found wanting -- the rank and the addresses tried --
+        // so that the warning can be acted on
+        let mut failures: Vec<String> = Vec::new();
+        let pattern = self
+            .hostname_regex
+            .as_ref()
+            .map(|r| r.pattern().to_string())
+            .unwrap_or_default();
 
         // Resolution draws on four properties, ordered so that addresses an
         // operator configured are tried before ones the server discovered for
@@ -3287,30 +3400,76 @@ impl Kinetica {
         // address advertised for it has failed.
         let probed = async {
             let properties = self.get_system_properties_at_url(&head_node_url).await?;
+            // A visit completes what discovery left undone: the record's
+            // properties and hosts are the ones just read
+            self.complete_owed_discovery(slot, &properties);
             let server_multi_head_enabled = resolution::is_multi_head_enabled(&properties);
+            let server_is_local =
+                resolution::is_local_address(head_node_url.host_str().unwrap_or("")).await;
+            let candidates = resolution::extract_rank_candidate_urls(&properties);
             let retained = resolution::retain_matching_rank_candidate_urls(
-                &resolution::extract_rank_candidate_urls(&properties),
+                &candidates,
                 self.hostname_regex.as_ref(),
             )?;
             let rank_host = resolution::extract_rank_host_mapping(&properties, retained.len());
-            // A server on this machine is told apart from a second instance
-            // on another port by its own report
-            let reference =
-                if resolution::is_local_address(head_node_url.host_str().unwrap_or("")).await {
-                    Some(resolution::cluster_identity_signature(&properties))
-                } else {
-                    None
-                };
-            Ok::<_, KineticaError>((
-                server_multi_head_enabled,
+
+            // The head rank's server-known address first. Every rank's address
+            // comes from the same space as the head rank's, so one silence
+            // there settles them all at the cost of one probe; a cluster
+            // reached through a proxy or an alias stays head-node-only until
+            // that address answers, and recovers at the probe that finds it
+            // answering.
+            let head_answered = self
+                .resolve_reachable_head_node_url(&properties, &head_node_url, server_is_local)
+                .await;
+            let (available, selected) = if head_answered.is_none() {
+                let head_candidates: Vec<&str> = retained
+                    .first()
+                    .and_then(|slot| slot.as_deref())
+                    .map(|urls| urls.iter().map(Url::as_str).collect())
+                    .unwrap_or_default();
+                failures.push(format!(
+                    "the head rank answered on none of its advertised addresses {head_candidates:?}; \
+                     the connection continues through <{head_node_url}>"
+                ));
+                (false, Vec::new())
+            } else {
+                // A rank the hostname regex left without an address, and one
+                // advertising nothing usable, are named before the ranks that
+                // have addresses are probed
+                for (rank, (all, kept)) in candidates.iter().zip(&retained).enumerate().skip(1) {
+                    let Some(kept) = kept else {
+                        continue;
+                    };
+                    if !kept.is_empty() {
+                        continue;
+                    }
+                    match all {
+                        Some(all) if !all.is_empty() => failures.push(format!(
+                            "{}: the hostname regex <{pattern}> matches none of {:?}",
+                            resolution::rank_label(rank),
+                            all.iter().map(Url::as_str).collect::<Vec<_>>()
+                        )),
+                        _ => failures.push(format!(
+                            "{} advertises no usable address",
+                            resolution::rank_label(rank)
+                        )),
+                    }
+                }
+                // A server on this machine is told apart from a second
+                // instance on another port by its own report
+                let reference =
+                    server_is_local.then(|| resolution::cluster_identity_signature(&properties));
                 self.probe_rank_candidate_urls(
                     &retained,
                     &rank_host,
                     &head_node_url,
                     reference.as_deref(),
+                    &mut failures,
                 )
-                .await,
-            ))
+                .await
+            };
+            Ok::<_, KineticaError>((server_multi_head_enabled, (available, selected)))
         }
         .await;
 
@@ -3318,9 +3477,16 @@ impl Kinetica {
         // when it is found unavailable; assumed where the properties could not
         // be read
         let (worker_urls, mut available, probe_decided, server_multi_head_enabled) = match probed {
-            Ok((enabled, (available, selected))) => (selected, available, true, enabled),
+            Ok((enabled, (available, selected))) => {
+                // The probe acquired what discovery would have
+                *self.discovery_owed.write() = false;
+                (selected, available, true, enabled)
+            }
             Err(e) => {
                 debug!("Could not refresh worker addresses for cluster <{head_node_url}>: {e}");
+                if held_worker_urls.is_empty() {
+                    failures.push(format!("its properties could not be read: {}", e.message()));
+                }
                 (held_worker_urls, false, false, true)
             }
         };
@@ -3352,6 +3518,7 @@ impl Kinetica {
                 cluster.set_multi_head_snapshot(Arc::new(MultiHeadSnapshot::new(
                     worker_urls,
                     available,
+                    probe_decided,
                 )));
                 cluster.set_probe_owed(false);
             }
@@ -3361,14 +3528,38 @@ impl Kinetica {
         // is reported when the switch onto it happens; warning again here would
         // double up on every failover onto it.
         if was_available && !available {
+            let found = if failures.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", failures.join("; "))
+            };
             warn!(
-                "Multi-head operations are not available on cluster <{head_node_url}>: {}.  \
+                "Multi-head operations are not available on cluster <{head_node_url}>: {}{found}.  \
                  Operations will use the head node only.",
                 multi_head_unavailable_reason(!worker_urls_empty, server_multi_head_enabled)
             );
         }
 
         available
+    }
+
+    /// Completes a cluster's record from the properties a visit has just read:
+    /// a record made at discovery without them, or with ones since
+    /// superseded, now carries these and every host they advertise.
+    fn complete_owed_discovery(&self, slot: usize, properties: &HashMap<String, String>) {
+        let mut host_addresses = self.host_addresses.write();
+        let Some(cluster) = host_addresses.get_mut(slot) else {
+            return;
+        };
+        let mut hosts = cluster.host_names().clone();
+        match resolution::host_names_from_system_properties(properties, None) {
+            Ok(names) => hosts.extend(names),
+            Err(e) => debug!("Could not read the cluster's host names: {e}"),
+        }
+        hosts.extend(resolution::advertised_hosts(properties));
+        cluster.set_host_names(hosts);
+        cluster.set_system_properties(properties.clone());
+        cluster.set_properties_unread(false);
     }
 
     /// Probes each rank's candidate URLs and records the one that answered.
@@ -3388,13 +3579,16 @@ impl Kinetica {
     ///
     /// `reference_signature` is the identity signature of the cluster being
     /// probed, or `None` to accept any address that answers; it is passed
-    /// through to each rank's search.
+    /// through to each rank's search. A rank that answers on none of its
+    /// addresses is added to `failures`, with the addresses tried, so that
+    /// the warning can be acted on.
     async fn probe_rank_candidate_urls(
         &self,
         candidate_urls: &resolution::RankCandidates,
         rank_host: &[Option<usize>],
         head_node_url: &Url,
         reference_signature: Option<&str>,
+        failures: &mut Vec<String>,
     ) -> (bool, Vec<Option<Url>>) {
         // Keyed by the full address text
         let mut answered_by_address: HashMap<String, bool> = HashMap::new();
@@ -3404,10 +3598,15 @@ impl Kinetica {
         // An address naming more than one host cannot stand for any of them
         let non_identifying = resolution::non_identifying_hosts(candidate_urls, rank_host);
 
+        // The seed is kept only where it names one of that host's candidates:
+        // one that matches none -- a proxy or an alias the caller connected
+        // by -- would keep the first answering candidate from being adopted
         if let (Some(Some(head_host)), Some(head_name)) =
             (rank_host.first(), head_node_url.host_str())
         {
-            if !non_identifying.contains(head_name) {
+            if !non_identifying.contains(head_name)
+                && resolution::host_has_candidate(candidate_urls, rank_host, *head_host, head_name)
+            {
                 preferred_host_by_host.insert(*head_host, head_name.to_string());
             }
         }
@@ -3421,6 +3620,18 @@ impl Kinetica {
                 selected.push(None); // slot kept for a removed rank
                 continue;
             };
+            if candidates.is_empty() {
+                // Nothing usable advertised for a live rank: multi-head is
+                // unavailable for the cluster, which is reached through its
+                // head node
+                debug!(
+                    "{} advertises no usable address",
+                    resolution::rank_label(rank)
+                );
+                selected.push(None);
+                all_reachable = false;
+                continue;
+            }
 
             let host = rank_host.get(rank).copied().flatten();
             let preferred_host = host.and_then(|h| preferred_host_by_host.get(&h).cloned());
@@ -3442,10 +3653,10 @@ impl Kinetica {
                 // Keep the first so the published addresses still describe what
                 // would be used, and report the addresses tried.
                 let tried: Vec<&str> = candidates.iter().map(Url::as_str).collect();
-                debug!(
+                failures.push(format!(
                     "{} answered on none of {tried:?}",
                     resolution::rank_label(rank)
-                );
+                ));
                 selected.push(candidates.first().cloned());
                 all_reachable = false;
                 continue;
@@ -3651,15 +3862,17 @@ impl Kinetica {
 
         // The identity comparison is spent only where the locality filter
         // abstains: where the server is elsewhere, an address naming this
-        // machine has already been removed.
+        // machine has already been removed. The address the properties were
+        // read through is this cluster by definition, so it is not compared.
         let reference =
             server_is_local.then(|| resolution::cluster_identity_signature(system_properties));
+        let mut same_cluster = HashMap::from([(selected.to_string(), false)]);
         self.get_running_rank_url(
             &candidates,
             None,
             "Head rank",
             reference.as_deref(),
-            &mut HashMap::new(),
+            &mut same_cluster,
         )
         .await
     }
@@ -3840,8 +4053,8 @@ impl Kinetica {
 
     /// Checks if Kinetica is running at the given URL.
     ///
-    /// Uses a quick ping, bounded by [`FAST_CONNECTION_TIMEOUT`], to verify
-    /// server availability.
+    /// Uses a quick ping, allowed two seconds to connect and two to answer,
+    /// to verify server availability.
     pub async fn is_kinetica_running(&self, url: &Url) -> bool {
         is_kinetica_running_at(&self.hyper_client, &self.headers, url).await
     }
@@ -3876,6 +4089,7 @@ impl Kinetica {
             bypass_ssl_cert_check: self.options.bypass_ssl_cert_check,
             trust_store_file_path: self.options.trust_store_file_path.clone(),
             trust_store_password: self.options.trust_store_password.clone(),
+            http_headers: self.http_headers(),
         };
         *poller = Some(crate::failback::FailbackPoller::start(
             primary,
@@ -3891,14 +4105,20 @@ impl Kinetica {
         ));
     }
 
-    /// Switches to the next available cluster URL for HA failover.
+    /// Starts a ring trip for an operation beginning now, on the current
+    /// cluster; see [`RingTrip`].
+    pub(crate) fn start_ring_trip(&self) -> RingTrip {
+        RingTrip::new(self.url(), self.num_cluster_switches())
+    }
+
+    /// Switches to the next available cluster URL for HA failover, as a
+    /// fail-over made on the caller's own behalf: `old_url` is both where its
+    /// request failed and where the operation began.
     ///
-    /// This method:
-    /// - Checks if failover is disabled
-    /// - Checks if only one cluster exists (no failover possible)
-    /// - Checks if another thread has already switched
-    /// - Selects the next available cluster
-    /// - Skips clusters that aren't running
+    /// The fail-overs made since the switch count given, by this caller or
+    /// any other, are counted against the ring: once they reach one fewer
+    /// than the ring has clusters, every cluster has been tried, and the
+    /// switch is refused rather than made to a cluster already tried.
     ///
     /// # Arguments
     ///
@@ -3913,10 +4133,48 @@ impl Kinetica {
         old_url: &Url,
         old_num_cluster_switches: usize,
     ) -> Result<Url, KineticaError> {
+        let trip = RingTrip::new(Some(old_url.clone()), old_num_cluster_switches);
+        self.switch_url_within_trip(old_url, &trip).await
+    }
+
+    /// Switches the cluster for an operation whose request failed on
+    /// `failed_url`, within the operation's [`RingTrip`].
+    ///
+    /// Refuses once the trip is spent: the fail-overs since it began, this
+    /// operation's and others', reach one fewer than the ring has clusters,
+    /// so every cluster has been tried; or once the walk returns to the
+    /// cluster the trip began on. On either, the ring walk is reset to the
+    /// primary and the refusal returned, so a walk which gave up does not
+    /// leave the pointer parked where it stopped. The ring order itself is
+    /// not disturbed: it is established at construction.
+    ///
+    /// This method:
+    /// - Checks if failover is disabled
+    /// - Checks if only one cluster exists (no failover possible)
+    /// - Checks if another thread has already switched
+    /// - Selects the next available cluster
+    /// - Skips clusters that aren't running
+    ///
+    /// # Arguments
+    ///
+    /// * `failed_url` - The URL the operation's request just failed on; a
+    ///   connection found elsewhere was moved by another task, and is adopted
+    ///   once found usable
+    /// * `trip` - The operation's trip: where it began and the switch count
+    ///   then, against which the fail-overs since are counted
+    ///
+    /// # Returns
+    ///
+    /// The new URL to use, or an error if failover is not possible.
+    pub(crate) async fn switch_url_within_trip(
+        &self,
+        failed_url: &Url,
+        trip: &RingTrip,
+    ) -> Result<Url, KineticaError> {
         debug!(
-            "Attempting to switch URLs, from: {:?}; originally failing URL: {}",
+            "Attempting to switch URLs, from: {:?}; failing URL: {failed_url}; the operation began on {:?}",
             self.url(),
-            old_url
+            trip.origin
         );
 
         if self.disable_failover {
@@ -3940,24 +4198,30 @@ impl Kinetica {
             ));
         }
 
-        // Get how many more times other threads have switched clusters
-        // since the caller called this function.
+        // How many times the connection has switched clusters since the
+        // operation's trip began, on its behalf or any other task's.
         //
-        // count = 0             -> the calling thread is the first to get here; switch to the next cluster
-        // 0 < count < ring size -> another thread is either in the process of switching or has switched
-        // count >= ring size    -> another thread has already tried all failover clusters; throw exception
-        let count_switches_since_invocation = self
-            .num_cluster_switches()
-            .saturating_sub(old_num_cluster_switches);
+        // count = 0                 -> the calling task is the first to get
+        //                              here; switch to the next cluster
+        // 0 < count < ring size - 1 -> another task is either in the process
+        //                              of switching or has switched to a
+        //                              working one; adopt the current one
+        // count >= ring size - 1    -> every cluster has been tried on the
+        //                              operation's behalf; refuse, rather than
+        //                              fail over to a cluster the trip has tried
+        let count_switches_since_invocation =
+            self.num_cluster_switches().saturating_sub(trip.start);
 
         debug!(
             "Cluster fail-over attempts across all threads vs. total clusters in ring: {count_switches_since_invocation} vs. {ring_size}"
         );
 
-        // Check if another thread has tried all the clusters in the HA ring
-        if count_switches_since_invocation >= ring_size {
+        // Check if the trip has tried every cluster in the HA ring
+        if count_switches_since_invocation >= ring_size - 1 {
+            self.set_curr_cluster_index_pointer(0);
+            self.mark_arrival_owes_probe();
             return Err(KineticaError::HaUnavailable(format!(
-                "Fail-over attempted as many times as clusters in the ring; URLs attempted: {}",
+                "Every cluster in the ring has been tried; URLs attempted: {}",
                 url_list(&self.urls())
             )));
         }
@@ -3967,7 +4231,7 @@ impl Kinetica {
         // old, or may have been a circle-back that left the index on a cluster
         // just found unusable.
         if let Some(current_url) = self.url() {
-            if current_url != *old_url && count_switches_since_invocation > 0 {
+            if current_url != *failed_url && count_switches_since_invocation > 0 {
                 if self.is_cluster_usable(&current_url, true).await {
                     debug!("Already failed over to URL: {current_url}");
                     return Ok(current_url);
@@ -3986,10 +4250,11 @@ impl Kinetica {
                 ));
             };
 
-            // If we've circled back, give up
-            if current_url == *old_url {
+            // If we've circled back to where the operation began, give up
+            let origin = trip.origin.as_ref().unwrap_or(failed_url);
+            if current_url == *origin {
                 debug!(
-                    "Current URL is the same as the original URL: {old_url}; resetting to the primary and returning the error"
+                    "Current URL is the one the operation began on: {origin}; resetting to the primary and returning the error"
                 );
                 // Reset the ring walk to its starting position, index 0 (the
                 // primary), so that a walk which gave up does not leave the
@@ -4065,12 +4330,10 @@ impl Kinetica {
         let mut url = self
             .url()
             .ok_or_else(|| KineticaError::Connection("No URL available".to_string()))?;
-        let original_url = url.clone();
+        // The request's ring trip: it is sent to each cluster at most once
+        let mut trip = self.start_ring_trip();
 
         loop {
-            // Capture the current cluster switch count before attempting the request
-            let current_cluster_switch_count = self.num_cluster_switches();
-
             // Build the full URL with the endpoint
             let full_url = append_path_to_url(&url, endpoint).to_string();
 
@@ -4107,10 +4370,8 @@ impl Kinetica {
                         "Got {kind} error when trying endpoint {endpoint} at {url}: {}; switch URL...",
                         error.message()
                     );
-                    match self
-                        .switch_url(&original_url, current_cluster_switch_count)
-                        .await
-                    {
+                    trip.met(format!("{url}: {}", error.cause_description()));
+                    match self.switch_url_within_trip(&url, &trip).await {
                         Ok(new_url) => {
                             debug!("Switched to {new_url}");
                             url = new_url;
@@ -4119,7 +4380,7 @@ impl Kinetica {
                             KineticaError::HaUnavailable(ha_msg)
                             | KineticaError::FailoverDisabled(ha_msg),
                         ) => {
-                            return Err(failover_exhausted(&error, &ha_msg));
+                            return Err(failover_exhausted(&trip, &ha_msg));
                         }
                         Err(e) => return Err(e),
                     }
@@ -4401,8 +4662,8 @@ impl Kinetica {
 }
 
 /// Drops the session of a connection dropped without being closed: one
-/// best-effort POST of the prepared request, within [`SESSION_DROP_TIMEOUT`],
-/// with no fail-over and the connection's own TLS trust. A failure is logged
+/// best-effort POST of the prepared request, given ten seconds, with no
+/// fail-over and the connection's own TLS trust. A failure is logged
 /// at debug; the server reclaims the session on its own.
 ///
 /// The POST is sent from a task on the async runtime the connection is
@@ -4535,16 +4796,19 @@ mod multi_head_availability_tests {
     }
 
     // A bare cluster -- down at discovery, unreadable, or built with
-    // auto-discovery off -- knows nothing of its workers, so it claims no
-    // multi-head until a probe says otherwise.
+    // auto-discovery off -- knows nothing of its workers: absent is not
+    // evidence, so it is not degraded, holds no addresses, and owes the probe
+    // that establishes both.
     #[test]
-    fn a_bare_cluster_claims_no_multi_head_until_probed() {
+    fn a_bare_cluster_is_not_degraded_until_probed() {
         let bare = ClusterAddressInfo::with_host_manager_port(
             Url::parse("http://head:9191").unwrap(),
             9300,
         )
         .unwrap();
-        assert!(!bare.is_multi_head_available());
+        assert!(bare.is_multi_head_available());
+        assert!(bare.worker_rank_urls().is_empty());
+        assert!(!bare.multi_head_snapshot().is_probed());
         assert!(bare.is_probe_owed());
     }
 
@@ -5097,6 +5361,98 @@ mod switch_tests {
             switches + 3,
             "the ring was walked once, not twice"
         );
+    }
+
+    /// Two usable clusters, served by fake servers, with the client on the
+    /// first.
+    async fn usable_ring(
+        first: &str,
+        second: &str,
+    ) -> (fake_server::FakeServer, fake_server::FakeServer, Kinetica) {
+        let a = fake_server::start(first).await;
+        let b = fake_server::start(second).await;
+        for server in [&a, &b] {
+            *server.behavior.properties.lock() =
+                fake_server::cluster_properties(&fake_server::address(server), &[]);
+        }
+        let mut options = KineticaOptions::default();
+        options
+            .set_server_connection_timeout(500)
+            .set_max_retries(0);
+        let k = Kinetica::new(vec![a.url.to_string(), b.url.to_string()], options)
+            .await
+            .expect("client");
+        assert_eq!(k.ha_ring_size(), 2);
+        assert_eq!(k.url(), Some(a.url.clone()));
+        (a, b, k)
+    }
+
+    // An operation's trip tries each cluster at most once: the fail-over that
+    // would carry it back to a cluster it has tried is refused, not made.
+    #[tokio::test]
+    async fn a_trip_refuses_the_fail_over_to_a_cluster_it_has_tried() {
+        let (a, b, k) = usable_ring("127.0.0.100", "127.0.0.101").await;
+        let switches = k.num_cluster_switches();
+        let mut trip = k.start_ring_trip();
+
+        trip.met("first".to_string());
+        let moved_to = k
+            .switch_url_within_trip(&a.url, &trip)
+            .await
+            .expect("the other cluster");
+        assert_eq!(moved_to, b.url);
+        assert_eq!(k.num_cluster_switches(), switches + 1);
+
+        trip.met("second".to_string());
+        let err = k.switch_url_within_trip(&b.url, &trip).await.unwrap_err();
+        assert!(
+            matches!(&err, KineticaError::HaUnavailable(m) if m.starts_with("Every cluster in the ring has been tried")),
+            "{err:?}"
+        );
+        assert_eq!(
+            k.num_cluster_switches(),
+            switches + 1,
+            "the refused fail-over is not made"
+        );
+        assert_eq!(
+            k.curr_cluster_index_pointer(),
+            0,
+            "the walk resets to the primary"
+        );
+        assert_eq!(trip.causes_met(), "first; then second");
+    }
+
+    // A request through the connection is a trip of its own: sent to each
+    // cluster once, then failed with the causes met on each, the first first.
+    #[tokio::test]
+    async fn a_request_is_sent_to_each_cluster_at_most_once() {
+        let (a, b, k) = usable_ring("127.0.0.102", "127.0.0.103").await;
+        for server in [&a, &b] {
+            *server.behavior.json_handler.lock() = Some(Arc::new(|path: &str, _: &[u8]| {
+                (path == "/admin/show/shards")
+                    .then(|| ("500 Internal Server Error".to_string(), "{}".to_string()))
+            }));
+        }
+
+        let err = k
+            .admin_show_shards_raw(&crate::AdminShowShardsRequest::default())
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            a.behavior.count("/admin/show/shards"),
+            1,
+            "refused once at A"
+        );
+        assert_eq!(b.behavior.count("/admin/show/shards"), 1, "then once at B");
+        let message = err.to_string();
+        assert!(
+            message.contains("Every cluster in the ring has been tried"),
+            "{message}"
+        );
+        let at_a = message.find(a.url.as_str()).expect("A's cause");
+        let at_b = message.find(b.url.as_str()).expect("B's cause");
+        assert!(at_a < at_b, "A's cause first: {message}");
     }
 
     #[test]
@@ -6040,6 +6396,12 @@ mod connection_tests {
         let k = Kinetica::new(vec![given.url.to_string()], options())
             .await
             .expect("client");
+        assert_eq!(
+            other.behavior.count("/show/system/status"),
+            0,
+            "nothing is probed at discovery"
+        );
+        k.probe_current_cluster_multi_head().await;
 
         assert_eq!(
             other.behavior.count("/show/system/status"),
@@ -6052,7 +6414,10 @@ mod connection_tests {
             (hm.host_str(), hm.port()),
             (Some("127.0.0.211"), Some(DEFAULT_HOST_MANAGER_PORT))
         );
-        assert!(k.ha_ring_info()[0].is_multi_head_available());
+        assert!(
+            !k.ha_ring_info()[0].is_multi_head_available(),
+            "the head answered, but no worker addresses are advertised"
+        );
         assert_eq!(k.options.primary_url, given.url.to_string());
     }
 
@@ -6073,6 +6438,7 @@ mod connection_tests {
         let k = Kinetica::new(vec![given.url.to_string()], options())
             .await
             .expect("client");
+        assert!(!k.probe_current_cluster_multi_head().await);
 
         assert_eq!(
             other.behavior.count("/show/system/properties"),
@@ -6166,8 +6532,10 @@ mod connection_tests {
             .collect();
         assert_eq!(lost.len(), 3, "{warnings:?}");
         assert!(
-            lost[0].contains(": its worker addresses are not reachable from this client.  "),
-            "{}",
+            lost[0].contains(
+                ": its worker addresses are not reachable from this client (worker rank 1 answered on none of [\"http://127.0.0.247:"
+            ) && lost[0].contains("\"]).  Operations will use the head node only."),
+            "the addresses tried are listed: {}",
             lost[0]
         );
         assert!(
@@ -6185,36 +6553,26 @@ mod connection_tests {
         );
     }
 
-    /// The host manager address an operator published for the head's host is
-    /// used as it is; failing that, the server's port, unless the caller chose
-    /// one.
+    /// The host manager address is assembled from the head node's URL and the
+    /// configured port; the address and port the server publishes for its
+    /// host manager are not read.
     #[tokio::test]
-    async fn the_host_manager_url_is_the_published_one_or_on_the_reported_port() {
+    async fn the_host_manager_url_is_assembled_from_the_head_node_and_the_configured_port() {
         let head = fake_server::start("127.0.0.217").await;
         let mut properties = cluster_properties(&address(&head), &[]);
         properties.insert(
             "conf.host0_host_manager_public_url".to_string(),
             "http://127.0.0.217:9400/hm".to_string(),
         );
-        *head.behavior.properties.lock() = properties.clone();
-        let k = Kinetica::new(vec![head.url.to_string()], options())
-            .await
-            .expect("client");
-        assert_eq!(
-            k.hm_url(),
-            Some(Url::parse("http://127.0.0.217:9400/hm").unwrap())
-        );
-
-        properties.remove("conf.host0_host_manager_public_url");
         properties.insert("conf.hm_http_port".to_string(), "9555".to_string());
         *head.behavior.properties.lock() = properties;
         let k = Kinetica::new(vec![head.url.to_string()], options())
             .await
             .expect("client");
         assert_eq!(
-            k.hm_url().unwrap().port(),
-            Some(9555),
-            "the server's port, the caller's being the default"
+            k.hm_url(),
+            Some(Url::parse("http://127.0.0.217:9300/").unwrap()),
+            "the head node's host on the default port, whatever the server publishes"
         );
 
         let mut chosen = options();
@@ -6226,6 +6584,417 @@ mod connection_tests {
             k.hm_url().unwrap().port(),
             Some(9301),
             "the caller's port, chosen"
+        );
+    }
+
+    // A hostname regex that matches nothing a cluster advertises leaves that
+    // cluster head-node-only through the caller's URL and nothing else: the
+    // connection's auto-discovery stays on, and the check at connect that its
+    // first cluster is running and not draining is still made, failing over
+    // if it is not; only the caller's own option exempts the check.
+    #[tokio::test]
+    async fn a_cluster_whose_addresses_the_regex_rejects_is_still_checked_at_connect() {
+        let a = fake_server::start("127.0.0.115").await;
+        let b = fake_server::start("127.0.0.116").await;
+        for server in [&a, &b] {
+            *server.behavior.properties.lock() = cluster_properties("http://10.9.9.9:9191", &[]);
+        }
+        *a.behavior.status.lock() = Some(HashMap::from([(
+            "system".to_string(),
+            r#"{"status":"stopped"}"#.to_string(),
+        )]));
+
+        let mut options = options();
+        options.set_hostname_regex(Some(r"127\.0\.0\.".to_string()));
+        let k = Kinetica::new(vec![a.url.to_string(), b.url.to_string()], options)
+            .await
+            .expect("client");
+
+        assert!(
+            k.is_auto_discovery_enabled(),
+            "the pattern leaves the connection's option as set"
+        );
+        assert_eq!(
+            k.url(),
+            Some(b.url.clone()),
+            "failed over from the stopped A"
+        );
+        assert!(
+            !k.probe_current_cluster_multi_head().await,
+            "B is used through its head node"
+        );
+
+        // The caller's own option exempts the check
+        let mut direct = KineticaOptions::default();
+        direct
+            .set_server_connection_timeout(500)
+            .set_max_retries(0)
+            .set_disable_auto_discovery(true);
+        let k = Kinetica::new(vec![a.url.to_string(), b.url.to_string()], direct)
+            .await
+            .expect("client");
+        assert_eq!(k.url(), Some(a.url.clone()), "used as given");
+    }
+
+    // Discovery that did not complete at connect, with no retry budgeted, is
+    // owed rather than given up: the clusters are recorded as given, and the
+    // next probe acquires the addresses discovery would have.
+    #[tokio::test]
+    async fn an_incomplete_discovery_is_owed_and_paid_by_the_next_probe() {
+        let head = fake_server::start("127.0.0.117").await;
+        let worker = fake_server::start("127.0.0.118").await;
+        let complete = cluster_properties(&address(&head), &[&address(&worker)]);
+        // Without the host count, no cluster record can be built
+        let mut incomplete = complete.clone();
+        incomplete.remove("conf.number_of_hosts");
+        *head.behavior.properties.lock() = incomplete;
+
+        let mut options = options();
+        options.set_initial_connection_attempt_timeout(0);
+        let k = Kinetica::new(vec![head.url.to_string()], options)
+            .await
+            .expect("client");
+        assert!(*k.discovery_owed.read(), "discovery is owed");
+        assert!(
+            k.is_auto_discovery_enabled(),
+            "not demoted for the connection's lifetime"
+        );
+        assert_eq!(k.url(), Some(head.url.clone()));
+        let cluster = k.cluster_info().unwrap();
+        assert!(
+            cluster.worker_rank_urls().is_empty() && cluster.is_probe_owed(),
+            "nothing is known about the workers yet, and the probe is owed"
+        );
+
+        *head.behavior.properties.lock() = complete;
+        assert!(
+            k.probe_current_cluster_multi_head().await,
+            "the probe acquires the worker addresses"
+        );
+        assert!(!*k.discovery_owed.read(), "discovery is paid");
+        assert_eq!(
+            k.cluster_info().unwrap().worker_rank_urls(),
+            [Some(worker.url.clone())]
+        );
+    }
+
+    // A user-given URL whose cluster record cannot be built keeps its place in
+    // the ring, recorded without its properties; the connection starts on a
+    // cluster whose properties were read, and the pass goes on to the others.
+    #[tokio::test]
+    async fn a_url_whose_record_cannot_be_built_stays_in_the_ring_and_is_not_started_on() {
+        let bad = fake_server::start("127.0.0.119").await;
+        let good = fake_server::start("127.0.0.120").await;
+        let mut incomplete = cluster_properties(&address(&bad), &[]);
+        incomplete.remove("conf.number_of_hosts");
+        *bad.behavior.properties.lock() = incomplete;
+        *good.behavior.properties.lock() = cluster_properties(&address(&good), &[]);
+
+        let k = Kinetica::new(vec![bad.url.to_string(), good.url.to_string()], options())
+            .await
+            .expect("client");
+
+        let clusters = k.host_addresses();
+        assert_eq!(clusters.len(), 2, "both are in the ring: {clusters:?}");
+        assert!(
+            clusters[0].is_properties_unread(),
+            "the first, without its properties"
+        );
+        assert_eq!(
+            k.url(),
+            Some(good.url.clone()),
+            "the connection starts on the cluster whose properties were read"
+        );
+        assert!(
+            k.is_auto_discovery_enabled(),
+            "no fall-back pass was needed"
+        );
+    }
+
+    // A user-given URL whose properties cannot be read is kept the same way,
+    // and its properties are read again when a fail-over lands on it.
+    #[tokio::test]
+    async fn a_url_whose_properties_cannot_be_read_stays_in_the_ring_and_is_read_on_arrival() {
+        let a = fake_server::start("127.0.0.140").await;
+        let b = fake_server::start("127.0.0.141").await;
+        *a.behavior.properties.lock() = cluster_properties(&address(&a), &[]);
+        *b.behavior.properties.lock() = cluster_properties(&address(&b), &[]);
+        let refuse_properties: fake_server::JsonHandler = Arc::new(|path: &str, _: &[u8]| {
+            (path == "/show/system/properties")
+                .then(|| ("500 Internal Server Error".to_string(), "{}".to_string()))
+        });
+        *a.behavior.json_handler.lock() = Some(refuse_properties);
+
+        let k = Kinetica::new(vec![a.url.to_string(), b.url.to_string()], options())
+            .await
+            .expect("client");
+
+        let clusters = k.host_addresses();
+        assert_eq!(clusters.len(), 2, "A keeps its place: {clusters:?}");
+        assert!(clusters[0].is_properties_unread());
+        assert_eq!(k.url(), Some(b.url.clone()), "started on B");
+
+        // A fail-over landing on A reads its properties, now readable
+        *a.behavior.json_handler.lock() = None;
+        let landed = k
+            .switch_url(&b.url, k.num_cluster_switches())
+            .await
+            .expect("A is usable");
+        assert_eq!(landed, a.url);
+        assert!(
+            !k.cluster_info().unwrap().is_properties_unread(),
+            "the arrival's probe completed the record"
+        );
+    }
+
+    // The head rank's advertised address is checked first at every probe: a
+    // cluster whose head is silent there stays head-node-only, its ranks
+    // not probed, and recovers at the probe that finds the address answering.
+    #[tokio::test]
+    async fn the_head_address_is_checked_first_at_every_probe() {
+        let head = fake_server::start("127.0.0.142").await;
+        let worker = fake_server::start("127.0.0.143").await;
+        // The head advertises an address nothing answers at
+        *head.behavior.properties.lock() =
+            cluster_properties("http://127.0.0.144:1", &[&address(&worker)]);
+        let k = Kinetica::new(vec![head.url.to_string()], options())
+            .await
+            .expect("client");
+
+        assert!(!k.probe_current_cluster_multi_head().await, "head silent");
+        assert_eq!(
+            worker.behavior.count("/show/system/status"),
+            0,
+            "the ranks are not probed behind a silent head"
+        );
+
+        // Now it advertises the address it answers at
+        *head.behavior.properties.lock() =
+            cluster_properties(&address(&head), &[&address(&worker)]);
+        assert!(
+            k.probe_current_cluster_multi_head().await,
+            "recovered at the probe that found the head answering"
+        );
+        assert_eq!(
+            k.cluster_info().unwrap().worker_rank_urls(),
+            [Some(worker.url.clone())]
+        );
+    }
+
+    // A probe that cannot read the cluster's properties keeps the rank list a
+    // probe established, and nothing else: a list no probe established was
+    // never known good.
+    #[tokio::test]
+    async fn a_failed_read_keeps_only_a_probed_rank_list() {
+        let head = fake_server::start("127.0.0.145").await;
+        let worker = fake_server::start("127.0.0.146").await;
+        *head.behavior.properties.lock() =
+            cluster_properties(&address(&head), &[&address(&worker)]);
+        let k = Kinetica::new(vec![head.url.to_string()], options())
+            .await
+            .expect("client");
+        let refuse_properties: fake_server::JsonHandler = Arc::new(|path: &str, _: &[u8]| {
+            (path == "/show/system/properties")
+                .then(|| ("500 Internal Server Error".to_string(), "{}".to_string()))
+        });
+
+        // Before any probe, a failed read leaves nothing to keep
+        *head.behavior.json_handler.lock() = Some(refuse_properties.clone());
+        assert!(!k.probe_current_cluster_multi_head().await);
+        assert!(k.cluster_info().unwrap().worker_rank_urls().is_empty());
+
+        // A probe establishes the list, and a later failed read keeps it
+        *head.behavior.json_handler.lock() = None;
+        assert!(k.probe_current_cluster_multi_head().await);
+        *head.behavior.json_handler.lock() = Some(refuse_properties);
+        assert!(
+            k.probe_current_cluster_multi_head().await,
+            "the probed list, re-pinged"
+        );
+        assert_eq!(
+            k.cluster_info().unwrap().worker_rank_urls(),
+            [Some(worker.url.clone())]
+        );
+    }
+
+    // A rank none of whose advertised addresses the hostname regex matches
+    // leaves its cluster head-node-only; nothing falls back to an unmatched
+    // address, and the caller's URL carries the connection.
+    #[tokio::test]
+    async fn a_rank_the_regex_leaves_without_an_address_leaves_the_cluster_head_node_only() {
+        let head = fake_server::start("127.0.0.147").await;
+        let worker = fake_server::start("127.0.0.148").await;
+        *head.behavior.properties.lock() =
+            cluster_properties(&address(&head), &[&address(&worker)]);
+        let mut options = options();
+        options.set_hostname_regex(Some(r"127\.0\.0\.147".to_string()));
+        let k = Kinetica::new(vec![head.url.to_string()], options)
+            .await
+            .expect("client");
+
+        assert!(!k.probe_current_cluster_multi_head().await);
+        assert_eq!(
+            worker.behavior.count("/show/system/status"),
+            0,
+            "the unmatched address is never tried"
+        );
+        assert!(k.is_auto_discovery_enabled());
+        assert_eq!(k.url(), Some(head.url.clone()));
+    }
+
+    #[test]
+    fn the_retry_wait_is_capped_at_the_time_left() {
+        use std::time::Duration;
+        assert_eq!(
+            next_retry_wait(Duration::from_secs(60), Duration::from_secs(600)),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            next_retry_wait(Duration::from_secs(120), Duration::from_secs(45)),
+            Some(Duration::from_secs(45)),
+            "the lesser of the wait and the time left"
+        );
+        assert_eq!(
+            next_retry_wait(Duration::from_secs(60), Duration::ZERO),
+            None,
+            "no time left: neither wait nor retry"
+        );
+        assert_eq!(describe_wait(Duration::from_secs(120)), "2 minute(s)");
+        assert_eq!(describe_wait(Duration::from_millis(4500)), "4.5 second(s)");
+    }
+
+    // A ring peer is tried at each of its advertised addresses before being
+    // recorded as down, and is known by any of them: a peer the ring names by
+    // an address nothing answers at, then by the address a user-given URL
+    // reached it at, is the cluster already recorded, not a third one down.
+    #[tokio::test]
+    async fn a_ring_peer_is_tried_at_each_of_its_addresses_and_known_by_any() {
+        let a = fake_server::start("127.0.0.127").await;
+        let b = fake_server::start("127.0.0.128").await;
+        // Nothing listens there
+        let b_dead = "http://127.0.0.129:1";
+        let b_live = address(&b);
+        let b_entry = format!("{b_dead},{b_live}");
+        *a.behavior.properties.lock() = ring_properties(&address(&a), &[&address(&a), &b_entry]);
+        *b.behavior.properties.lock() = ring_properties(&b_live, &[&address(&a), &b_entry]);
+
+        // Given A alone, B is found through its live address
+        let k = Kinetica::new(vec![a.url.to_string()], options())
+            .await
+            .expect("client");
+        let clusters = k.host_addresses();
+        assert_eq!(
+            clusters.len(),
+            2,
+            "A and B, with B at its live address: {clusters:?}"
+        );
+        assert_eq!(clusters[1].active_head_node_url(), &b.url);
+        assert!(
+            clusters[1].is_multi_head_available() || clusters[1].is_probe_owed(),
+            "B was reached and its properties read: {:?}",
+            clusters[1]
+        );
+
+        // Given both, B is known by its live address when A's ring names it
+        // by the dead one first
+        let k = Kinetica::new(vec![a.url.to_string(), b.url.to_string()], options())
+            .await
+            .expect("client");
+        let clusters = k.host_addresses();
+        assert_eq!(clusters.len(), 2, "no third cluster: {clusters:?}");
+    }
+
+    // A cluster is recognized by any address advertised for its head rank,
+    // the ones the client did not connect through and cannot reach included:
+    // a ring naming it by such an address finds the record already made
+    // rather than adding a second cluster, down.
+    #[tokio::test]
+    async fn a_ring_naming_a_cluster_by_another_advertised_address_adds_no_second_record() {
+        let a = fake_server::start("127.0.0.136").await;
+        let b = fake_server::start("127.0.0.137").await;
+        // A advertises two addresses, neither reachable, and is reached at a
+        // third; its peer B names it by the second
+        let a_first = "http://10.9.9.9:9191";
+        let a_second = "http://10.9.9.10:9191";
+        let mut a_properties = ring_properties(a_first, &[a_second, &address(&b)]);
+        a_properties.insert(
+            "conf.host0_public_urls".to_string(),
+            format!("{a_first},{a_second}"),
+        );
+        *a.behavior.properties.lock() = a_properties;
+        *b.behavior.properties.lock() = ring_properties(&address(&b), &[a_second, &address(&b)]);
+
+        let k = Kinetica::new(vec![a.url.to_string()], options())
+            .await
+            .expect("client");
+
+        let clusters = k.host_addresses();
+        assert_eq!(clusters.len(), 2, "A and B, no third: {clusters:?}");
+        assert!(clusters[0].does_cluster_contain_node("10.9.9.10"));
+        assert_eq!(clusters[1].active_head_node_url(), &b.url);
+    }
+
+    // An address the ring advertises under more than one peer identifies
+    // none of them: a peer is not taken for a known cluster by it.
+    #[tokio::test]
+    async fn a_ring_address_shared_by_two_peers_recognizes_neither() {
+        let a = fake_server::start("127.0.0.138").await;
+        let b = fake_server::start("127.0.0.139").await;
+        let bridge = "http://172.17.0.1:9191";
+        let a_entry = format!("{bridge},{}", address(&a));
+        let b_entry = format!("{bridge},{}", address(&b));
+        let mut a_properties = ring_properties(&address(&a), &[&a_entry, &b_entry]);
+        a_properties.insert("conf.host0_public_urls".to_string(), a_entry.clone());
+        *a.behavior.properties.lock() = a_properties;
+        let mut b_properties = ring_properties(&address(&b), &[&a_entry, &b_entry]);
+        b_properties.insert("conf.host0_public_urls".to_string(), b_entry.clone());
+        *b.behavior.properties.lock() = b_properties;
+
+        let k = Kinetica::new(vec![a.url.to_string()], options())
+            .await
+            .expect("client");
+
+        let clusters = k.host_addresses();
+        assert_eq!(
+            clusters.len(),
+            2,
+            "A, and B found despite the shared address: {clusters:?}"
+        );
+        assert!(
+            clusters[0].does_cluster_contain_node("172.17.0.1"),
+            "the record still carries the shared address"
+        );
+        assert_eq!(clusters[1].active_head_node_url(), &b.url);
+    }
+
+    // The hostname regex is never applied to a caller-given URL, the primary
+    // URL included: a pattern matching neither the primary nor anything the
+    // clusters advertise leaves both clusters in the ring, each head-node-only
+    // through the caller's URL, the primary first.
+    #[tokio::test]
+    async fn a_caller_given_url_is_never_dropped_for_the_regex() {
+        let given = fake_server::start("127.0.0.130").await;
+        let primary = fake_server::start("127.0.0.134").await;
+        for server in [&given, &primary] {
+            *server.behavior.properties.lock() = cluster_properties("http://10.9.9.9:9191", &[]);
+        }
+
+        let mut options = options();
+        options
+            .set_hostname_regex(Some(r"192\.168\.".to_string()))
+            .set_primary_url(primary.url.to_string());
+        let k = Kinetica::new(vec![given.url.to_string()], options)
+            .await
+            .expect("client");
+
+        assert!(k.is_auto_discovery_enabled(), "the option is left as set");
+        let clusters = k.host_addresses();
+        assert_eq!(clusters.len(), 2, "both kept: {clusters:?}");
+        assert!(clusters[0].is_primary_cluster());
+        assert_eq!(k.url(), Some(primary.url.clone()));
+        assert!(
+            !k.probe_current_cluster_multi_head().await,
+            "head-node-only through the caller's URL"
         );
     }
 
@@ -6257,6 +7026,10 @@ mod connection_tests {
         let k = Kinetica::new(vec![a.url.to_string()], options())
             .await
             .expect("client");
+        assert!(
+            !k.probe_current_cluster_multi_head().await,
+            "A's advertised head address is silent"
+        );
 
         let clusters = k.host_addresses();
         assert_eq!(
@@ -6300,45 +7073,35 @@ mod connection_tests {
         );
     }
 
+    // A pattern matching nothing a cluster advertises leaves that cluster
+    // head-node-only through the caller's URL, whether or not the pattern
+    // happens to match that URL, which it is never applied to.
     #[tokio::test]
-    async fn a_regex_matching_only_the_given_url_falls_back_to_it_head_node_only() {
-        let given = fake_server::start("127.0.0.14").await;
-        *given.behavior.properties.lock() = cluster_properties("http://10.9.9.9:9191", &[]);
+    async fn a_regex_matching_nothing_advertised_leaves_the_cluster_head_node_only() {
+        for (host, pattern) in [
+            ("127.0.0.14", r"127\.0\.0\."),
+            ("127.0.0.15", r"192\.168\."),
+        ] {
+            let given = fake_server::start(host).await;
+            *given.behavior.properties.lock() = cluster_properties("http://10.9.9.9:9191", &[]);
 
-        let mut options = options();
-        options.set_hostname_regex(Some(r"127\.0\.0\.".to_string()));
-        let k = Kinetica::new(vec![given.url.to_string()], options)
-            .await
-            .expect("client");
+            let mut options = options();
+            options.set_hostname_regex(Some(pattern.to_string()));
+            let k = Kinetica::new(vec![given.url.to_string()], options)
+                .await
+                .expect("client");
 
-        assert!(
-            !k.is_auto_discovery_enabled(),
-            "used directly, without discovery"
-        );
-        assert_eq!(k.url(), Some(given.url.clone()));
-    }
-
-    #[tokio::test]
-    async fn a_regex_matching_nothing_at_all_fails_the_connection() {
-        let given = fake_server::start("127.0.0.15").await;
-        *given.behavior.properties.lock() = cluster_properties("http://10.9.9.9:9191", &[]);
-
-        let mut options = options();
-        options.set_hostname_regex(Some(r"192\.168\.".to_string()));
-        let err = Kinetica::new(vec![given.url.to_string()], options)
-            .await
-            .err()
-            .expect("refused");
-
-        assert_eq!(
-            err.to_string(),
-            format!(
-                "API error: Could not connect to any working Kinetica server due to hostname regex mismatch \
-                 (given URLs: [{}]): the pattern <192\\.168\\.> matches no address the server advertises and \
-                 none of the given URLs either; No valid matching IP/hostname found for the head rank",
-                given.url
-            )
-        );
+            assert!(
+                k.is_auto_discovery_enabled(),
+                "the option is left as set ({pattern})"
+            );
+            assert_eq!(k.url(), Some(given.url.clone()));
+            assert!(
+                !k.probe_current_cluster_multi_head().await,
+                "head-node-only ({pattern})"
+            );
+            assert!(k.cluster_info().unwrap().worker_rank_urls().is_empty());
+        }
     }
 
     #[tokio::test]

@@ -16,7 +16,8 @@ impl Kinetica {
     /// # Arguments
     ///
     /// * `table_names` - List of tables to modify. An asterisk changes the
-    ///   system settings.
+    ///   system settings, which a table takes when it is created, and the
+    ///   settings of every table whose settings were not set for that table.
     pub async fn alter_wal(
         &self,
         table_names: Vec<String>,
@@ -32,7 +33,8 @@ impl Kinetica {
     /// # Arguments
     ///
     /// * `table_names` - List of tables to modify. An asterisk changes the
-    ///   system settings.
+    ///   system settings, which a table takes when it is created, and the
+    ///   settings of every table whose settings were not set for that table.
     /// * `options` - The optional parameters; any left unset take the server's
     ///   defaults.
     pub async fn alter_wal_with_opts(

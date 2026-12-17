@@ -25,8 +25,8 @@ const DEFAULT_DECIMAL_SCALE: usize = 4;
 ///
 /// This exists so the mapping from column type to key encoding is a `match` on
 /// a fieldless-ish enum rather than on a `&str`. Both the ingest and look-up
-/// paths dispatch through [`add_shard_value`], and an enum makes a missing arm
-/// a compile error in both.
+/// paths dispatch through one encoding of a value by its column type, and an
+/// enum makes a missing arm a compile error in both.
 ///
 /// It was a `String` matched with `match ….as_str()`, which meant every
 /// dispatch needed a `_` catch-all — and the catch-all silently absorbed
@@ -571,7 +571,7 @@ impl RecordKeyBuilder {
     /// order as the table's shard columns. This enables O(1) lookup instead of O(n) search.
     ///
     /// Returns `None` if the table has no shard key, and fails if a value is
-    /// not of a type its column accepts (see [`add_shard_value`]).
+    /// not of a type its column accepts.
     #[inline]
     pub fn build_typed(
         &self,
@@ -644,7 +644,7 @@ impl RecordKeyBuilder {
     /// Builds the record key of the given key values, one per key column in
     /// key order, for a look-up.
     ///
-    /// Shares [`add_shard_value`] with [`Self::build_typed`], so a look-up is
+    /// Encodes each value as [`Self::build_typed`] does, so a look-up is
     /// routed to the rank the matching record was ingested to. `None` when the
     /// table has no key. Fails for a count that is not the number of key
     /// columns, a value its column's type does not accept, and a UUID that
